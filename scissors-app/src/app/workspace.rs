@@ -1,9 +1,9 @@
 use super::media_assets::MediaAssetsProps;
 use super::project_file::ProjectHeaderProps;
 use super::{
-    ActiveView, ClickEvent, Context, FileItem, FileQueue, InteractiveElement, ParentElement,
-    PreviewPanelProps, ScissorsRoot, SettingsRenderState, SettingsTab, StatefulInteractiveElement,
-    Styled, Window, color, div, theme,
+    ActiveView, ClickEvent, Context, FileItem, FileQueue, InteractiveElement, IntoElement,
+    ParentElement, PreviewPanelProps, ScissorsRoot, SettingsRenderState, SettingsTab,
+    StatefulInteractiveElement, Styled, Window, color, div, theme,
 };
 use super::{
     m3::{self, M3Text},
@@ -262,6 +262,70 @@ pub(super) struct WorkspaceState {
     pub(super) export_enabled: bool,
     pub(super) video_details: bool,
     pub(super) audio_details: bool,
+    /// The project timeline's height in unscaled pixels, set by dragging the handle above it.
+    /// `None` keeps the default.
+    pub(super) timeline_height: Option<f32>,
+}
+
+/// Unscaled pixel sizes of the resizable project timeline. The preview row above it keeps at
+/// least `MIN_PREVIEW_HEIGHT`, so dragging can't push the preview out of the window.
+const DEFAULT_TIMELINE_HEIGHT: f32 = 360.0;
+const MIN_TIMELINE_HEIGHT: f32 = 180.0;
+const MIN_PREVIEW_HEIGHT: f32 = 240.0;
+const TIMELINE_HANDLE_HEIGHT: f32 = 16.0;
+
+/// Dragging the handle between the preview row and the timeline. `grab_y` is where the
+/// pointer caught the handle, so the handle doesn't jump under it.
+#[derive(Clone)]
+struct TimelineResizeDrag {
+    grab_y: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+}
+
+/// The timeline height that puts the handle's top `handle_top` below the top of a workspace
+/// body `body_height` tall, kept between the timeline minimum and the preview row's minimum.
+fn resized_timeline_height(body_height: f32, handle_top: f32) -> f32 {
+    let max = (body_height - MIN_PREVIEW_HEIGHT - TIMELINE_HANDLE_HEIGHT).max(MIN_TIMELINE_HEIGHT);
+    (body_height - handle_top - TIMELINE_HANDLE_HEIGHT).clamp(MIN_TIMELINE_HEIGHT, max)
+}
+
+/// The grab bar above the project timeline: drag to resize, double-click to reset.
+fn timeline_resize_handle(scheme: &ColorScheme, cx: &Context<ScissorsRoot>) -> impl IntoElement {
+    let grab = std::rc::Rc::new(std::cell::Cell::new(gpui::px(0.0)));
+    div()
+        .id("timeline-resize-handle")
+        .group("timeline-resize-handle")
+        .role(gpui::Role::Splitter)
+        .aria_label("Resize timeline")
+        .flex_none()
+        .w_full()
+        .h(theme::ui_rem(TIMELINE_HANDLE_HEIGHT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_ns_resize()
+        .on_click(cx.listener(|root, event: &ClickEvent, _, cx| {
+            if event.click_count() == 2 {
+                root.workspace_ui.timeline_height = None;
+                cx.notify();
+            }
+        }))
+        .on_drag(
+            TimelineResizeDrag { grab_y: grab },
+            |drag, position, _, cx| {
+                drag.grab_y.set(position.y);
+                cx.new(|_| super::project_timeline::MediaDragPreview)
+            },
+        )
+        .child(
+            div()
+                .w(theme::ui_rem(32.0))
+                .h(theme::ui_rem(4.0))
+                .rounded_full()
+                .bg(color(scheme.outline_variant))
+                .group_hover("timeline-resize-handle", |style| {
+                    style.bg(color(scheme.on_surface_variant))
+                }),
+        )
 }
 
 const TOOLS: [(Symbol, &str); 3] = [
@@ -402,6 +466,73 @@ pub(super) fn workspace_view(
             .p(theme::ui_rem(24.0))
             .child("Select a timeline track to edit its properties.")
     };
+    let parts = preview_panel(file_queue, settings, preview_props, window, cx);
+    let timeline_height = state.timeline_height.unwrap_or(DEFAULT_TIMELINE_HEIGHT);
+    let body = div()
+        .id("workspace-body")
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .pr(theme::ui_rem(16.0))
+        .on_drag_move(cx.listener(
+            |root, event: &gpui::DragMoveEvent<TimelineResizeDrag>, window, cx| {
+                let scale = window.rem_size().as_f32() / crate::appearance::BASE_REM_PX;
+                let handle_top =
+                    event.event.position.y - event.bounds.origin.y - event.drag(cx).grab_y.get();
+                let height = resized_timeline_height(
+                    event.bounds.size.height.as_f32() / scale,
+                    handle_top.as_f32() / scale,
+                );
+                if root.workspace_ui.timeline_height != Some(height) {
+                    root.workspace_ui.timeline_height = Some(height);
+                    cx.notify();
+                }
+            },
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_h(theme::ui_rem(if project_enabled {
+                    MIN_PREVIEW_HEIGHT
+                } else {
+                    0.0
+                }))
+                .flex()
+                .gap(theme::ui_rem(spacing::SPACE_3))
+                .child(
+                    div()
+                        .w(theme::ui_rem(if state.tool == 0 { 320.0 } else { 380.0 }))
+                        .flex_none()
+                        .min_h_0()
+                        .h_full()
+                        .child(side.size_full()),
+                )
+                .child(parts.preview.flex_1().min_w_0()),
+        )
+        .map(|body| {
+            if project_enabled {
+                // The timeline gives up height before the preview row drops below its minimum.
+                body.child(timeline_resize_handle(scheme, cx)).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .h(theme::ui_rem(timeline_height))
+                        .min_h(theme::ui_rem(MIN_TIMELINE_HEIGHT))
+                        .flex_shrink()
+                        .child(parts.timeline),
+                )
+            } else {
+                body.child(
+                    div()
+                        .flex_none()
+                        .min_w_0()
+                        .mt(theme::ui_rem(spacing::SPACE_3))
+                        .child(parts.timeline),
+                )
+            }
+        });
     div()
         .size_full()
         .flex()
@@ -424,27 +555,7 @@ pub(super) fn workspace_view(
                     window,
                     cx,
                 ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .gap(theme::ui_rem(spacing::SPACE_3))
-                        .pr(theme::ui_rem(16.0))
-                        .child(
-                            div()
-                                .w(theme::ui_rem(if state.tool == 0 { 320.0 } else { 380.0 }))
-                                .flex_none()
-                                .min_h_0()
-                                .h_full()
-                                .child(side.size_full()),
-                        )
-                        .child(
-                            preview_panel(file_queue, settings, preview_props, window, cx)
-                                .flex_1()
-                                .min_w_0(),
-                        ),
-                ),
+                .child(body),
         )
 }
 
@@ -1324,6 +1435,19 @@ pub(super) fn welcome_view(
 mod audio_tests {
     use super::*;
     use crate::settings::{AudioTrack, ConversionConfig, SourceMetadata};
+
+    #[test]
+    fn timeline_resizing_follows_the_handle_within_both_minimums() {
+        // An 800px body with the handle 300px down leaves 484px for the timeline.
+        assert!((resized_timeline_height(800.0, 300.0) - 484.0).abs() < f32::EPSILON);
+        // Dragging to the top stops where the preview row keeps its minimum.
+        let max = 800.0 - MIN_PREVIEW_HEIGHT - TIMELINE_HANDLE_HEIGHT;
+        assert!((resized_timeline_height(800.0, 0.0) - max).abs() < f32::EPSILON);
+        // Dragging to the bottom stops at the timeline minimum.
+        assert!((resized_timeline_height(800.0, 790.0) - MIN_TIMELINE_HEIGHT).abs() < f32::EPSILON);
+        // A body too short for both minimums still keeps the timeline usable.
+        assert!((resized_timeline_height(300.0, 100.0) - MIN_TIMELINE_HEIGHT).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn source_summary_follows_the_selected_track() {

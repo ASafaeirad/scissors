@@ -168,6 +168,13 @@ pub(in crate::app) struct PreviewShellStateInput<'a> {
     pub(in crate::app) runtime_error: Option<String>,
 }
 
+/// The preview card and its timeline, rendered from one shell state. The workspace lays the
+/// timeline out across its full width, under the side panel and the preview.
+pub(in crate::app) struct PreviewPanelParts {
+    pub(in crate::app) preview: gpui::Div,
+    pub(in crate::app) timeline: gpui::AnyElement,
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "The preview combines viewport, playback toolbar, and the source or project timeline."
@@ -178,7 +185,7 @@ pub(in crate::app) fn preview_panel(
     props: PreviewPanelProps<'_>,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
+) -> PreviewPanelParts {
     let project_enabled = props.project.is_some();
     let mut state = preview_shell_state(PreviewShellStateInput {
         selected_file: file_queue.selected_file(),
@@ -247,88 +254,80 @@ pub(in crate::app) fn preview_panel(
         },
         cx,
     );
-    div()
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .gap(theme::ui_rem(12.0))
-        .child(
-            m3::m3_surface(scheme.surface_container_lowest, shape::CORNER_EXTRA_LARGE)
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .p(theme::ui_rem(20.0))
-                .gap(theme::ui_rem(8.0))
-                .child(preview_viewport(&state, props.viewport_focuses, window, cx))
+    let preview = div().flex().flex_col().min_h_0().child(
+        m3::m3_surface(scheme.surface_container_lowest, shape::CORNER_EXTRA_LARGE)
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .p(theme::ui_rem(20.0))
+            .gap(theme::ui_rem(8.0))
+            .child(preview_viewport(&state, props.viewport_focuses, window, cx))
+            .child(
+                m3::toolbar(
+                    m3::ToolbarVariant::Floating,
+                    m3::ToolbarColor::Standard,
+                    scheme,
+                )
                 .child(
-                    m3::toolbar(
-                        m3::ToolbarVariant::Floating,
-                        m3::ToolbarColor::Standard,
-                        scheme,
+                    m3::IconButton::new(
+                        "preview-back-five",
+                        material::Symbol::Replay5,
+                        "Back 5 seconds",
                     )
-                    .child(
-                        m3::IconButton::new(
-                            "preview-back-five",
-                            material::Symbol::Replay5,
-                            "Back 5 seconds",
-                        )
-                        .enabled(preview_trim_enabled(&state))
-                        .build(scheme, window, cx)
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            if root.skip_preview_seconds(-5.0, cx) {
-                                cx.notify();
-                            }
-                        })),
+                    .enabled(preview_trim_enabled(&state))
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        if root.skip_preview_seconds(-5.0, cx) {
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(preview_play_button(&state, window, cx))
+                .child(
+                    m3::IconButton::new(
+                        "preview-forward-five",
+                        material::Symbol::Forward5,
+                        "Forward 5 seconds",
                     )
-                    .child(preview_play_button(&state, window, cx))
-                    .child(
-                        m3::IconButton::new(
-                            "preview-forward-five",
-                            material::Symbol::Forward5,
-                            "Forward 5 seconds",
-                        )
-                        .enabled(preview_trim_enabled(&state))
-                        .build(scheme, window, cx)
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            if root.skip_preview_seconds(5.0, cx) {
-                                cx.notify();
-                            }
-                        })),
-                    )
-                    .child(
-                        div()
-                            .px(theme::ui_rem(12.0))
-                            .m3_type(typography::TITLE_SMALL)
-                            .child(format!(
-                                "{} / {}",
-                                format_timeline_time(
-                                    state.playback.current_time(),
-                                    state.duration_seconds
-                                ),
-                                format_timeline_time(
-                                    state.duration_seconds,
-                                    state.duration_seconds
-                                )
-                            )),
-                    )
-                    .when(!project_enabled, |bar| {
-                        bar.child(preview_cut_button(&state, window, cx))
-                    }),
-                ),
+                    .enabled(preview_trim_enabled(&state))
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        if root.skip_preview_seconds(5.0, cx) {
+                            cx.notify();
+                        }
+                    })),
+                )
+                .child(
+                    div()
+                        .px(theme::ui_rem(12.0))
+                        .m3_type(typography::TITLE_SMALL)
+                        .child(format!(
+                            "{} / {}",
+                            format_timeline_time(
+                                state.playback.current_time(),
+                                state.duration_seconds
+                            ),
+                            format_timeline_time(state.duration_seconds, state.duration_seconds)
+                        )),
+                )
+                .when(!project_enabled, |bar| {
+                    bar.child(preview_cut_button(&state, window, cx))
+                }),
+            ),
+    );
+    let timeline = match props.project.as_ref() {
+        Some(project) => crate::app::project_timeline::project_timeline(
+            &project.timeline,
+            props.seek_focus,
+            window,
+            cx,
         )
-        .when(!project_enabled, |panel| {
-            panel.child(preview_timeline(&state, props.seek_focus, window, cx))
-        })
-        .when(project_enabled, |panel| {
-            panel.child(crate::app::project_timeline::project_timeline(
-                &props.project.as_ref().unwrap().timeline,
-                props.seek_focus,
-                window,
-                cx,
-            ))
-        })
+        .into_any_element(),
+        None => preview_timeline(&state, props.seek_focus, window, cx).into_any_element(),
+    };
+    PreviewPanelParts { preview, timeline }
 }
 
 pub(in crate::app) fn preview_shell_state(input: PreviewShellStateInput<'_>) -> PreviewShellState {
