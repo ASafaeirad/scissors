@@ -407,6 +407,7 @@ struct TrimPreviewSeekState {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TrimPreviewSeekRequest {
     seconds: f64,
+    precise: bool,
     pause_first: bool,
 }
 
@@ -460,6 +461,7 @@ impl TrimPreviewSeekState {
             self.last_sent_seconds = Some(seconds);
             let request = TrimPreviewSeekRequest {
                 seconds,
+                precise: self.restore_seconds.is_some(),
                 pause_first: self.pause_before_next_seek,
             };
             self.pause_before_next_seek = false;

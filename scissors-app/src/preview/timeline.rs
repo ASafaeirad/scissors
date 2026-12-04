@@ -167,7 +167,6 @@ pub struct PreviewPlaybackState {
     /// Distance from a moved cut's start to the point where it was grabbed.
     cut_move_offset: f64,
     dragging: Option<TimelineDragTarget>,
-    was_playing_before_drag: bool,
     previous_initial_start: Option<String>,
     previous_initial_end: Option<String>,
     previous_initial_cuts: Vec<CutSegment>,
@@ -187,7 +186,6 @@ impl PreviewPlaybackState {
             cuts: Vec::new(),
             cut_move_offset: 0.0,
             dragging: None,
-            was_playing_before_drag: false,
             previous_initial_start: None,
             previous_initial_end: None,
             previous_initial_cuts: Vec::new(),
@@ -532,7 +530,6 @@ impl PreviewPlaybackState {
         }
 
         self.dragging = Some(target);
-        self.was_playing_before_drag = self.is_playing;
         true
     }
 
@@ -545,7 +542,6 @@ impl PreviewPlaybackState {
         let time = self.time_from_slider_percent(percent);
         self.current_time = time;
         self.dragging = Some(TimelineDragTarget::Scrub);
-        self.was_playing_before_drag = self.is_playing;
 
         if self.is_playing {
             PlaybackMediaCommand::pause_and_seek(time)
@@ -562,7 +558,7 @@ impl PreviewPlaybackState {
 
         let time = self.time_from_slider_percent(percent);
         self.current_time = time;
-        PlaybackMediaCommand::seek(time)
+        PlaybackMediaCommand::pause_and_seek(time)
     }
 
     #[must_use]
@@ -657,11 +653,7 @@ impl PreviewPlaybackState {
         let dragging = self.dragging;
         let command = match dragging {
             Some(TimelineDragTarget::Scrub) => {
-                if self.was_playing_before_drag {
-                    PlaybackMediaCommand::seek_and_play(self.current_time)
-                } else {
-                    PlaybackMediaCommand::seek(self.current_time)
-                }
+                PlaybackMediaCommand::pause_and_seek(self.current_time)
             }
             Some(
                 TimelineDragTarget::Start
@@ -684,7 +676,6 @@ impl PreviewPlaybackState {
             .then(|| self.commit_cut_segments());
 
         self.dragging = None;
-        self.was_playing_before_drag = false;
 
         TimelineDragEnd {
             command,

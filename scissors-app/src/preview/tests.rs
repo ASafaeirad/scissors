@@ -756,7 +756,7 @@ mod preview_playback_state {
     }
 
     #[test]
-    fn seek_to_percent_pauses_active_scrub_and_remembers_play_state() {
+    fn seek_to_percent_pauses_active_scrub() {
         let mut playback = playback_with_media(120.0);
         playback.handle_play();
 
@@ -767,14 +767,14 @@ mod preview_playback_state {
     }
 
     #[test]
-    fn end_drag_resumes_scrub_when_it_started_while_playing() {
+    fn end_drag_keeps_scrub_paused_when_it_started_while_playing() {
         let mut playback = playback_with_media(120.0);
         playback.handle_play();
         let _ = playback.seek_to_percent(0.25);
 
         let end = playback.end_drag();
 
-        assert_eq!(end.command, PlaybackMediaCommand::seek_and_play(30.0));
+        assert_eq!(end.command, PlaybackMediaCommand::pause_and_seek(30.0));
         assert_eq!(end.trim, None);
         assert_eq!(playback.dragging(), None);
     }
@@ -798,17 +798,18 @@ mod preview_playback_state {
 
         let end = playback.end_drag();
 
-        assert_eq!(end.command, PlaybackMediaCommand::seek(30.0));
+        assert_eq!(end.command, PlaybackMediaCommand::pause_and_seek(30.0));
         assert_eq!(end.trim, None);
     }
 
     #[test]
-    fn seek_once_to_percent_does_not_enter_drag_state() {
+    fn seek_once_to_percent_pauses_without_entering_drag_state() {
         let mut playback = playback_with_media(120.0);
 
+        playback.handle_play();
         let command = playback.seek_once_to_percent(0.25);
 
-        assert_eq!(command, PlaybackMediaCommand::seek(30.0));
+        assert_eq!(command, PlaybackMediaCommand::pause_and_seek(30.0));
         assert_eq!(playback.dragging(), None);
     }
 

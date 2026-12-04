@@ -399,12 +399,7 @@ impl RunningPreviewProcess {
     /// Returns an error when the process cannot be terminated or reaped.
     pub fn pause(&self) -> Result<(), PreviewEngineError> {
         self.stop_running_processes()?;
-        let (generation, seconds) = {
-            let mut playback = lock_playback(&self.playback);
-            playback.playing = false;
-            (playback.generation, playback.last_frame_seconds)
-        };
-        self.prewarm_audio_for_generation(&self.config, seconds, true, generation);
+        lock_playback(&self.playback).playing = false;
         Ok(())
     }
 
@@ -608,7 +603,11 @@ impl RunningPreviewProcess {
             .record_video_frame_read(generation, frame.frame.byte_len, frame.read_elapsed);
         self.publish_frame_for_generation(frame.frame, frame.render_elapsed, generation);
         self.park_playback_generation(generation, seconds);
-        self.prewarm_audio_for_generation(&self.config, seconds, precise, generation);
+        // Fast seeks are transient scrub previews; audio is only useful once
+        // the user settles on a precise position or starts playback.
+        if precise {
+            self.prewarm_audio_for_generation(&self.config, seconds, precise, generation);
+        }
         Ok(dimensions)
     }
 

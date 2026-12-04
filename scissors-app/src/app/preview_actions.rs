@@ -1758,6 +1758,10 @@ impl ScissorsRoot {
             .dragging()
             .is_some_and(|target| target != TimelineDragTarget::Scrub);
         let end = self.preview_ui.playback.end_drag();
+        if !was_trim_drag {
+            // Invalidate the scrub worker before issuing the final precise seek.
+            self.cancel_trim_preview_seek();
+        }
         let mut changed = self.apply_preview_media_command(end.command, true, cx);
         if let Some(trim) = end.trim {
             changed |= self.update_selected_config(|config| {
@@ -1960,6 +1964,14 @@ impl ScissorsRoot {
                     break;
                 }
 
+                // Queue on the UI executor so a release can supersede this seek
+                // even if its background task has not started yet.
+                let seek = session.queue(if request.precise {
+                    PreviewCommand::SeekPrecise(request.seconds)
+                } else {
+                    PreviewCommand::SeekFast(request.seconds)
+                });
+                let started_at = Instant::now();
                 let result = cx
                     .background_spawn({
                         let session = Arc::clone(&session);
@@ -1967,7 +1979,7 @@ impl ScissorsRoot {
                             if request.pause_first {
                                 session.command(PreviewCommand::Pause)?;
                             }
-                            session.command(PreviewCommand::SeekPrecise(request.seconds))
+                            session.run(seek)
                         }
                     })
                     .await;
@@ -1987,7 +1999,7 @@ impl ScissorsRoot {
                 }
 
                 cx.background_executor()
-                    .timer(TRIM_PREVIEW_SEEK_INTERVAL)
+                    .timer(TRIM_PREVIEW_SEEK_INTERVAL.saturating_sub(started_at.elapsed()))
                     .await;
             }
         })
