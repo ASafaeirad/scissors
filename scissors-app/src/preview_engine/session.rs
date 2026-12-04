@@ -183,7 +183,15 @@ impl PreviewSession {
         let result = self.run_on_pipeline(command, &superseded);
         if ticket != 0 {
             let mut pending = lock(&self.pending_seek);
-            if pending.is_some_and(|(pending, _)| pending == ticket) {
+            if let Some((pending_ticket, seconds)) = *pending
+                && pending_ticket == ticket
+            {
+                // The cached playback still holds the pre-seek position. A
+                // command that takes the pipeline next (e.g. `Play`) would
+                // otherwise make `snapshot` report it until that command ends.
+                if result.is_ok() {
+                    lock(&self.last_playback).position_seconds = seconds;
+                }
                 *pending = None;
             }
         }
@@ -242,6 +250,9 @@ impl PreviewSession {
     /// holds the pipeline, the last known playback is reported instead.
     #[must_use]
     pub fn snapshot(&self) -> PreviewSessionSnapshot {
+        // Read before the playback cache: `run` refreshes the cache before it
+        // clears the pending seek, so one of the two is always current.
+        let pending_seek = *lock(&self.pending_seek);
         let read = |pipeline: &Option<RunningPreviewProcess>| {
             pipeline
                 .as_ref()
@@ -276,7 +287,6 @@ impl PreviewSession {
                 playback
             },
         );
-        let pending_seek = *lock(&self.pending_seek);
         if let Some((_, seconds)) = pending_seek {
             playback.position_seconds = seconds;
         }
@@ -340,4 +350,41 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{PreviewCommand, PreviewSession, PreviewSessionConfig, PreviewSourceKind, lock};
+
+    fn session() -> PreviewSession {
+        PreviewSession::new_for_test(PreviewSessionConfig {
+            file_id: "test-cache".to_string(),
+            path: PathBuf::from("/tmp/test.mp4"),
+            source_kind: PreviewSourceKind::Video,
+            source_width: Some(1920),
+            source_height: Some(1080),
+            selected_audio_track: None,
+            duration_seconds: 12.5,
+            max_width: crate::preview_engine::DEFAULT_PREVIEW_MAX_WIDTH,
+            max_height: crate::preview_engine::DEFAULT_PREVIEW_MAX_HEIGHT,
+            fps: crate::preview_engine::DEFAULT_PREVIEW_FPS,
+            conversion_config: crate::conversion_runner::core_config_from_gpui(
+                &crate::settings::ConversionConfig::default(),
+            ),
+        })
+    }
+
+    #[test]
+    fn snapshot_reports_landed_seek_while_next_command_holds_pipeline() {
+        let session = session();
+        let seek = session.queue(PreviewCommand::SeekPrecise(7.0));
+        session.run(seek).expect("seek");
+
+        // Simulate `Play` holding the pipeline right after the seek landed.
+        let _pipeline = lock(&session.pipeline);
+
+        assert!((session.snapshot().playback.position_seconds - 7.0).abs() < f64::EPSILON);
+    }
 }
