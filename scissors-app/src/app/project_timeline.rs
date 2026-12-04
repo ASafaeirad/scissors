@@ -61,6 +61,16 @@ impl ScissorsRoot {
         self.preview_ui.project_timeline_view = Some(view);
     }
 
+    /// Keep the current zoom; pan only when playback starts outside the view.
+    pub(super) fn reveal_project_playhead(&mut self) {
+        let time = self.preview_ui.playback.current_time();
+        let mut view = self.project_timeline_view();
+        if time < view.start || time >= view.start + view.span {
+            view.start = view.span.mul_add(-0.1, time).max(0.0);
+            self.preview_ui.project_timeline_view = Some(view);
+        }
+    }
+
     fn pan_project_timeline(&mut self, start: f64) {
         let mut view = self.project_timeline_view();
         view.start = start.max(0.0);
@@ -1855,6 +1865,32 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear());
         assert!(cx.debug_bounds("project-lane-V1").is_some());
         assert!(cx.debug_bounds("project-lane-A1").is_some());
+    }
+
+    #[test]
+    fn revealing_playhead_pans_only_when_outside_the_visible_range() {
+        let mut root = crate::app::project::tests::project();
+        assert!(root.add_library_clip("source"));
+        root.preview_ui.playback =
+            preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
+        let _ = root.preview_ui.playback.seek_to_percent(0.5);
+        let time = root.preview_ui.playback.current_time();
+        assert!(time > 0.0);
+        for start in [0.0, time + 2.0, time - 1.0] {
+            let view = TimelineView { start, span: 1.0 };
+            root.preview_ui.project_timeline_view = Some(view);
+            root.reveal_project_playhead();
+            let revealed = root.project_timeline_view();
+            assert!((revealed.span - view.span).abs() < f64::EPSILON);
+            assert!(time >= revealed.start && time < revealed.start + revealed.span);
+        }
+        let visible = TimelineView {
+            start: time - 0.5,
+            span: 1.0,
+        };
+        root.preview_ui.project_timeline_view = Some(visible);
+        root.reveal_project_playhead();
+        assert_eq!(root.project_timeline_view(), visible);
     }
 
     #[test]

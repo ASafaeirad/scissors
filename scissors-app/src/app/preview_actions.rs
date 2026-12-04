@@ -1880,6 +1880,9 @@ impl ScissorsRoot {
         }
 
         let command = self.preview_ui.playback.toggle_play();
+        if command.play && self.project.enabled {
+            self.reveal_project_playhead();
+        }
         self.apply_preview_media_command(command, true, cx)
     }
 
