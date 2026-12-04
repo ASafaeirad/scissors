@@ -307,6 +307,15 @@ fn ffmpeg_preview_session_can_play_pause_and_seek() {
     session.command(PreviewCommand::Pause).expect("pause");
     let played_position = session.snapshot().playback.position_seconds;
 
+    let frame_generation = session.snapshot().frame_generation;
+    session
+        .command(PreviewCommand::SeekFast(0.5))
+        .expect("scrub");
+    let scrub = session.snapshot();
+    assert!(!scrub.playback.playing);
+    assert!(scrub.frame_generation > frame_generation);
+    assert!(session.latest_frame().is_some());
+
     session
         .command(PreviewCommand::SeekPrecise(1.0))
         .expect("seek");

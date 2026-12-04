@@ -150,10 +150,6 @@ pub struct TimelineDragEnd {
     pub cuts: Option<Vec<CutSegment>>,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Playback state exposes independent UI capabilities and button states."
-)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewPlaybackState {
     is_image: bool,
