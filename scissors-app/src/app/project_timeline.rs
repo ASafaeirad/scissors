@@ -532,7 +532,7 @@ impl ProjectTimelineState {
 }
 
 /// The track header column, beside the ruler and every lane.
-const HEADER_WIDTH: f32 = 184.0;
+const HEADER_WIDTH: f32 = 208.0;
 const RULER_HEIGHT: f32 = 28.0;
 const VIDEO_LANE_HEIGHT: f32 = 72.0;
 const AUDIO_LANE_HEIGHT: f32 = 48.0;
@@ -545,8 +545,6 @@ const VIDEO_WAVEFORM_HEIGHT: f32 = 14.0;
 /// Audio clips fill the space under their header with the waveform.
 const AUDIO_WAVEFORM_HEIGHT: f32 = AUDIO_LANE_HEIGHT - CLIP_HEADER_HEIGHT - 2.0 * CLIP_INSET;
 const TRIM_HANDLE_WIDTH: f32 = 8.0;
-/// Lanes scroll vertically past this height.
-const MAX_LANES_HEIGHT: f32 = 248.0;
 /// Room beside the scrollbar for each scroll arrow. The ruler and lanes leave the same room
 /// on their right, so all three share their left edge and width.
 const SCROLL_ARROW_WIDTH: f32 = 20.0;
@@ -584,9 +582,9 @@ pub(super) fn project_timeline(
                 cx.notify();
             }
         }))
-        .flex_none()
+        .size_full()
         .min_w_0()
-        .w_full()
+        .min_h_0()
         .p(theme::ui_rem(16.0))
         .flex()
         .flex_col()
@@ -627,9 +625,11 @@ pub(super) fn project_timeline(
         .child(
             div()
                 .id("project-timeline-lanes")
-                .max_h(theme::ui_rem(MAX_LANES_HEIGHT))
+                .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .flex()
+                .items_start()
                 .pr(theme::ui_rem(SCROLL_ARROW_WIDTH))
                 .child(
                     div()
@@ -1040,6 +1040,16 @@ fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stat
         )
 }
 
+/// What a track is for, under its label: the primary video track carries the main
+/// picture and the others layer over it.
+const fn track_role(kind: TrackKind, primary: bool) -> &'static str {
+    match (kind, primary) {
+        (TrackKind::Video, true) => "Main video",
+        (TrackKind::Video, false) => "Overlay",
+        (TrackKind::Audio, _) => "Audio",
+    }
+}
+
 fn track_header(
     state: &ProjectTimelineState,
     index: usize,
@@ -1049,10 +1059,6 @@ fn track_header(
     let scheme = &state.scheme;
     let track = state.tracks[index];
     let name = state.tracks.name(index);
-    let (badge, on_badge) = match track.kind {
-        TrackKind::Video => (scheme.primary_container, scheme.on_primary_container),
-        TrackKind::Audio => (scheme.tertiary_container, scheme.on_tertiary_container),
-    };
     let mut toggle = |id: &str, symbol: Symbol, label: String, value: TrackToggle| {
         m3::IconButton::new(format!("track-{id}-{index}"), symbol, label)
             .size(m3::IconButtonSize::ExtraSmall)
@@ -1112,28 +1118,28 @@ fn track_header(
         .h(theme::ui_rem(lane_height(track.kind)))
         .flex()
         .items_center()
-        .gap(theme::ui_rem(2.0))
-        .pl(theme::ui_rem(8.0))
-        .rounded_l(theme::ui_rem(shape::CORNER_SMALL))
-        .bg(color(scheme.surface_container))
+        .pl(theme::ui_rem(12.0))
+        .gap(theme::ui_rem(8.0))
+        .pr(theme::ui_rem(8.0))
         .child(
             div()
-                .flex_none()
-                .min_w(theme::ui_rem(28.0))
-                .mr(theme::ui_rem(6.0))
-                .px(theme::ui_rem(4.0))
-                .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-                .bg(color(badge))
-                .text_color(color(on_badge))
-                .m3_type(typography::LABEL_MEDIUM)
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .justify_center()
                 .flex_col()
-                .items_center()
-                .child(state.tracks.label(index))
-                .when(index == state.tracks.primary(), |badge| {
-                    badge.child(div().m3_type(typography::LABEL_SMALL).child("Primary"))
-                }),
+                .child(
+                    div()
+                        .m3_type(typography::TITLE_SMALL)
+                        .text_color(color(scheme.on_surface))
+                        .child(state.tracks.label(index)),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .m3_type(typography::BODY_SMALL)
+                        .text_color(color(scheme.on_surface_variant))
+                        .child(track_role(track.kind, index == state.tracks.primary())),
+                ),
         )
         .children(visibility)
         .child(mute)
@@ -1207,7 +1213,7 @@ fn lane(
         .flex_none()
         .relative()
         .overflow_hidden()
-        .rounded_r(theme::ui_rem(shape::CORNER_SMALL))
+        .rounded(theme::ui_rem(shape::CORNER_SMALL))
         .bg(color(scheme.surface_container))
         .cursor_pointer()
         .on_click(cx.listener(move |root, event: &gpui::ClickEvent, _, cx| {
@@ -2279,6 +2285,13 @@ mod tests {
         assert!(ticks.contains(&(20.0, true)));
         assert_eq!(ticks.iter().filter(|(_, major)| *major).count(), 2);
         assert!(ticks.iter().all(|(time, _)| (3.0..=23.0).contains(time)));
+    }
+
+    #[test]
+    fn track_headers_name_the_main_video_overlays_and_audio() {
+        assert_eq!(track_role(TrackKind::Video, true), "Main video");
+        assert_eq!(track_role(TrackKind::Video, false), "Overlay");
+        assert_eq!(track_role(TrackKind::Audio, false), "Audio");
     }
 
     #[test]
