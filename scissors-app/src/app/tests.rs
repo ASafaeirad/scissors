@@ -1244,6 +1244,7 @@ mod scissors_root_config {
             state.take_next(),
             Some(TrimPreviewSeekRequest {
                 seconds: 30.0,
+                precise: true,
                 pause_first: false,
             })
         );
@@ -1268,6 +1269,7 @@ mod scissors_root_config {
             state.take_next(),
             Some(TrimPreviewSeekRequest {
                 seconds: 10.0,
+                precise: false,
                 pause_first: true,
             })
         );
@@ -1277,9 +1279,21 @@ mod scissors_root_config {
             state.take_next(),
             Some(TrimPreviewSeekRequest {
                 seconds: 20.0,
+                precise: false,
                 pause_first: false,
             })
         );
+    }
+
+    #[test]
+    fn trim_preview_seek_state_keeps_trim_previews_precise() {
+        let mut state = TrimPreviewSeekState::default();
+        state.begin_drag(30.0);
+        state.queue(60.0);
+
+        let request = state.take_next().expect("trim preview");
+        assert!(request.precise);
+        assert_eq!(request.seconds, 60.0);
     }
 
     #[test]
@@ -1517,7 +1531,8 @@ mod scissors_root_config {
         assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
 
         assert!(root.end_preview_timeline_drag());
-        assert!(root.preview_ui.playback.is_playing());
+        assert!(!root.preview_ui.playback.is_playing());
+        assert_eq!(root.preview_ui.trim_preview_seek.pending_seconds, None);
         assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
         assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
         assert!(!root.preview_ui.trim_preview_seek.finish_after_restore);
@@ -1548,8 +1563,10 @@ mod scissors_root_config {
         );
         assert!(root.preview_ui.trim_preview_seek.finish_after_restore);
 
+        root.preview_ui.playback.handle_play();
         assert!(root.commit_preview_timeline_seek_at_position(point(px(50.0), px(0.0))));
 
+        assert!(!root.preview_ui.playback.is_playing());
         assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
         assert_eq!(root.preview_ui.trim_preview_seek.pending_seconds, None);
         assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
