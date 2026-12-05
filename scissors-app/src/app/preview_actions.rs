@@ -575,13 +575,16 @@ impl ScissorsRoot {
     }
 
     pub(super) const fn preview_media_snapshot_sync_blocked(&self) -> bool {
-        self.preview_ui.playback.dragging().is_some() || self.preview_ui.transport.scrub.is_active()
+        self.preview_ui.playback.dragging().is_some()
+            || self.preview_ui.transport.scrub.is_active()
+            || self.preview_ui.transport.discrete_pending()
     }
 
     pub(super) fn clear_preview_runtime(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<(), crate::preview_engine::PreviewEngineError> {
+        self.preview_ui.preview_axis_time = None;
         self.preview_ui.transport.invalidate_session();
         let stop_result = self
             .preview_ui
@@ -1886,7 +1889,11 @@ impl ScissorsRoot {
             })
     }
 
-    fn queue_trim_preview_seek(&mut self, seconds: f64, cx: Option<&Context<Self>>) -> bool {
+    pub(super) fn queue_trim_preview_seek(
+        &mut self,
+        seconds: f64,
+        cx: Option<&Context<Self>>,
+    ) -> bool {
         if !seconds.is_finite() || !self.trim_preview_seek_available() {
             return false;
         }
@@ -1898,7 +1905,7 @@ impl ScissorsRoot {
         true
     }
 
-    fn finish_trim_preview_seek(&mut self, cx: Option<&Context<Self>>) -> bool {
+    pub(super) fn finish_trim_preview_seek(&mut self, cx: Option<&Context<Self>>) -> bool {
         if !self.preview_ui.transport.scrub.finish() {
             return false;
         }
@@ -1986,6 +1993,9 @@ impl ScissorsRoot {
         precise_seek: bool,
         cx: Option<&Context<Self>>,
     ) -> bool {
+        if command.seek_to.is_some() || command.play {
+            self.preview_ui.preview_axis_time = None;
+        }
         let transport = &mut self.preview_ui.transport;
         let Some(session) = self.preview_ui.session.as_deref() else {
             return self.apply_preview_command_to_local_state(command);
@@ -1993,7 +2003,9 @@ impl ScissorsRoot {
 
         if let Some(request) = transport.issue_discrete(session, command, precise_seek) {
             if let Some(request) = transport.dispatch_discrete(request, cx.is_some()) {
+                let stamp = request.stamp;
                 let result = request.run(session);
+                transport.complete(stamp);
                 self.preview_ui.runtime_error = result.err().map(|error| error.to_string());
                 if self.preview_ui.runtime_error.is_some() {
                     return false;

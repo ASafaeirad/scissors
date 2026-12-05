@@ -86,7 +86,10 @@ impl ScissorsRoot {
             library: &self.project.library,
             is_processing: self.is_processing,
             snap: self.preview_ui.timeline_snap,
-            playhead: self.preview_ui.playback.current_time(),
+            playhead: match self.preview_ui.preview_axis_time {
+                Some(time) => time,
+                None => self.preview_ui.playback.current_time(),
+            },
             export_open: self.export_ui.open,
         }
     }

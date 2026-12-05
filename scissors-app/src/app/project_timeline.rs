@@ -49,6 +49,60 @@ const MAX_SPAN: f64 = 86400.0 * 7.0;
 const SLIDER_MIN_SPAN: f64 = 1.0;
 
 impl ScissorsRoot {
+    /// Hover requests share the bounded, latest-only scrub worker. Playback state
+    /// stays at the edit playhead while the decoder temporarily shows another frame.
+    fn update_preview_axis(
+        &mut self,
+        position: Point<Pixels>,
+        pressed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.preview_ui.preview_axis_enabled
+            || self.is_processing
+            || self.preview_ui.playback.is_playing()
+            || pressed
+            || self.preview_ui.playback.dragging().is_some()
+        {
+            self.clear_preview_axis(cx);
+            return;
+        }
+        let Some(bounds) = self.preview_ui.timeline_track_bounds else {
+            return;
+        };
+        if position.x < bounds.left() || position.x > bounds.right() || position.y < bounds.top() {
+            self.clear_preview_axis(cx);
+            return;
+        }
+        let view = self.project_timeline_view();
+        let fraction = f64::from((position.x - bounds.left()).as_f32())
+            / f64::from(bounds.size.width.as_f32()).max(1.0);
+        // Sub-frame pointer moves do no work; use source cadence when known.
+        let fps = self
+            .selected_source_metadata()
+            .and_then(|metadata| metadata.frame_rate)
+            .filter(|fps| fps.is_finite() && *fps > 0.0)
+            .unwrap_or(30.0);
+        let time = ((view.start + fraction * view.span) * fps).floor() / fps;
+        let time = time.clamp(0.0, self.project_duration());
+        if self.preview_ui.preview_axis_time == Some(time) {
+            return;
+        }
+        self.preview_ui.preview_axis_time = Some(time);
+        self.preview_ui
+            .transport
+            .scrub
+            .begin_hover(self.preview_ui.playback.current_time());
+        self.queue_trim_preview_seek(time, Some(cx));
+        cx.notify();
+    }
+
+    fn clear_preview_axis(&mut self, cx: &mut Context<Self>) {
+        if self.preview_ui.preview_axis_time.take().is_some() {
+            self.finish_trim_preview_seek(Some(cx));
+            cx.notify();
+        }
+    }
+
     pub(super) fn project_timeline_view(&self) -> TimelineView {
         self.preview_ui
             .project_timeline_view
@@ -453,6 +507,8 @@ pub(super) struct ProjectTimelineState {
     pub(super) view: TimelineView,
     pub(super) enabled: bool,
     pub(super) snap: bool,
+    pub(super) preview_axis_enabled: bool,
+    pub(super) preview_axis_time: Option<f64>,
     pub(super) can_undo: bool,
     pub(super) can_redo: bool,
     pub(super) menu: Option<TimelineMenu>,
@@ -480,7 +536,8 @@ impl ProjectTimelineState {
         self.selected_editable()
             && self.selected_clip().is_some_and(|(_, source)| {
                 let (start, length) = clip_extent(source);
-                self.current - start >= 0.05 && start + length - self.current >= 0.05
+                self.preview_axis_time.unwrap_or(self.current) - start >= 0.05
+                    && start + length - self.preview_axis_time.unwrap_or(self.current) >= 0.05
             })
     }
 
@@ -492,8 +549,8 @@ impl ProjectTimelineState {
                 self.clips.iter().any(|(placement, source)| {
                     let (start, length) = clip_extent(source);
                     placement.track == selected.track
-                        && self.current - start >= 0.05
-                        && start + length - self.current >= 0.05
+                        && self.preview_axis_time.unwrap_or(self.current) - start >= 0.05
+                        && start + length - self.preview_axis_time.unwrap_or(self.current) >= 0.05
                 })
             })
     }
@@ -559,6 +616,8 @@ pub(super) fn project_timeline(
         .flex_col()
         .gap(theme::ui_rem(TIMELINE_ROW_GAP))
         .text_color(color(scheme.on_surface))
+        .relative()
+        .child(preview_axis_pointer_listener(cx.entity()))
         .on_pinch(cx.listener(|root, event: &PinchEvent, _, cx| {
             root.zoom_project_timeline(1.0 + f64::from(event.delta));
             cx.stop_propagation();
@@ -721,6 +780,17 @@ fn toolbar(
                     if root.remove_selected_project_clip() {
                         cx.notify();
                     }
+                })),
+        )
+        .child(
+            m3::Chip::new("preview-axis-toggle", "Preview axis", m3::ChipKind::Filter)
+                .selected(state.preview_axis_enabled)
+                .enabled(state.enabled)
+                .build(scheme, window, cx)
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.clear_preview_axis(cx);
+                    root.preview_ui.preview_axis_enabled = !root.preview_ui.preview_axis_enabled;
+                    cx.notify();
                 })),
         )
         .child(
@@ -924,6 +994,48 @@ fn add_track_button(
         .children(timeline_menu(state, MenuTarget::AddTrack, window, cx))
 }
 
+/// GPUI suppresses hitbox hover after keyboard input until a click or scroll.
+/// The timeline needs actual pointer motion even in that modality (Space pauses
+/// playback), so register a bounds-checked mouse listener without hover styling.
+fn preview_axis_pointer_listener(owner: Entity<ScissorsRoot>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+                if phase != gpui::DispatchPhase::Bubble {
+                    return;
+                }
+                owner.update(cx, |root, cx| {
+                    if bounds.contains(&event.position) {
+                        root.update_preview_axis(
+                            event.position,
+                            event.pressed_button.is_some(),
+                            cx,
+                        );
+                    } else {
+                        root.clear_preview_axis(cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
+}
+
+fn preview_axis_line(state: &ProjectTimelineState) -> Option<gpui::Div> {
+    state.preview_axis_time.map(|time| {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(relative(state.view.fraction(time)))
+            .w(theme::ui_rem(1.0))
+            .bg(color(state.scheme.preview_axis))
+    })
+}
+
 fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stateful<gpui::Div> {
     let scheme = &state.scheme;
     let view = state.view;
@@ -1018,6 +1130,7 @@ fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stat
                         .bg(color(scheme.primary)),
                 ),
         )
+        .children(preview_axis_line(state))
 }
 
 /// What a track is for, under its label: the primary video track carries the main
@@ -1172,6 +1285,7 @@ fn lanes(
                 .left(relative(state.view.fraction(state.current)))
                 .bg(color(state.scheme.primary)),
         )
+        .children(preview_axis_line(state))
 }
 
 fn lane(
@@ -1720,6 +1834,63 @@ mod tests {
                     }))
             })
         }
+    }
+
+    #[test]
+    fn keyboard_pause_then_hover_previews_without_clicking_playhead() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            window.activate_window();
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            let root = cx.new(|_| {
+                let mut root = crate::app::project::tests::project();
+                root.active_view = ActiveView::Workspace;
+                root.add_library_clip("source");
+                root.preview_ui.playback =
+                    preview_playback_state(PreviewMediaKind::Video, 10.0, None, None);
+                root.preview_ui.preview_axis_enabled = true;
+                let entry = root.selected_source_metadata_entry();
+                let request = root.selected_preview_runtime_request(&entry).unwrap();
+                root.preview_ui.session =
+                    Some(Arc::new(PreviewSession::new_for_test(request.config)));
+                root.preview_ui.playback.handle_play();
+                root
+            });
+            TimelineTestView { root, focus }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_keystrokes("space");
+        assert!(!root.read_with(cx, |root, _| root.preview_ui.playback.is_playing()));
+        let bounds = root.read_with(cx, |root, _| root.preview_ui.timeline_track_bounds.unwrap());
+        cx.simulate_mouse_move(
+            point(bounds.left() + bounds.size.width * 0.6, bounds.center().y),
+            None,
+            Modifiers::default(),
+        );
+        root.read_with(cx, |root, _| {
+            assert!(
+                root.preview_ui.preview_axis_time.is_some(),
+                "hover axis missing"
+            );
+            assert!(
+                root.preview_ui.transport.scrub.is_active(),
+                "hover seek missing"
+            );
+            assert!(root.preview_ui.playback.current_time().abs() < f64::EPSILON);
+        });
+        cx.simulate_mouse_move(
+            point(
+                bounds.left() + bounds.size.width * 0.7,
+                bounds.bottom() + px(28.0),
+            ),
+            None,
+            Modifiers::default(),
+        );
+        assert!(root.read_with(cx, |root, _| root.preview_ui.preview_axis_time.is_some()));
+        cx.simulate_mouse_move(point(px(-10.0), px(-10.0)), None, Modifiers::default());
+        assert!(root.read_with(cx, |root, _| root.preview_ui.preview_axis_time.is_none()));
     }
 
     #[test]

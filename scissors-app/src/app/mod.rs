@@ -331,6 +331,8 @@ struct PreviewUiState {
     first_clip_zoomed: bool,
     /// Clip moves and trims snap to clip edges and the playhead.
     timeline_snap: bool,
+    preview_axis_enabled: bool,
+    preview_axis_time: Option<f64>,
     timeline_menu: Option<project_timeline::TimelineMenu>,
     playback_file_id: Option<String>,
     playback: PreviewPlaybackState,
@@ -371,6 +373,8 @@ impl Default for PreviewUiState {
             project_timeline_view: None,
             first_clip_zoomed: false,
             timeline_snap: true,
+            preview_axis_enabled: false,
+            preview_axis_time: None,
             timeline_menu: None,
             playback_file_id: None,
             playback: PreviewPlaybackState::new(false),
