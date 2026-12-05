@@ -7,7 +7,7 @@ impl ScissorsRoot {
         &mut self,
         event: &gpui::KeyDownEvent,
         root_focus: &FocusHandle,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
@@ -25,11 +25,16 @@ impl ScissorsRoot {
         // Space plays and pauses from anywhere in the workspace, like other editors. Text fields
         // keep it for typing, and controls that claim Space stop propagation before it gets here.
         let playback_shortcut = key == "space" && !text_input_has_focus(window);
+        let toggle_shortcut = matches!(key, "s" | "p")
+            && self.project.enabled
+            && !self.is_processing
+            && !text_input_has_focus(window);
         if (event.is_held || modifiers.modified()) && !history_shortcut
             || window.focused(cx).is_some()
                 && !root_focus.is_focused(window)
                 && !timeline_shortcut
                 && !playback_shortcut
+                && !toggle_shortcut
             || self.active_view != ActiveView::Workspace
             || self.settings_ui.is_present
             || self.drag_drop_ui.is_present
@@ -53,8 +58,13 @@ impl ScissorsRoot {
                 self.space_toggled_playback = toggled;
                 toggled
             }
-            "s" if self.preview_timeline_enabled() => {
-                self.focus_registered_control(PREVIEW_SEEK_FOCUS_ID, window, cx)
+            "s" if toggle_shortcut => {
+                self.toggle_timeline_snap();
+                true
+            }
+            "p" if toggle_shortcut => {
+                self.toggle_preview_axis(cx);
+                true
             }
             "x" if self.project.enabled => self.split_project_clip_at_playhead(),
             "x" => self.toggle_preview_cut_at_playhead(),
@@ -263,11 +273,31 @@ mod tests {
     }
 
     #[test]
-    fn seek_shortcut_focuses_timeline_and_arrow_keys_seek() {
+    fn timeline_toggle_shortcuts_respect_text_focus_and_modifiers() {
+        let mut app = TestAppContext::single();
+        let (root, cx) = preview_window(&mut app);
+        root.update(cx, |root, _| root.project.enabled = true);
+        focus(&root, PREVIEW_SEEK_FOCUS_ID, cx);
+        cx.simulate_keystrokes("s p");
+        assert!(root.read_with(cx, |root, _| !root.preview_ui.timeline_snap
+            && root.preview_ui.preview_axis_enabled));
+        focus(&root, "text-field", cx);
+        cx.simulate_keystrokes("s p");
+        focus(&root, "other-control", cx);
+        cx.simulate_keystrokes("ctrl-s ctrl-p");
+        assert!(root.read_with(cx, |root, _| !root.preview_ui.timeline_snap
+            && root.preview_ui.preview_axis_enabled));
+        cx.simulate_keystrokes("s p");
+        assert!(root.read_with(cx, |root, _| root.preview_ui.timeline_snap
+            && !root.preview_ui.preview_axis_enabled));
+    }
+
+    #[test]
+    fn focused_timeline_arrow_keys_seek() {
         let mut app = TestAppContext::single();
         let (root, cx) = preview_window(&mut app);
         let before = root.read_with(cx, |root, _| root.preview_ui.playback.current_time());
-        cx.simulate_keystrokes("s");
+        focus(&root, PREVIEW_SEEK_FOCUS_ID, cx);
         cx.update(|window, cx| {
             root.update(cx, |root, cx| {
                 let seek = root.ensure_focus(

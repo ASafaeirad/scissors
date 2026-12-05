@@ -247,7 +247,15 @@ impl ScissorsRoot {
         self.remove_project_clip(&id)
     }
 
-    fn toggle_timeline_snap(&mut self) {
+    pub(super) fn toggle_preview_axis(&mut self, cx: &mut Context<Self>) {
+        if self.is_processing {
+            return;
+        }
+        self.clear_preview_axis(cx);
+        self.preview_ui.preview_axis_enabled = !self.preview_ui.preview_axis_enabled;
+    }
+
+    pub(super) fn toggle_timeline_snap(&mut self) {
         if self.is_processing {
             return;
         }
@@ -788,8 +796,7 @@ fn toolbar(
                 .enabled(state.enabled)
                 .build(scheme, window, cx)
                 .on_click(cx.listener(|root, _, _, cx| {
-                    root.clear_preview_axis(cx);
-                    root.preview_ui.preview_axis_enabled = !root.preview_ui.preview_axis_enabled;
+                    root.toggle_preview_axis(cx);
                     cx.notify();
                 })),
         )
