@@ -18,6 +18,7 @@ mod metadata;
 mod motion;
 mod preview_actions;
 mod preview_panel;
+mod preview_transport;
 mod primitives;
 mod project;
 mod project_file;
@@ -100,8 +101,8 @@ use crate::{
     },
     preview_engine::{
         DEFAULT_PREVIEW_FPS, DEFAULT_PREVIEW_MAX_HEIGHT, DEFAULT_PREVIEW_MAX_WIDTH,
-        MIN_PREVIEW_DIMENSION, PreviewCommand, PreviewRenderPresentation, PreviewSession,
-        PreviewSessionConfig, PreviewSourceKind as EnginePreviewSourceKind, PreviewTransform,
+        MIN_PREVIEW_DIMENSION, PreviewRenderPresentation, PreviewSession, PreviewSessionConfig,
+        PreviewSourceKind as EnginePreviewSourceKind, PreviewTransform,
     },
     settings::{
         ConversionConfig, CropSettings, MetadataField, OverlaySettings, PresetDefinition,
@@ -219,7 +220,6 @@ const PREVIEW_DIMENSION_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(120)
 const PREVIEW_FILTER_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(120);
 const PREVIEW_FRAME_TICK_INTERVAL: Duration = Duration::from_millis(16);
 const TRIM_PREVIEW_SEEK_INTERVAL: Duration = Duration::from_millis(50);
-const TRIM_PREVIEW_SEEK_EPSILON_SECONDS: f64 = 1.0 / 240.0;
 
 #[derive(Default)]
 struct TitlebarDragState {
@@ -342,8 +342,7 @@ struct PreviewUiState {
     render_presentation: PreviewRenderPresentation,
     rendered_presentation: PreviewRenderPresentation,
     session: Option<Arc<PreviewSession>>,
-    trim_preview_seek: TrimPreviewSeekState,
-    media_command_generation: u64,
+    transport: preview_transport::PreviewTransport,
     render_generation: u64,
     render_image: Option<Arc<RenderImage>>,
     runtime_error: Option<String>,
@@ -383,116 +382,12 @@ impl Default for PreviewUiState {
             render_presentation: PreviewRenderPresentation::default(),
             rendered_presentation: PreviewRenderPresentation::default(),
             session: None,
-            trim_preview_seek: TrimPreviewSeekState::default(),
-            media_command_generation: 0,
+            transport: preview_transport::PreviewTransport::default(),
             render_generation: 0,
             render_image: None,
             runtime_error: None,
             frame_tick_active: false,
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct TrimPreviewSeekState {
-    restore_seconds: Option<f64>,
-    pending_seconds: Option<f64>,
-    last_sent_seconds: Option<f64>,
-    worker_active: bool,
-    pause_before_next_seek: bool,
-    finish_after_restore: bool,
-    generation: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct TrimPreviewSeekRequest {
-    seconds: f64,
-    precise: bool,
-    pause_first: bool,
-}
-
-impl TrimPreviewSeekState {
-    const fn is_active(&self) -> bool {
-        self.restore_seconds.is_some()
-            || self.pending_seconds.is_some()
-            || self.worker_active
-            || self.finish_after_restore
-    }
-
-    fn reset(&mut self) {
-        let next_generation = self.generation.saturating_add(1);
-        *self = Self {
-            generation: next_generation,
-            ..Self::default()
-        };
-    }
-
-    fn begin_drag(&mut self, restore_seconds: f64) {
-        if self.finish_after_restore {
-            self.reset();
-        }
-        self.restore_seconds.get_or_insert(restore_seconds);
-        self.finish_after_restore = false;
-    }
-
-    const fn pause_before_next_seek(&mut self) {
-        self.pause_before_next_seek = true;
-    }
-
-    const fn queue(&mut self, seconds: f64) {
-        self.pending_seconds = Some(seconds);
-    }
-
-    fn take_next(&mut self) -> Option<TrimPreviewSeekRequest> {
-        loop {
-            let seconds = self.pending_seconds.take()?;
-            let is_restore = self.finish_after_restore
-                && self
-                    .restore_seconds
-                    .is_some_and(|restore| Self::seconds_match(restore, seconds));
-            if !is_restore
-                && self
-                    .last_sent_seconds
-                    .is_some_and(|last| Self::seconds_match(last, seconds))
-            {
-                continue;
-            }
-
-            self.last_sent_seconds = Some(seconds);
-            let request = TrimPreviewSeekRequest {
-                seconds,
-                precise: self.restore_seconds.is_some(),
-                pause_first: self.pause_before_next_seek,
-            };
-            self.pause_before_next_seek = false;
-            return Some(request);
-        }
-    }
-
-    fn finish(&mut self) -> bool {
-        let Some(restore_seconds) = self.restore_seconds else {
-            self.reset();
-            return false;
-        };
-        self.pending_seconds = Some(restore_seconds);
-        self.finish_after_restore = true;
-        true
-    }
-
-    fn complete_restore(&mut self, seconds: f64) -> bool {
-        if self.finish_after_restore
-            && self
-                .restore_seconds
-                .is_some_and(|restore| Self::seconds_match(restore, seconds))
-        {
-            self.reset();
-            return true;
-        }
-        false
-    }
-
-    fn seconds_match(first: f64, second: f64) -> bool {
-        (first - second).abs() < TRIM_PREVIEW_SEEK_EPSILON_SECONDS
     }
 }
 

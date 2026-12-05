@@ -479,7 +479,7 @@ impl ScissorsRoot {
         {
             if self.preview_ui.playback_file_id.as_deref() != Some("project") {
                 self.preview_ui.playback_file_id = Some("project".to_string());
-                self.preview_ui.trim_preview_seek.reset();
+                self.preview_ui.transport.scrub.reset();
                 self.preview_ui.playback = preview_playback_state(
                     PreviewMediaKind::Video,
                     self.project_duration(),
@@ -519,7 +519,7 @@ impl ScissorsRoot {
         let duration_seconds = preview_duration_seconds(metadata);
 
         if self.preview_ui.playback_file_id.as_deref() != selected_file_id {
-            self.preview_ui.trim_preview_seek.reset();
+            self.preview_ui.transport.scrub.reset();
             self.preview_ui.playback_file_id = selected_file_id.map(str::to_string);
             self.preview_ui.playback = preview_playback_state(
                 media_kind,
@@ -575,14 +575,14 @@ impl ScissorsRoot {
     }
 
     pub(super) const fn preview_media_snapshot_sync_blocked(&self) -> bool {
-        self.preview_ui.playback.dragging().is_some()
-            || self.preview_ui.trim_preview_seek.is_active()
+        self.preview_ui.playback.dragging().is_some() || self.preview_ui.transport.scrub.is_active()
     }
 
     pub(super) fn clear_preview_runtime(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<(), crate::preview_engine::PreviewEngineError> {
+        self.preview_ui.transport.invalidate_session();
         let stop_result = self
             .preview_ui
             .session
@@ -595,7 +595,6 @@ impl ScissorsRoot {
         self.preview_ui.preview_dimensions_debounce_until = None;
         self.preview_ui.runtime_key = None;
         self.preview_ui.pending_runtime_key = None;
-        self.preview_ui.trim_preview_seek.reset();
         self.preview_ui.render_generation = 0;
         self.preview_ui.runtime_error = None;
         stop_result
@@ -1636,13 +1635,13 @@ impl ScissorsRoot {
 
         if self.preview_ui.playback.dragging().is_none() {
             if target == TimelineDragTarget::Scrub {
-                self.cancel_trim_preview_seek();
+                self.preview_ui.transport.scrub.reset();
                 let (command, _) = self
                     .update_project_playhead(PlayheadChange::Scrub, |playback| {
                         playback.seek_to_percent(percent)
                     });
                 if command.pause && self.trim_preview_seek_available() {
-                    self.preview_ui.trim_preview_seek.pause_before_next_seek();
+                    self.preview_ui.transport.scrub.pause_before_next_seek();
                 }
                 self.apply_preview_command_to_local_state(command);
                 if let Some(preview_seek_to) = command.seek_to {
@@ -1657,10 +1656,11 @@ impl ScissorsRoot {
             let was_playing = self.preview_ui.playback.is_playing();
             if self.trim_preview_seek_available() {
                 self.preview_ui
-                    .trim_preview_seek
+                    .transport
+                    .scrub
                     .begin_drag(self.preview_ui.playback.current_time());
                 if was_playing {
-                    self.preview_ui.trim_preview_seek.pause_before_next_seek();
+                    self.preview_ui.transport.scrub.pause_before_next_seek();
                 }
             }
             if was_playing {
@@ -1731,7 +1731,6 @@ impl ScissorsRoot {
         if !self.preview_timeline_enabled() {
             return false;
         }
-        self.cancel_trim_preview_seek();
         let (command, _) = self.update_project_playhead(PlayheadChange::Seek(track), |playback| {
             playback.seek_once_to_percent(percent)
         });
@@ -1758,10 +1757,6 @@ impl ScissorsRoot {
             .dragging()
             .is_some_and(|target| target != TimelineDragTarget::Scrub);
         let end = self.preview_ui.playback.end_drag();
-        if !was_trim_drag {
-            // Invalidate the scrub worker before issuing the final precise seek.
-            self.cancel_trim_preview_seek();
-        }
         let mut changed = self.apply_preview_media_command(end.command, true, cx);
         if let Some(trim) = end.trim {
             changed |= self.update_selected_config(|config| {
@@ -1822,7 +1817,6 @@ impl ScissorsRoot {
         let percent = next_time / duration;
 
         if target == TimelineDragTarget::Scrub {
-            self.cancel_trim_preview_seek();
             let (command, _) = self
                 .update_project_playhead(PlayheadChange::Seek(None), |playback| {
                     playback.seek_once_to_percent(percent)
@@ -1863,7 +1857,6 @@ impl ScissorsRoot {
             return false;
         }
         let time = (self.preview_ui.playback.current_time() + seconds).clamp(0.0, duration);
-        self.cancel_trim_preview_seek();
         let (command, _) = self.update_project_playhead(PlayheadChange::Seek(None), |playback| {
             playback.seek_once_to_percent(time / duration)
         });
@@ -1898,153 +1891,93 @@ impl ScissorsRoot {
             return false;
         }
 
-        self.preview_ui.trim_preview_seek.queue(seconds);
+        self.preview_ui.transport.scrub.queue(seconds);
         if let Some(cx) = cx {
-            self.start_trim_preview_seek_worker(cx);
+            self.start_preview_transport_worker(cx);
         }
         true
     }
 
     fn finish_trim_preview_seek(&mut self, cx: Option<&Context<Self>>) -> bool {
-        if !self.preview_ui.trim_preview_seek.finish() {
+        if !self.preview_ui.transport.scrub.finish() {
             return false;
         }
         if let Some(cx) = cx {
-            self.start_trim_preview_seek_worker(cx);
+            self.start_preview_transport_worker(cx);
         }
         true
     }
 
-    fn cancel_trim_preview_seek(&mut self) -> bool {
-        if !self.preview_ui.trim_preview_seek.is_active() {
-            return false;
-        }
-        self.preview_ui.trim_preview_seek.reset();
-        true
-    }
-
-    fn start_trim_preview_seek_worker(&mut self, cx: &Context<Self>) {
-        if self.preview_ui.trim_preview_seek.worker_active {
-            return;
-        }
+    fn start_preview_transport_worker(&mut self, cx: &Context<Self>) {
         let Some(session) = self.preview_ui.session.clone() else {
             return;
         };
+        let Some(epoch) = self.preview_ui.transport.start_worker() else {
+            return;
+        };
 
-        self.preview_ui.trim_preview_seek.worker_active = true;
-        let generation = self.preview_ui.trim_preview_seek.generation;
         cx.spawn(async move |this, cx| {
             loop {
                 let request = this
-                    .update(cx, |root, _cx| root.take_next_trim_preview_seek(generation))
+                    .update(cx, |root, _| {
+                        root.preview_ui.transport.take_next(epoch, &session)
+                    })
                     .ok()
                     .flatten();
                 let Some(request) = request else {
-                    let should_continue = this
-                        .update(cx, move |root, _cx| {
-                            if root.preview_ui.trim_preview_seek.generation != generation {
-                                return false;
-                            }
-                            if root.preview_ui.trim_preview_seek.pending_seconds.is_some() {
-                                return true;
-                            }
-                            root.preview_ui.trim_preview_seek.worker_active = false;
-                            false
-                        })
-                        .unwrap_or(false);
-                    if should_continue {
-                        continue;
-                    }
                     break;
                 };
 
-                let generation_matches = this
-                    .update(cx, move |root, _cx| {
-                        root.preview_ui.trim_preview_seek.generation == generation
-                    })
-                    .unwrap_or(false);
-                if !generation_matches {
-                    break;
-                }
-
-                // Queue on the UI executor so a release can supersede this seek
-                // even if its background task has not started yet.
-                let seek = session.queue(if request.precise {
-                    PreviewCommand::SeekPrecise(request.seconds)
-                } else {
-                    PreviewCommand::SeekFast(request.seconds)
-                });
                 let started_at = Instant::now();
+                let stamp = request.stamp;
                 let result = cx
                     .background_spawn({
                         let session = Arc::clone(&session);
-                        async move {
-                            if request.pause_first {
-                                session.command(PreviewCommand::Pause)?;
-                            }
-                            session.run(seek)
-                        }
+                        async move { request.run(&session) }
                     })
                     .await;
 
-                let should_stop = this
-                    .update(cx, move |root, cx| {
-                        root.finish_trim_preview_seek_request(
-                            generation,
-                            request.seconds,
-                            result,
-                            cx,
-                        )
-                    })
-                    .unwrap_or(true);
-                if should_stop {
-                    break;
-                }
+                this.update(cx, move |root, cx| {
+                    let completion = root.preview_ui.transport.complete(stamp);
+                    if let Some(scrub_generation) = completion.scrub_cooldown {
+                        let delay = TRIM_PREVIEW_SEEK_INTERVAL.saturating_sub(started_at.elapsed());
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(delay).await;
+                            this.update(cx, |root, cx| {
+                                if root
+                                    .preview_ui
+                                    .transport
+                                    .end_scrub_cooldown(epoch, scrub_generation)
+                                {
+                                    root.start_preview_transport_worker(cx);
+                                }
+                            })
+                            .ok();
+                        })
+                        .detach();
+                    }
+                    if !completion.publish {
+                        return;
+                    }
 
-                cx.background_executor()
-                    .timer(TRIM_PREVIEW_SEEK_INTERVAL.saturating_sub(started_at.elapsed()))
-                    .await;
+                    root.apply_preview_transport_result(result, cx);
+                })
+                .ok();
             }
         })
         .detach();
     }
 
-    fn take_next_trim_preview_seek(&mut self, generation: u64) -> Option<TrimPreviewSeekRequest> {
-        let trim_preview_seek = &mut self.preview_ui.trim_preview_seek;
-        if trim_preview_seek.generation != generation {
-            return None;
-        }
-        trim_preview_seek.take_next()
-    }
-
-    fn finish_trim_preview_seek_request(
+    fn apply_preview_transport_result(
         &mut self,
-        generation: u64,
-        seconds: f64,
         result: Result<(), PreviewEngineError>,
         cx: &mut Context<Self>,
-    ) -> bool {
-        let trim_preview_seek = &mut self.preview_ui.trim_preview_seek;
-        if trim_preview_seek.generation != generation {
-            return true;
-        }
-
-        match result {
-            Ok(()) => {
-                self.preview_ui.runtime_error = None;
-                self.schedule_preview_frame_tick(cx);
-            }
-            Err(error) => {
-                self.preview_ui.runtime_error = Some(error.to_string());
-            }
+    ) {
+        self.preview_ui.runtime_error = result.err().map(|error| error.to_string());
+        if self.preview_ui.runtime_error.is_none() {
+            self.schedule_preview_frame_tick(cx);
         }
         cx.notify();
-
-        if self.preview_ui.trim_preview_seek.complete_restore(seconds) {
-            return true;
-        }
-
-        false
     }
 
     pub(super) fn apply_preview_media_command(
@@ -2053,56 +1986,20 @@ impl ScissorsRoot {
         precise_seek: bool,
         cx: Option<&Context<Self>>,
     ) -> bool {
-        let Some(session) = self.preview_ui.session.clone() else {
+        let transport = &mut self.preview_ui.transport;
+        let Some(session) = self.preview_ui.session.as_deref() else {
             return self.apply_preview_command_to_local_state(command);
         };
 
-        let commands = preview_commands_from_playback(command, precise_seek);
-        if !commands.is_empty() {
-            if let Some(cx) = cx {
-                self.preview_ui.media_command_generation =
-                    self.preview_ui.media_command_generation.saturating_add(1);
-                let command_generation = self.preview_ui.media_command_generation;
-                let commands: Vec<_> = commands
-                    .into_iter()
-                    .map(|command| session.queue(command))
-                    .collect();
-                cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_spawn(async move {
-                            for command in commands {
-                                session.run(command)?;
-                            }
-                            Ok::<(), PreviewEngineError>(())
-                        })
-                        .await;
-
-                    this.update(cx, move |root, cx| {
-                        if root.preview_ui.media_command_generation != command_generation {
-                            return;
-                        }
-                        match result {
-                            Ok(()) => {
-                                root.preview_ui.runtime_error = None;
-                                root.schedule_preview_frame_tick(cx);
-                            }
-                            Err(error) => {
-                                root.preview_ui.runtime_error = Some(error.to_string());
-                            }
-                        }
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-            } else {
-                for command in commands {
-                    if let Err(error) = session.command(command) {
-                        self.preview_ui.runtime_error = Some(error.to_string());
-                        return false;
-                    }
+        if let Some(request) = transport.issue_discrete(session, command, precise_seek) {
+            if let Some(request) = transport.dispatch_discrete(request, cx.is_some()) {
+                let result = request.run(session);
+                self.preview_ui.runtime_error = result.err().map(|error| error.to_string());
+                if self.preview_ui.runtime_error.is_some() {
+                    return false;
                 }
-                self.preview_ui.runtime_error = None;
+            } else if let Some(cx) = cx {
+                self.start_preview_transport_worker(cx);
             }
         }
 
@@ -2163,27 +2060,6 @@ impl ScissorsRoot {
             });
         self.settings_ui.active_tab = next_tab;
     }
-}
-
-fn preview_commands_from_playback(
-    command: PlaybackMediaCommand,
-    precise_seek: bool,
-) -> Vec<PreviewCommand> {
-    let mut commands = Vec::with_capacity(3);
-    if command.pause {
-        commands.push(PreviewCommand::Pause);
-    }
-    if let Some(seconds) = command.seek_to {
-        commands.push(if precise_seek {
-            PreviewCommand::SeekPrecise(seconds)
-        } else {
-            PreviewCommand::SeekFast(seconds)
-        });
-    }
-    if command.play {
-        commands.push(PreviewCommand::Play);
-    }
-    commands
 }
 
 fn preview_runtime_request(

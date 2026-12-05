@@ -1211,95 +1211,78 @@ mod scissors_root_config {
     }
 
     #[test]
-    fn trim_preview_seek_state_overwrites_pending_without_starting_worker() {
-        let mut state = TrimPreviewSeekState::default();
+    fn preview_transport_ignores_discrete_completion_after_session_replacement() {
+        let old_session = test_video_preview_session("old");
+        let new_session = test_video_preview_session("new");
+        let mut transport = preview_transport::PreviewTransport::default();
 
-        state.queue(10.0);
-        state.queue(20.0);
+        let old = transport
+            .issue_discrete(
+                &old_session,
+                PlaybackMediaCommand::pause_and_seek(20.0),
+                true,
+            )
+            .expect("old seek");
+        assert!(transport.dispatch_discrete(old, true).is_none());
+        let old_epoch = transport.start_worker().expect("old worker");
+        let old = transport
+            .take_next(old_epoch, &old_session)
+            .expect("old request");
 
-        assert_eq!(state.pending_seconds, Some(20.0));
-        assert!(!state.worker_active);
+        transport.invalidate_session();
+        assert!(!transport.complete(old.stamp).publish);
+
+        let new = transport
+            .issue_discrete(
+                &new_session,
+                PlaybackMediaCommand::pause_and_seek(40.0),
+                true,
+            )
+            .expect("new seek");
+        assert!(transport.dispatch_discrete(new, true).is_none());
+        let new_epoch = transport.start_worker().expect("replacement worker");
+
+        assert!(!transport.complete(old.stamp).publish);
+        assert!(transport.take_next(old_epoch, &old_session).is_none());
+        let new = transport
+            .take_next(new_epoch, &new_session)
+            .expect("replacement request");
+        assert!(transport.complete(new.stamp).publish);
     }
 
     #[test]
-    fn trim_preview_seek_state_skips_duplicate_pending_within_epsilon() {
-        let mut state = TrimPreviewSeekState {
-            last_sent_seconds: Some(10.0),
-            ..Default::default()
-        };
-        state.queue(10.0 + (TRIM_PREVIEW_SEEK_EPSILON_SECONDS / 2.0));
+    fn preview_transport_precise_release_supersedes_fast_scrub() {
+        let session = test_video_preview_session("video");
+        let mut transport = preview_transport::PreviewTransport::default();
+        transport.scrub.queue(15.0);
+        let epoch = transport.start_worker().expect("worker");
+        let fast = transport.take_next(epoch, &session).expect("fast seek");
+        transport.scrub.queue(20.0);
 
-        assert_eq!(state.take_next(), None);
-        assert_eq!(state.pending_seconds, None);
-    }
+        let release = transport
+            .issue_discrete(&session, PlaybackMediaCommand::pause_and_seek(25.0), true)
+            .expect("precise release");
+        // Even a context-free caller must wait behind the running scrub batch.
+        assert!(transport.dispatch_discrete(release, false).is_none());
+        let fast_stamp = fast.stamp;
+        fast.run(&session).expect("superseded fast seek");
+        assert!(!transport.complete(fast_stamp).publish);
+        assert_eq!(session.snapshot().playback.position_seconds, 25.0);
+        assert!(transport.scrub.pending_seconds().is_none());
 
-    #[test]
-    fn trim_preview_seek_state_finishes_with_restore_and_clears_after_completion() {
-        let mut state = TrimPreviewSeekState::default();
-        state.begin_drag(30.0);
-        state.queue(60.0);
-
-        assert!(state.finish());
-        assert_eq!(
-            state.take_next(),
-            Some(TrimPreviewSeekRequest {
-                seconds: 30.0,
-                precise: true,
-                pause_first: false,
-            })
-        );
-        assert!(state.complete_restore(30.0));
-
-        assert_eq!(
-            state,
-            TrimPreviewSeekState {
-                generation: 1,
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn trim_preview_seek_state_marks_only_next_request_for_pause() {
-        let mut state = TrimPreviewSeekState::default();
-        state.pause_before_next_seek();
-        state.queue(10.0);
-
-        assert_eq!(
-            state.take_next(),
-            Some(TrimPreviewSeekRequest {
-                seconds: 10.0,
-                precise: false,
-                pause_first: true,
-            })
-        );
-
-        state.queue(20.0);
-        assert_eq!(
-            state.take_next(),
-            Some(TrimPreviewSeekRequest {
-                seconds: 20.0,
-                precise: false,
-                pause_first: false,
-            })
-        );
-    }
-
-    #[test]
-    fn trim_preview_seek_state_keeps_trim_previews_precise() {
-        let mut state = TrimPreviewSeekState::default();
-        state.begin_drag(30.0);
-        state.queue(60.0);
-
-        let request = state.take_next().expect("trim preview");
-        assert!(request.precise);
-        assert_eq!(request.seconds, 60.0);
+        let release = transport
+            .take_next(epoch, &session)
+            .expect("release request");
+        let completion = transport.complete(release.stamp);
+        assert!(completion.publish);
+        assert!(completion.scrub_cooldown.is_none());
+        assert!(transport.take_next(epoch, &session).is_none());
     }
 
     #[test]
     fn preview_media_snapshot_sync_is_blocked_while_trim_preview_is_active() {
         let mut root = ScissorsRoot::new();
-        root.preview_ui.trim_preview_seek.begin_drag(30.0);
+        root.preview_ui.transport.scrub.begin_drag(30.0);
 
         assert!(root.preview_media_snapshot_sync_blocked());
     }
@@ -1397,9 +1380,9 @@ mod scissors_root_config {
         assert!(changed);
         assert!((root.preview_ui.playback.start_value() - 22.5).abs() < 0.000_001);
         assert!((root.preview_ui.playback.current_time() - 0.0).abs() < 0.000_001);
-        assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, Some(0.0));
+        assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), Some(0.0));
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(22.5)
         );
         assert_eq!(
@@ -1453,14 +1436,14 @@ mod scissors_root_config {
         assert!((root.preview_ui.playback.end_value() - 67.5).abs() < 0.000_001);
         assert!((root.preview_ui.playback.current_time() - 30.0).abs() < 0.000_001);
         assert_eq!(
-            root.preview_ui.trim_preview_seek.restore_seconds,
+            root.preview_ui.transport.scrub.restore_seconds(),
             Some(30.0)
         );
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(67.5)
         );
-        assert!(root.preview_ui.trim_preview_seek.pause_before_next_seek);
+        assert!(root.preview_ui.transport.scrub.paused_before_next_seek());
         assert_eq!(
             root.file_queue
                 .file_by_id("video")
@@ -1470,10 +1453,10 @@ mod scissors_root_config {
 
         assert!(root.end_preview_timeline_drag());
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(30.0)
         );
-        assert!(root.preview_ui.trim_preview_seek.finish_after_restore);
+        assert!(root.preview_ui.transport.scrub.finishing());
         assert_eq!(
             root.file_queue
                 .file_by_id("video")
@@ -1499,11 +1482,11 @@ mod scissors_root_config {
         );
         assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(45.0)
         );
-        assert!(!root.preview_ui.trim_preview_seek.pause_before_next_seek);
-        assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
+        assert!(!root.preview_ui.transport.scrub.paused_before_next_seek());
+        assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), None);
     }
 
     #[test]
@@ -1524,18 +1507,18 @@ mod scissors_root_config {
         assert!(!root.preview_ui.playback.is_playing());
         assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(45.0)
         );
-        assert!(root.preview_ui.trim_preview_seek.pause_before_next_seek);
-        assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
+        assert!(root.preview_ui.transport.scrub.paused_before_next_seek());
+        assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), None);
 
         assert!(root.end_preview_timeline_drag());
         assert!(!root.preview_ui.playback.is_playing());
-        assert_eq!(root.preview_ui.trim_preview_seek.pending_seconds, None);
+        assert_eq!(root.preview_ui.transport.scrub.pending_seconds(), None);
         assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
-        assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
-        assert!(!root.preview_ui.trim_preview_seek.finish_after_restore);
+        assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), None);
+        assert!(!root.preview_ui.transport.scrub.finishing());
     }
 
     #[test]
@@ -1558,19 +1541,19 @@ mod scissors_root_config {
         assert!(root.apply_preview_timeline_drag(TimelineDragTarget::End, 0.75));
         assert!(root.end_preview_timeline_drag());
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(30.0)
         );
-        assert!(root.preview_ui.trim_preview_seek.finish_after_restore);
+        assert!(root.preview_ui.transport.scrub.finishing());
 
         root.preview_ui.playback.handle_play();
         assert!(root.commit_preview_timeline_seek_at_position(point(px(50.0), px(0.0))));
 
         assert!(!root.preview_ui.playback.is_playing());
         assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
-        assert_eq!(root.preview_ui.trim_preview_seek.pending_seconds, None);
-        assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
-        assert!(!root.preview_ui.trim_preview_seek.finish_after_restore);
+        assert_eq!(root.preview_ui.transport.scrub.pending_seconds(), None);
+        assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), None);
+        assert!(!root.preview_ui.transport.scrub.finishing());
     }
 
     #[test]
@@ -1589,20 +1572,20 @@ mod scissors_root_config {
         assert!(root.apply_preview_timeline_drag(TimelineDragTarget::End, 0.75));
         assert!(root.end_preview_timeline_drag());
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(30.0)
         );
-        assert!(root.preview_ui.trim_preview_seek.finish_after_restore);
+        assert!(root.preview_ui.transport.scrub.finishing());
 
         assert!(root.apply_preview_timeline_drag(TimelineDragTarget::Scrub, 0.5));
 
         assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
         assert_eq!(
-            root.preview_ui.trim_preview_seek.pending_seconds,
+            root.preview_ui.transport.scrub.pending_seconds(),
             Some(45.0)
         );
-        assert_eq!(root.preview_ui.trim_preview_seek.restore_seconds, None);
-        assert!(!root.preview_ui.trim_preview_seek.finish_after_restore);
+        assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), None);
+        assert!(!root.preview_ui.transport.scrub.finishing());
     }
 
     #[test]
