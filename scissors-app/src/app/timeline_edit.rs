@@ -16,6 +16,13 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, Default)]
 pub(super) struct EditGesture(Rc<Cell<Option<u64>>>);
 
+/// Pointer position and snap tolerance, both in project seconds.
+#[derive(Clone, Copy)]
+pub(super) struct GestureTime {
+    pub(super) seconds: f64,
+    pub(super) snap_tolerance: f64,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum TimelineEdit<'a> {
     Insert {
@@ -92,6 +99,62 @@ impl TimelineEditor<'_> {
 
     pub(super) fn gesture(&mut self, gesture: &EditGesture, edit: TimelineEdit<'_>) -> bool {
         self.apply_grouped(edit, Some(gesture))
+    }
+
+    pub(super) fn move_gesture(
+        &mut self,
+        gesture: &EditGesture,
+        id: &str,
+        time: GestureTime,
+        initial_length: f64,
+    ) -> bool {
+        let start = time.seconds;
+        let shift =
+            self.gesture_snap_shift(id, &[start, start + initial_length], time.snap_tolerance);
+        let offset = crate::numeric::rounded_f64_to_u64((start + shift).max(0.0) * 1000.0);
+        self.gesture(gesture, TimelineEdit::Move { id, offset })
+    }
+
+    pub(super) fn trim_gesture(
+        &mut self,
+        gesture: &EditGesture,
+        id: &str,
+        leading: bool,
+        time: GestureTime,
+        initial_start: f64,
+        initial_offset: u64,
+    ) -> bool {
+        let shift = self.gesture_snap_shift(id, &[time.seconds], time.snap_tolerance);
+        self.gesture(
+            gesture,
+            TimelineEdit::Trim {
+                id,
+                leading,
+                time: time.seconds + shift,
+                initial_start,
+                initial_offset,
+            },
+        )
+    }
+
+    fn gesture_snap_shift(&self, id: &str, edges: &[f64], tolerance: f64) -> f64 {
+        let primary = self.tracks.primary();
+        if !self.snap
+            || !self
+                .clips
+                .iter()
+                .any(|clip| clip.id == id && clip.track == primary)
+        {
+            return 0.0;
+        }
+        let mut targets = vec![0.0, self.playhead];
+        for (clip, source) in self.project_timeline_clips() {
+            if clip.id != id && clip.track == primary {
+                let (start, length) = clip_extent(&source);
+                targets.extend([start, start + length]);
+            }
+        }
+        snap_shift(edges, &targets, tolerance)
     }
 
     fn apply_grouped(&mut self, edit: TimelineEdit<'_>, gesture: Option<&EditGesture>) -> bool {
@@ -745,6 +808,31 @@ pub(super) fn sources(
         .collect()
 }
 
+/// The shift that moves the closest of `edges` onto a target within `threshold`, or zero.
+fn snap_shift(edges: &[f64], targets: &[f64], threshold: f64) -> f64 {
+    let mut best: Option<f64> = None;
+    for edge in edges {
+        for target in targets {
+            let shift = target - edge;
+            if shift.abs() <= threshold && best.is_none_or(|best| shift.abs() < best.abs()) {
+                best = Some(shift);
+            }
+        }
+    }
+    best.unwrap_or(0.0)
+}
+
+/// A clip's start and length in project seconds.
+pub(super) fn clip_extent(source: &TimelineSource) -> (f64, f64) {
+    (
+        std::time::Duration::from_millis(source.offset_millis).as_secs_f64(),
+        std::time::Duration::from_millis(scissors_core::project_timeline::clip_duration_millis(
+            source,
+        ))
+        .as_secs_f64(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,6 +852,74 @@ mod tests {
             track: None
         }));
         root.project.clips.last().unwrap().id.clone()
+    }
+
+    #[test]
+    fn snapping_picks_the_closest_target_within_the_threshold() {
+        // The trailing edge (9.8) is closer to 10 than the leading edge (2.3) is to 2.
+        assert!((snap_shift(&[2.3, 9.8], &[2.0, 10.0], 0.5) - 0.2).abs() < 1e-9);
+        assert!((snap_shift(&[2.3], &[3.0], 0.5)).abs() < f64::EPSILON);
+        assert!((snap_shift(&[5.0], &[], 0.5)).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn gesture_snapping_uses_other_primary_clip_edges() {
+        let mut root = super::super::project::tests::project();
+        let primary = insert(&mut root, 3_000);
+        insert(&mut root, 20_000);
+        assert!(root.add_project_track(TrackKind::Video));
+        assert!(root.add_library_clip_on_track("source", 50_000, 2));
+        let secondary = root.project.clips.last().unwrap().id.clone();
+        root.preview_ui.timeline_snap = true;
+        let editor = root.timeline_editor();
+
+        assert!((editor.gesture_snap_shift(&primary, &[0.25], 0.5) + 0.25).abs() < f64::EPSILON);
+        assert!((editor.gesture_snap_shift(&primary, &[19.75], 0.5) - 0.25).abs() < f64::EPSILON);
+        assert!((editor.gesture_snap_shift(&primary, &[30.25], 0.5) + 0.25).abs() < f64::EPSILON);
+        assert!(
+            editor
+                .gesture_snap_shift(&primary, &[3.25, 50.25], 0.5)
+                .abs()
+                < f64::EPSILON
+        );
+        assert!(editor.gesture_snap_shift(&secondary, &[20.25], 0.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn primary_trim_snaps_to_playhead_and_undo_restores_neighbor_placement() {
+        let mut root = super::super::project::tests::project();
+        let first = insert(&mut root, 0);
+        insert(&mut root, 10_000);
+        root.preview_ui.timeline_snap = true;
+        root.preview_ui.playback =
+            preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
+        let before = root.timeline_editor().snapshot();
+        let gesture = EditGesture::default();
+
+        for (playhead_percent, seconds, expected_offset) in [(0.2, 4.2, 4_000), (0.3, 5.8, 6_000)] {
+            let _ = root
+                .preview_ui
+                .playback
+                .seek_once_to_percent(playhead_percent);
+            assert!(root.timeline_editor().trim_gesture(
+                &gesture,
+                &first,
+                false,
+                GestureTime {
+                    seconds,
+                    snap_tolerance: 0.3
+                },
+                0.0,
+                0,
+            ));
+            assert_eq!(root.project.clips[1].offset_millis, expected_offset);
+        }
+
+        let mut editor = root.timeline_editor();
+        assert!(editor.undo_timeline_edit());
+        assert!(editor.snapshot() == before);
+        assert!(editor.redo_timeline_edit());
+        assert_eq!(editor.clips[1].offset_millis, 6_000);
     }
 
     #[test]

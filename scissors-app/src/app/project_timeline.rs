@@ -5,7 +5,7 @@
 use super::m3::{self, M3Text};
 use super::project::ClipPlacement;
 use super::project_tracks::{TrackKind, TrackToggle, Tracks};
-use super::timeline_edit::{EditGesture, TimelineEdit};
+use super::timeline_edit::{EditGesture, GestureTime, TimelineEdit, clip_extent};
 use super::*;
 use crate::material::{self, Symbol, shape, typography};
 use scissors_core::types::TimelineSource;
@@ -188,31 +188,6 @@ impl ScissorsRoot {
         }
     }
 
-    fn primary_clip(&self, id: &str) -> bool {
-        self.project
-            .clips
-            .iter()
-            .any(|clip| clip.id == id && clip.track == self.project.tracks.primary())
-    }
-
-    /// Clip edges, the playhead, and the project start: where moves and trims snap.
-    fn snap_targets(&self, exclude: &str) -> Vec<f64> {
-        let mut targets = vec![0.0, self.preview_ui.playback.current_time()];
-        for (placement, source) in self.project_timeline_clips() {
-            if placement.id != exclude && placement.track == self.project.tracks.primary() {
-                let (start, length) = clip_extent(&source);
-                targets.extend([start, start + length]);
-            }
-        }
-        targets
-    }
-
-    /// How close, in seconds, an edge must come to a target to snap. `None` with snapping off.
-    fn snap_threshold(&self, id: &str, view: TimelineView, width: f64) -> Option<f64> {
-        (self.preview_ui.timeline_snap && self.primary_clip(id) && width > 0.0)
-            .then(|| f64::from(SNAP_DISTANCE) * view.span / width)
-    }
-
     fn drag_project_clip(
         &mut self,
         drag: &ClipDrag,
@@ -224,22 +199,16 @@ impl ScissorsRoot {
             return false;
         }
         let x = position.x - bounds.origin.x - drag.grab_x.get();
-        let mut start = drag.view.time(f64::from(x.as_f32()) / width);
-        if let Some(threshold) = self.snap_threshold(&drag.id, drag.view, width) {
-            start += snap_shift(
-                &[start, start + drag.length],
-                &self.snap_targets(&drag.id),
-                threshold,
-            );
-        }
+        let seconds = drag.view.time(f64::from(x.as_f32()) / width);
         self.preview_ui.project_timeline_view = Some(drag.view);
-        let offset = crate::numeric::rounded_f64_to_u64(start.max(0.0) * 1000.0);
-        self.timeline_editor().gesture(
+        self.timeline_editor().move_gesture(
             &drag.gesture,
-            TimelineEdit::Move {
-                id: &drag.id,
-                offset,
+            &drag.id,
+            GestureTime {
+                seconds,
+                snap_tolerance: f64::from(SNAP_DISTANCE) * drag.view.span / width,
             },
+            drag.length,
         )
     }
 
@@ -253,22 +222,20 @@ impl ScissorsRoot {
         if width <= 0.0 {
             return false;
         }
-        let mut time = drag
+        let seconds = drag
             .view
             .time(f64::from((position.x - bounds.origin.x).as_f32()) / width);
-        if let Some(threshold) = self.snap_threshold(&drag.id, drag.view, width) {
-            time += snap_shift(&[time], &self.snap_targets(&drag.id), threshold);
-        }
         self.preview_ui.project_timeline_view = Some(drag.view);
-        self.timeline_editor().gesture(
+        self.timeline_editor().trim_gesture(
             &drag.gesture,
-            TimelineEdit::Trim {
-                id: &drag.id,
-                leading: drag.start,
-                time,
-                initial_start: drag.initial_start,
-                initial_offset: drag.initial_offset,
+            &drag.id,
+            drag.start,
+            GestureTime {
+                seconds,
+                snap_tolerance: f64::from(SNAP_DISTANCE) * drag.view.span / width,
             },
+            drag.initial_start,
+            drag.initial_offset,
         )
     }
 
@@ -301,31 +268,6 @@ impl ScissorsRoot {
 const FIRST_CLIP_TRACK_SPAN: f64 = 1.1;
 /// Pixels within which a dragged edge snaps to a target.
 const SNAP_DISTANCE: f32 = 8.0;
-
-/// The shift that moves the closest of `edges` onto a target within `threshold`, or zero.
-fn snap_shift(edges: &[f64], targets: &[f64], threshold: f64) -> f64 {
-    let mut best: Option<f64> = None;
-    for edge in edges {
-        for target in targets {
-            let shift = target - edge;
-            if shift.abs() <= threshold && best.is_none_or(|best| shift.abs() < best.abs()) {
-                best = Some(shift);
-            }
-        }
-    }
-    best.unwrap_or(0.0)
-}
-
-/// A clip's start and length in project seconds.
-fn clip_extent(source: &TimelineSource) -> (f64, f64) {
-    (
-        std::time::Duration::from_millis(source.offset_millis).as_secs_f64(),
-        std::time::Duration::from_millis(scissors_core::project_timeline::clip_duration_millis(
-            source,
-        ))
-        .as_secs_f64(),
-    )
-}
 
 /// Ruler steps in seconds, from a tenth of a second to half a day.
 const TICK_STEPS: [f64; 19] = [
@@ -2268,25 +2210,15 @@ mod tests {
     }
 
     #[test]
-    fn snapping_only_uses_the_primary_track_and_respects_locks() {
+    fn snapping_reconciles_only_the_unlocked_primary_track() {
         let mut root = crate::app::project::tests::project();
         root.add_project_track(TrackKind::Video);
         root.add_library_clip_at("source", 3_000);
         root.add_library_clip_on_track("source", 50_000, 2);
         let primary = root.project.clips[0].id.clone();
-        let upper = root.project.clips[1].id.clone();
         root.project.tracks[0].locked = true;
         root.toggle_timeline_snap();
         assert_eq!(root.project.clips[0].offset_millis, 3_000);
-        assert_eq!(
-            root.snap_threshold(&upper, TimelineView::fit(60.0), 600.0),
-            None
-        );
-        assert!(
-            root.snap_threshold(&primary, TimelineView::fit(60.0), 600.0)
-                .is_some()
-        );
-        assert!(!root.snap_targets(&primary).contains(&50.0));
         root.project.tracks[0].locked = false;
         assert!(root.timeline_editor().apply(TimelineEdit::Reconcile));
         assert_eq!(root.project.clips[0].offset_millis, 0);
@@ -2294,14 +2226,6 @@ mod tests {
         root.toggle_timeline_snap();
         assert!(root.move_project_clip(&primary, 20_000));
         assert_eq!(root.project.clips[0].offset_millis, 20_000);
-    }
-
-    #[test]
-    fn snapping_picks_the_closest_target_within_the_threshold() {
-        // The trailing edge (9.8) is closer to 10 than the leading edge (2.3) is to 2.
-        assert!((snap_shift(&[2.3, 9.8], &[2.0, 10.0], 0.5) - 0.2).abs() < 1e-9);
-        assert!((snap_shift(&[2.3], &[3.0], 0.5)).abs() < f64::EPSILON);
-        assert!((snap_shift(&[5.0], &[], 0.5)).abs() < f64::EPSILON);
     }
 
     #[test]
