@@ -117,6 +117,7 @@ impl Waveform {
 }
 
 /// Source ranges concatenate after cuts. Their lengths also account for playback speed.
+/// Bars rise from a shared bottom baseline.
 /// The canvas is absolutely positioned across its parent; callers set its top and bottom.
 pub(super) fn element(
     waveform: Arc<Waveform>,
@@ -167,10 +168,7 @@ pub(super) fn element(
                 let bar_height = (amplitude * height).max(scale).min(height);
                 window.paint_quad(gpui::fill(
                     Bounds::new(
-                        point(
-                            bounds.left() + px(x),
-                            bounds.top() + px((height - bar_height) / 2.0),
-                        ),
+                        point(bounds.left() + px(x), bounds.bottom() - px(bar_height)),
                         size(px(scale), px(bar_height)),
                     ),
                     tint,

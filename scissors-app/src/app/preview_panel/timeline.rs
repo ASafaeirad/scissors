@@ -102,8 +102,8 @@ pub(in crate::app) struct PreviewTimelineTrack {
 }
 
 /// The source lane of a video stacks thumbnails over a waveform band for its exported audio.
-const VIDEO_LANE_HEIGHT: f32 = 64.0;
-const VIDEO_WAVEFORM_HEIGHT: f32 = 20.0;
+const VIDEO_LANE_HEIGHT: f32 = 80.0;
+const VIDEO_WAVEFORM_HEIGHT: f32 = 36.0;
 
 fn preview_timeline_lane_height(state: &PreviewShellState, track_index: usize) -> f32 {
     if track_index == 0 && state.availability.media_kind == PreviewMediaKind::Video {

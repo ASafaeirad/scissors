@@ -486,14 +486,14 @@ impl ProjectTimelineState {
 /// The track header column, beside the ruler and every lane.
 const HEADER_WIDTH: f32 = 208.0;
 const RULER_HEIGHT: f32 = 28.0;
-const VIDEO_LANE_HEIGHT: f32 = 72.0;
+const VIDEO_LANE_HEIGHT: f32 = 90.0;
 const AUDIO_LANE_HEIGHT: f32 = 48.0;
 const LANE_GAP: f32 = 4.0;
 /// Clips sit this far inside their lane.
 const CLIP_INSET: f32 = 3.0;
 const CLIP_HEADER_HEIGHT: f32 = 18.0;
 /// Video clips end with a waveform band for the audio they export.
-const VIDEO_WAVEFORM_HEIGHT: f32 = 14.0;
+const VIDEO_WAVEFORM_HEIGHT: f32 = 32.0;
 /// Audio clips fill the space under their header with the waveform.
 const AUDIO_WAVEFORM_HEIGHT: f32 = AUDIO_LANE_HEIGHT - CLIP_HEADER_HEIGHT - 2.0 * CLIP_INSET;
 const TRIM_HANDLE_WIDTH: f32 = 8.0;
