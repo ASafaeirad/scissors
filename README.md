@@ -121,6 +121,8 @@ cargo xtask build --release
 ```
 
 The executable is `target/release/scissors`, or `target/release/scissors.exe` on Windows.
+For the smallest executable, at the cost of a much longer link step, build with
+`cargo xtask build --profile release-small` instead; it lands in `target/release-small/`.
 FFmpeg and FFprobe remain under `scissors-app/resources/binaries/`. To use your own
 installations, set `SCISSORS_FFMPEG_PATH` and `SCISSORS_FFPROBE_PATH`, or set
 `SCISSORS_USE_SYSTEM_MEDIA_TOOLS=1` to use the tools on `PATH`.

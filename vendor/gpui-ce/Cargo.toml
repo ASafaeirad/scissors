@@ -49,7 +49,20 @@ derive_more = { version = "2.1.1", features = [
 futures = "0.3.32"
 futures-concurrency = "7.7.1"
 http = "1.3"
-image = "0.25.1"
+# Only the formats GPUI decodes (see `ImageFormat` in crates/gpui/src/platform.rs). The default
+# feature set also pulls in AVIF *encoding* (rav1e), EXR, HDR, QOI, TGA, DDS and farbfeld, which
+# GPUI never uses and which cost a large share of release build time.
+image = { version = "0.25.1", default-features = false, features = [
+  "bmp",
+  "gif",
+  "ico",
+  "jpeg",
+  "png",
+  "pnm",
+  "rayon",
+  "tiff",
+  "webp",
+] }
 inventory = "0.3.19"
 itertools = "0.15.0"
 log = { version = "0.4.16", features = ["kv_unstable_serde", "serde"] }

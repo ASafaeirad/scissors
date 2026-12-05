@@ -120,6 +120,8 @@ Install:
    ```
 
 The executable is `target/release/scissors`, or `target/release/scissors.exe` on Windows.
+For the smallest executable, at the cost of a much longer link step, build with
+`cargo xtask build --profile release-small` instead; it lands in `target/release-small/`.
 To use an existing FFmpeg installation, set `SCISSORS_FFMPEG_PATH` and
 `SCISSORS_FFPROBE_PATH`, or set `SCISSORS_USE_SYSTEM_MEDIA_TOOLS=1` to resolve both tools
 from `PATH`.

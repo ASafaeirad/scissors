@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Faster Release Builds:** Release builds use thin LTO, which cuts a clean Linux x86_64 build from about 4m15s to under 2 minutes; the binary grows about 20%. `cargo xtask build --profile release-small` keeps the previous fat-LTO size optimization. GPUI and Scissors no longer compile unused `image` codecs, including the AV1 encoder.
 - Renamed the project to Scissors, including the app, executable, Rust crates, and environment variables. New projects use `.scissors`; existing `.frame` projects and Frame settings remain readable.
 
 ### Added
