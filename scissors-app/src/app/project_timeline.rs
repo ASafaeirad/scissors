@@ -103,6 +103,22 @@ impl ScissorsRoot {
         true
     }
 
+    fn seek_project_timeline_gap(
+        &mut self,
+        position: Point<Pixels>,
+        gap: Pixels,
+        cx: &Context<Self>,
+    ) -> bool {
+        let Some(bounds) = self.preview_ui.timeline_track_bounds else {
+            return false;
+        };
+        position.x >= bounds.left()
+            && position.x <= bounds.right()
+            && position.y >= bounds.bottom()
+            && position.y < bounds.bottom() + gap
+            && self.seek_project_timeline(position, None, cx)
+    }
+
     fn seek_project_timeline(
         &mut self,
         position: Point<Pixels>,
@@ -486,6 +502,7 @@ impl ProjectTimelineState {
 /// The track header column, beside the ruler and every lane.
 const HEADER_WIDTH: f32 = 208.0;
 const RULER_HEIGHT: f32 = 28.0;
+const TIMELINE_ROW_GAP: f32 = 8.0;
 const VIDEO_LANE_HEIGHT: f32 = 90.0;
 const AUDIO_LANE_HEIGHT: f32 = 48.0;
 const LANE_GAP: f32 = 4.0;
@@ -540,7 +557,7 @@ pub(super) fn project_timeline(
         .p(theme::ui_rem(16.0))
         .flex()
         .flex_col()
-        .gap(theme::ui_rem(8.0))
+        .gap(theme::ui_rem(TIMELINE_ROW_GAP))
         .text_color(color(scheme.on_surface))
         .on_pinch(cx.listener(|root, event: &PinchEvent, _, cx| {
             root.zoom_project_timeline(1.0 + f64::from(event.delta));
@@ -553,6 +570,17 @@ pub(super) fn project_timeline(
                 cx.notify();
             }
         }))
+        // Flex spacing has no child hit target. Handle the strip directly below
+        // the ruler here, using its bounds to exclude the headers and controls.
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|root, event: &MouseDownEvent, window, cx| {
+                let gap = theme::ui_rem(TIMELINE_ROW_GAP).to_pixels(window.rem_size());
+                if root.seek_project_timeline_gap(event.position, gap, cx) {
+                    cx.notify();
+                }
+            }),
+        )
         // Drops outside a lane land on the default track.
         .on_drop(cx.listener(|root, source: &LibrarySourceDrag, window, cx| {
             cx.stop_propagation();
@@ -2329,8 +2357,13 @@ mod tests {
         });
         let video = lane_center(cx, "project-lane-V1");
         let audio = lane_center(cx, "project-lane-A1");
-        // The ruler, the first clip's body, and the empty end of the audio lane.
-        for (fraction, y) in [(0.75, bounds.center().y), (0.25, video), (0.75, audio)] {
+        // The ruler, the gap above the tracks, a clip, and the empty audio lane.
+        for (fraction, y) in [
+            (0.75, bounds.center().y),
+            (0.5, bounds.bottom() + px(4.0)),
+            (0.25, video),
+            (0.75, audio),
+        ] {
             cx.simulate_click(
                 point(bounds.left() + bounds.size.width * fraction, y),
                 Modifiers::default(),
