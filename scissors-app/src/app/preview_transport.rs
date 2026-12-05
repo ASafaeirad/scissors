@@ -1,4 +1,4 @@
-//! Orders app-level transport requests while PreviewSession owns seek tickets.
+//! Orders app-level transport requests while `PreviewSession` owns seek tickets.
 
 use std::collections::VecDeque;
 
@@ -156,7 +156,7 @@ impl PreviewTransport {
         completion
     }
 
-    pub(super) fn end_scrub_cooldown(&mut self, epoch: u64, generation: u64) -> bool {
+    pub(super) const fn end_scrub_cooldown(&mut self, epoch: u64, generation: u64) -> bool {
         if epoch != self.epoch || generation != self.scrub.generation {
             return false;
         }
