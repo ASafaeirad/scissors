@@ -39,7 +39,7 @@ impl ScissorsRoot {
             || self.settings_ui.is_present
             || self.drag_drop_ui.is_present
             || self.export_ui.present
-            || self.project.confirm_discard
+            || self.project.confirm_discard.is_some()
         {
             return;
         }

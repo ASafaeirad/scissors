@@ -416,7 +416,7 @@ impl Render for ScissorsRoot {
             root = root.child(self.render_export_dialog(window, cx));
         }
 
-        if self.project.confirm_discard {
+        if self.project.confirm_discard.is_some() {
             root = root.child(self.render_discard_project_dialog(window, cx));
         }
 
