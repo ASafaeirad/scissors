@@ -176,8 +176,11 @@ mod drag_drop_tests {
                     root.preview_ui.timeline_snap = false;
                     root.is_processing = processing;
                     if empty {
-                        root.project.clips.clear();
-                        root.file_queue = FileQueue::new();
+                        root.project.clips.replace(
+                            Vec::new(),
+                            &mut root.file_queue,
+                            &mut root.source_metadata,
+                        );
                     }
                     root
                 });

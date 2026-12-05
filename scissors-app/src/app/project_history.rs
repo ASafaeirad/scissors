@@ -1,19 +1,16 @@
 //! Undo and redo for timeline edits: adding, moving, trimming, splitting, and removing clips,
 //! and changing tracks. Each step is a snapshot of the timeline, not of the library or output.
-use super::project::ClipPlacement;
+use super::ScissorsRoot;
+use super::project::WorkspaceEntry;
 use super::project_tracks::Tracks;
-use super::{FileItem, ScissorsRoot, SourceMetadata};
 
 /// The most steps kept in each direction.
 const HISTORY_LIMIT: usize = 100;
 
 #[derive(Clone, PartialEq)]
 pub(super) struct TimelineSnapshot {
-    pub(super) clips: Vec<ClipPlacement>,
+    pub(super) workspace: Vec<WorkspaceEntry>,
     pub(super) tracks: Tracks,
-    /// Every clip instance with its own settings.
-    pub(super) instances: Vec<FileItem>,
-    pub(super) metadata: Vec<(String, SourceMetadata)>,
     pub(super) selected: Option<String>,
 }
 
@@ -103,6 +100,29 @@ mod tests {
                 .is_some()
         );
         assert!(!root.redo_timeline_edit());
+    }
+
+    #[test]
+    fn undo_preserves_workspace_order_and_export_jobs() {
+        let mut root = crate::app::project::tests::project();
+        assert!(root.add_library_clip("source"));
+        let first = root.project.clips[0].id.clone();
+        assert!(root.add_library_clip("source"));
+        root.default_output_directory = Some(std::env::temp_dir());
+        assert_eq!(root.prepare_project_export().len(), 1);
+        assert!(root.select_project_clip(&first));
+        root.preview_ui.playback =
+            preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
+        let _ = root.preview_ui.playback.seek_once_to_percent(0.2);
+        assert!(root.split_project_clip_at_playhead());
+
+        let workspace = root.file_queue.clone();
+        let placements = root.project.clips.to_vec();
+        assert_ne!(workspace.files()[1].id, placements[1].id);
+        assert!(root.remove_project_clip(&first));
+        assert!(root.undo_timeline_edit());
+        assert_eq!(root.file_queue, workspace);
+        assert_eq!(&*root.project.clips, placements.as_slice());
     }
 
     #[test]

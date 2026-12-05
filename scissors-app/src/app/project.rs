@@ -1,7 +1,7 @@
 //! One project contains reusable media sources and independently edited timeline clips.
 use super::{
-    ConversionConfig, FileQueue, PathBuf, ScissorsRoot, SettingsTab, SourceKind, SourceMetadata,
-    initialize_output_config,
+    ConversionConfig, FileItem, FileQueue, PathBuf, ScissorsRoot, SettingsTab, SourceKind,
+    SourceMetadata, SourceMetadataStore, initialize_output_config,
 };
 use crate::conversion_runner::core_config_from_gpui;
 
@@ -10,7 +10,7 @@ pub(super) struct Project {
     /// Normal startup always enables the project. Standalone source fixtures disable it.
     pub(super) enabled: bool,
     pub(super) library: FileQueue,
-    pub(super) clips: Vec<ClipPlacement>,
+    pub(super) clips: ProjectClips,
     pub(super) tracks: super::project_tracks::Tracks,
     pub(super) history: super::project_history::TimelineHistory,
     pub(super) output: ConversionConfig,
@@ -35,6 +35,161 @@ pub(super) struct ClipPlacement {
     pub(super) track: usize,
     pub(super) muted: bool,
     pub(super) speed: f64,
+}
+
+/// A complete clip as captured for undo or reconstructed from a project file.
+#[derive(Clone, PartialEq)]
+pub(super) struct ClipState {
+    pub(super) placement: ClipPlacement,
+    pub(super) instance: FileItem,
+    pub(super) metadata: Option<Box<SourceMetadata>>,
+}
+
+/// Queue order can differ from placement order after a split, and the workspace also
+/// keeps export jobs in the queue.
+#[derive(Clone, PartialEq)]
+pub(super) enum WorkspaceEntry {
+    Clip { index: usize, state: ClipState },
+    Other(FileItem),
+}
+
+/// Owns clip membership. The workspace queue supplies instance settings and selection
+/// to the shared Source controls. Structural edits keep both views in sync here.
+#[derive(Default)]
+pub(super) struct ProjectClips(Vec<ClipPlacement>);
+
+impl std::ops::Deref for ProjectClips {
+    type Target = [ClipPlacement];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl ProjectClips {
+    pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, ClipPlacement> {
+        self.0.iter_mut()
+    }
+
+    pub(super) fn placement_mut(&mut self, index: usize) -> &mut ClipPlacement {
+        &mut self.0[index]
+    }
+
+    pub(super) fn with_instances<'a>(
+        &'a self,
+        instances: &'a FileQueue,
+    ) -> impl Iterator<Item = (&'a ClipPlacement, &'a FileItem)> {
+        self.iter()
+            .filter_map(|placement| Some((placement, instances.file_by_id(&placement.id)?)))
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        index: usize,
+        clip: ClipState,
+        instances: &mut FileQueue,
+        metadata: &mut SourceMetadataStore,
+    ) {
+        self.0
+            .insert(index, Self::install(clip, instances, metadata));
+    }
+
+    fn install(
+        mut clip: ClipState,
+        instances: &mut FileQueue,
+        metadata: &mut SourceMetadataStore,
+    ) -> ClipPlacement {
+        clip.placement.id.clone_from(&clip.instance.id);
+        if let Some(value) = clip.metadata {
+            metadata.mark_ready(clip.instance.id.clone(), *value);
+        }
+        instances.add_file(clip.instance);
+        clip.placement
+    }
+
+    pub(super) fn remove(
+        &mut self,
+        id: &str,
+        instances: &mut FileQueue,
+        metadata: &mut SourceMetadataStore,
+    ) -> bool {
+        let Some(index) = self.iter().position(|clip| clip.id == id) else {
+            return false;
+        };
+        self.0.remove(index);
+        instances.remove_file(id);
+        metadata.remove(id);
+        true
+    }
+
+    pub(super) fn capture(
+        &self,
+        instances: &FileQueue,
+        metadata: &SourceMetadataStore,
+    ) -> Vec<WorkspaceEntry> {
+        let placements: std::collections::HashMap<_, _> = self
+            .iter()
+            .enumerate()
+            .map(|(index, placement)| (placement.id.as_str(), (index, placement)))
+            .collect();
+        instances
+            .files()
+            .iter()
+            .map(|instance| {
+                let Some(&(index, placement)) = placements.get(instance.id.as_str()) else {
+                    return WorkspaceEntry::Other(instance.clone());
+                };
+                WorkspaceEntry::Clip {
+                    index,
+                    state: ClipState {
+                        placement: placement.clone(),
+                        instance: instance.clone(),
+                        metadata: metadata.metadata_for(&placement.id).cloned().map(Box::new),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn replace(
+        &mut self,
+        clips: Vec<ClipState>,
+        instances: &mut FileQueue,
+        metadata: &mut SourceMetadataStore,
+    ) {
+        self.restore(
+            clips
+                .into_iter()
+                .enumerate()
+                .map(|(index, state)| WorkspaceEntry::Clip { index, state }),
+            instances,
+            metadata,
+        );
+    }
+
+    pub(super) fn restore(
+        &mut self,
+        entries: impl IntoIterator<Item = WorkspaceEntry>,
+        instances: &mut FileQueue,
+        metadata: &mut SourceMetadataStore,
+    ) {
+        for placement in self.0.drain(..) {
+            metadata.remove(&placement.id);
+        }
+        *instances = FileQueue::new();
+        let mut placements = Vec::new();
+        for entry in entries {
+            match entry {
+                WorkspaceEntry::Clip { index, state } => {
+                    placements.push((index, Self::install(state, instances, metadata)));
+                }
+                WorkspaceEntry::Other(file) => instances.add_file(file),
+            }
+        }
+        placements.sort_unstable_by_key(|(index, _)| *index);
+        self.0
+            .extend(placements.into_iter().map(|(_, placement)| placement));
+    }
 }
 
 pub(super) struct ProjectRenderState {
@@ -267,8 +422,7 @@ impl ScissorsRoot {
         clips.into_iter().map(|(_, source)| source).collect()
     }
 
-    /// Each placed clip with the source it renders, in clip order. Clips whose instance or
-    /// metadata is missing are left out.
+    /// Each clip with enough metadata to render, in clip order.
     pub(super) fn project_timeline_clips(
         &self,
     ) -> Vec<(ClipPlacement, scissors_core::types::TimelineSource)> {

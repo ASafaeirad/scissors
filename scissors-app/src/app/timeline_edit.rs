@@ -1,7 +1,7 @@
-//! Timeline editing owns linked instance/placement/metadata mutations, spacing and history.
+//! Timeline editing applies edit policy, spacing and history to the project clips.
 //!
 //! GPUI supplies project times and gesture tokens; it never coordinates snapshots.
-use super::project::ClipPlacement;
+use super::project::{ClipPlacement, ClipState, ProjectClips};
 use super::project_history::{TimelineHistory, TimelineSnapshot};
 use super::project_tracks::{Track, TrackKind, TrackToggle, Tracks};
 use super::*;
@@ -54,7 +54,7 @@ pub(super) enum TimelineEdit<'a> {
 }
 
 pub(super) struct TimelineEditor<'a> {
-    clips: &'a mut Vec<ClipPlacement>,
+    clips: &'a mut ProjectClips,
     tracks: &'a mut Tracks,
     history: &'a mut TimelineHistory,
     file_queue: &'a mut FileQueue,
@@ -150,12 +150,7 @@ impl TimelineEditor<'_> {
     }
 
     fn remove_instance(&mut self, id: &str) -> bool {
-        if self.file_queue.remove_file(id).is_none() {
-            return false;
-        }
-        self.clips.retain(|clip| clip.id != id);
-        self.source_metadata.remove(id);
-        true
+        self.clips.remove(id, self.file_queue, self.source_metadata)
     }
 
     /// Reconcile only tracks whose complete edited durations are known.
@@ -332,18 +327,25 @@ impl TimelineEditor<'_> {
         initialize_output_config(&mut file.config, Some(&metadata));
         file.config.end_time = Some(format_time(duration));
         let id = file.id.clone();
-        self.source_metadata.mark_ready(id.clone(), metadata);
-        self.file_queue.add_file(file);
+        self.clips.insert(
+            self.clips.len(),
+            ClipState {
+                placement: ClipPlacement {
+                    id: id.clone(),
+                    source_id: source_id.to_string(),
+                    offset_millis,
+                    kind,
+                    track,
+                    muted: false,
+                    speed: 1.0,
+                },
+                instance: file,
+                metadata: Some(Box::new(metadata)),
+            },
+            self.file_queue,
+            self.source_metadata,
+        );
         self.file_queue.select_existing_file(&id);
-        self.clips.push(ClipPlacement {
-            id,
-            source_id: source_id.to_string(),
-            offset_millis,
-            kind,
-            track,
-            muted: false,
-            speed: 1.0,
-        });
         true
     }
 
@@ -357,7 +359,6 @@ impl TimelineEditor<'_> {
         if !self.remove_instance(id) {
             return false;
         }
-        self.clips.retain(|clip| clip.id != id);
         self.file_queue
             .select_file(self.clips.last().map(|clip| clip.id.clone()));
         true
@@ -390,16 +391,22 @@ impl TimelineEditor<'_> {
         let left_id = right.id.clone();
         file.id = self.next_file_id();
         file.config.start_time = Some(split_time.clone());
-        right.id.clone_from(&file.id);
         right.offset_millis = crate::numeric::rounded_f64_to_u64(playhead * 1000.0);
         self.file_queue
             .file_by_id_mut(&left_id)
             .unwrap()
             .config
             .end_time = Some(split_time);
-        self.source_metadata.mark_ready(right.id.clone(), metadata);
-        self.file_queue.add_file(file);
-        self.clips.insert(index + 1, right);
+        self.clips.insert(
+            index + 1,
+            ClipState {
+                placement: right,
+                instance: file,
+                metadata: Some(Box::new(metadata)),
+            },
+            self.file_queue,
+            self.source_metadata,
+        );
         true
     }
 
@@ -434,7 +441,8 @@ impl TimelineEditor<'_> {
         let config = &mut self.file_queue.file_by_id_mut(&id).unwrap().config;
         if leading {
             config.start_time = Some(format_time(source_time));
-            self.clips[index].offset_millis = crate::numeric::rounded_f64_to_u64(playhead * 1000.0);
+            self.clips.placement_mut(index).offset_millis =
+                crate::numeric::rounded_f64_to_u64(playhead * 1000.0);
         } else {
             config.end_time = Some(format_time(source_time));
         }
@@ -523,7 +531,7 @@ impl TimelineEditor<'_> {
                 return false;
             }
             file.config.start_time = Some(start);
-            self.clips[index].offset_millis = next_offset;
+            self.clips.placement_mut(index).offset_millis = next_offset;
         } else {
             let next = (project_time - offset)
                 .mul_add(speed, trim_start)
@@ -638,19 +646,8 @@ impl TimelineEditor<'_> {
 
     fn snapshot(&self) -> TimelineSnapshot {
         TimelineSnapshot {
-            clips: self.clips.clone(),
+            workspace: self.clips.capture(self.file_queue, self.source_metadata),
             tracks: self.tracks.clone(),
-            instances: self.file_queue.files().to_vec(),
-            metadata: self
-                .clips
-                .iter()
-                .filter_map(|clip| {
-                    Some((
-                        clip.id.clone(),
-                        self.source_metadata.metadata_for(&clip.id)?.clone(),
-                    ))
-                })
-                .collect(),
             selected: self.file_queue.selected_file_id().map(str::to_string),
         }
     }
@@ -684,17 +681,9 @@ impl TimelineEditor<'_> {
     }
 
     fn restore_snapshot(&mut self, snapshot: TimelineSnapshot) {
-        let mut instances = FileQueue::new();
-        instances.add_files(snapshot.instances);
-        instances.select_file(snapshot.selected);
-        *self.file_queue = instances;
-        for clip in self.clips.iter() {
-            self.source_metadata.remove(&clip.id);
-        }
-        for (id, metadata) in snapshot.metadata {
-            self.source_metadata.mark_ready(id, metadata);
-        }
-        *self.clips = snapshot.clips;
+        self.clips
+            .restore(snapshot.workspace, self.file_queue, self.source_metadata);
+        self.file_queue.select_file(snapshot.selected);
         *self.tracks = snapshot.tracks;
     }
 }
@@ -708,15 +697,14 @@ pub(super) fn clip_locked(clips: &[ClipPlacement], tracks: &Tracks, id: &str) ->
 }
 
 pub(super) fn sources(
-    clips: &[ClipPlacement],
+    clips: &ProjectClips,
     tracks: &Tracks,
     files: &FileQueue,
     metadata: &SourceMetadataStore,
 ) -> Vec<(ClipPlacement, scissors_core::types::TimelineSource)> {
     clips
-        .iter()
-        .filter_map(|placement| {
-            let file = files.file_by_id(&placement.id)?;
+        .with_instances(files)
+        .filter_map(|(placement, file)| {
             let metadata = metadata.metadata_for(&placement.id)?;
             let track = tracks.get(placement.track);
             let source = scissors_core::types::TimelineSource {
