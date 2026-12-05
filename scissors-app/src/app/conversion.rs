@@ -146,9 +146,12 @@ impl ScissorsRoot {
             return false;
         }
 
-        let removed = self.file_queue.remove_file(id).is_some();
+        let removed =
+            self.project
+                .clips
+                .remove(id, &mut self.file_queue, &mut self.source_metadata)
+                || self.file_queue.remove_file(id).is_some();
         if removed {
-            self.project.clips.retain(|clip| clip.id != id);
             self.source_metadata.remove(id);
             self.media_assets.thumbnails.remove(id);
             self.conversion_events.remove_logs(id);

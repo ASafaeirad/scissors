@@ -4,7 +4,7 @@
 //! project output as versioned JSON. Media are referenced by path, not copied. Metadata and
 //! thumbnails are probed again on open, so a moved or deleted source shows up as an error clip.
 use super::m3::M3Text;
-use super::project::{ClipPlacement, Project};
+use super::project::{ClipPlacement, ClipState, Project};
 use super::project_tracks::{Track, TrackKind, Tracks};
 use super::*;
 use crate::app_persistence::write_bytes_atomically;
@@ -118,9 +118,7 @@ pub(super) enum ProjectFileError {
 /// A project file turned back into runtime state, with fresh ids.
 pub(super) struct RestoredProject {
     pub(super) library: FileQueue,
-    /// Timeline clip instances, in clip order.
-    pub(super) instances: Vec<FileItem>,
-    pub(super) clips: Vec<ClipPlacement>,
+    pub(super) clips: Vec<ClipState>,
     pub(super) tracks: Tracks,
     pub(super) output: ConversionConfig,
     pub(super) output_name: String,
@@ -132,30 +130,26 @@ impl ProjectFile {
         let library = project.library.files();
         let clips = project
             .clips
-            .iter()
-            .filter_map(|clip| {
-                let file = instances.file_by_id(&clip.id)?;
-                Some(SavedClip {
-                    source: library
-                        .iter()
-                        .position(|source| source.id == clip.source_id),
-                    path: PathBuf::from(&file.path),
-                    kind: clip.kind.into(),
-                    track: Some(clip.track),
-                    offset_millis: clip.offset_millis,
-                    muted: clip.muted,
-                    speed: clip.speed,
-                    output_name: file.output_name.clone(),
-                    config: file.config.clone(),
-                })
+            .with_instances(instances)
+            .map(|(clip, file)| SavedClip {
+                source: library
+                    .iter()
+                    .position(|source| source.id == clip.source_id),
+                path: PathBuf::from(&file.path),
+                kind: clip.kind.into(),
+                track: Some(clip.track),
+                offset_millis: clip.offset_millis,
+                muted: clip.muted,
+                speed: clip.speed,
+                output_name: file.output_name.clone(),
+                config: file.config.clone(),
             })
             .collect();
         let selected_clip = instances.selected_file_id().and_then(|selected| {
             project
                 .clips
-                .iter()
-                .filter(|clip| instances.file_by_id(&clip.id).is_some())
-                .position(|clip| clip.id == selected)
+                .with_instances(instances)
+                .position(|(clip, _)| clip.id == selected)
         });
         Self {
             version: PROJECT_FILE_VERSION,
@@ -214,7 +208,6 @@ impl ProjectFile {
                 })
                 .collect(),
         );
-        let mut instances = Vec::with_capacity(self.clips.len());
         let mut clips = Vec::with_capacity(self.clips.len());
         for clip in self.clips {
             let kind = SourceKind::from(clip.kind);
@@ -231,7 +224,7 @@ impl ProjectFile {
             let mut file = FileItem::from_os_path(next_id(), &clip.path);
             file.output_name = clip.output_name;
             file.config = clip.config;
-            clips.push(ClipPlacement {
+            let placement = ClipPlacement {
                 id: file.id.clone(),
                 // A removed library entry leaves no source to point at; an empty id never matches.
                 source_id: clip
@@ -243,18 +236,21 @@ impl ProjectFile {
                 track,
                 muted: clip.muted,
                 speed: clip.speed,
+            };
+            clips.push(ClipState {
+                placement,
+                instance: file,
+                metadata: None,
             });
-            instances.push(file);
         }
 
         let selected = self
             .selected_clip
             .and_then(|index| clips.get(index))
             .or_else(|| clips.last())
-            .map(|clip| clip.id.clone());
+            .map(|clip| clip.placement.id.clone());
         RestoredProject {
             library,
-            instances,
             clips,
             tracks,
             output: self.output,
@@ -475,15 +471,17 @@ impl ScissorsRoot {
             .library
             .files()
             .iter()
-            .chain(&restored.instances)
+            .chain(restored.clips.iter().map(|clip| &clip.instance))
             .map(|file| (file.id.clone(), file.path.clone()))
             .collect();
 
-        let mut instances = FileQueue::new();
-        instances.add_files(restored.instances);
-        self.file_queue = instances;
+        self.source_metadata = SourceMetadataStore::default();
+        self.project.clips.replace(
+            restored.clips,
+            &mut self.file_queue,
+            &mut self.source_metadata,
+        );
         self.project.library = restored.library;
-        self.project.clips = restored.clips;
         self.project.tracks = restored.tracks;
         self.project.history.clear();
         self.project.output = restored.output;
@@ -494,7 +492,6 @@ impl ScissorsRoot {
         self.project.confirm_discard = false;
         self.export_ui.open = false;
         self.export_ui.task_ids.clear();
-        self.source_metadata = SourceMetadataStore::default();
         self.media_assets.thumbnails.clear();
         self.media_assets.menu = None;
         self.conversion_events = ConversionEventState::new();
@@ -662,7 +659,7 @@ mod tests {
         let second = root.project.clips[1].id.clone();
         root.move_project_clip(&second, 12_000);
         root.set_project_clip_speed(&second, 2.0);
-        root.project.clips[1].muted = true;
+        root.project.clips.placement_mut(1).muted = true;
         root.file_queue
             .file_by_id_mut(&second)
             .unwrap()
@@ -732,17 +729,33 @@ mod tests {
     #[test]
     fn clips_keep_their_settings_after_their_library_source_is_removed() {
         let mut root = edited_project();
-        root.remove_library_source("source");
-        let restored = root.project_snapshot().restore({
-            let mut next = 0;
-            move || {
-                next += 1;
-                format!("restored-{next}")
-            }
-        });
-        assert_eq!(restored.library.files().len(), 1);
-        assert_eq!(restored.clips.len(), 2);
-        assert!(restored.clips.iter().all(|clip| clip.source_id.is_empty()));
+        assert!(root.remove_library_source("source"));
+        let selected = root.project.clips[1].id.clone();
+        let before = root.project_snapshot();
+
+        assert!(root.remove_project_clip(&selected));
+        assert!(root.undo_timeline_edit());
+        assert_eq!(root.project_snapshot(), before);
+        assert!(root.source_metadata.metadata_for(&selected).is_some());
+
+        let path = temp_project_path();
+        assert!(root.save_project_to(path.clone()));
+        let mut reopened = ScissorsRoot::new();
+        let probes = reopened
+            .replace_project(path.clone(), ProjectFile::read(&path).unwrap())
+            .unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(probes.len(), 3);
+        assert_eq!(reopened.project_snapshot(), before);
+        assert_eq!(reopened.project.library.files().len(), 1);
+        assert!(
+            reopened
+                .project
+                .clips
+                .iter()
+                .all(|clip| clip.source_id.is_empty())
+        );
     }
 
     #[test]
@@ -761,8 +774,8 @@ mod tests {
             }
         });
         assert_eq!(restored.tracks, root.project.tracks);
-        assert_eq!(restored.clips[0].track, 0);
-        assert_eq!(restored.clips[1].track, 2);
+        assert_eq!(restored.clips[0].placement.track, 0);
+        assert_eq!(restored.clips[1].placement.track, 2);
     }
 
     #[test]
@@ -782,8 +795,8 @@ mod tests {
             }
         });
         assert_eq!(restored.tracks, Tracks::default());
-        assert_eq!(restored.clips[0].track, 0);
-        assert_eq!(restored.clips[1].track, 1);
+        assert_eq!(restored.clips[0].placement.track, 0);
+        assert_eq!(restored.clips[1].placement.track, 1);
     }
 
     #[test]
