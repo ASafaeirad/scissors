@@ -30,9 +30,16 @@ gpui_web = { path = "vendor/gpui-ce/crates/gpui_web" }
 gpui_wgpu = { path = "vendor/gpui-ce/crates/gpui_wgpu" }
 gpui_windows = { path = "vendor/gpui-ce/crates/gpui_windows" }
 
+# Thin LTO keeps the final link parallel: a clean Linux x86_64 release build takes ~110s instead of
+# ~250s with fat LTO, for a binary about 20% larger. Use `release-small` when size matters more.
 [profile.release]
 opt-level = "z"
-lto = true
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Smallest binary: whole-program (fat) LTO, which runs single-threaded and dominates build time.
+[profile.release-small]
+inherits = "release"
+lto = "fat"
