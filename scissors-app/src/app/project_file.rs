@@ -30,6 +30,23 @@ pub(super) struct ProjectFile {
     /// Absent in files saved before tracks existed.
     tracks: Vec<SavedTrack>,
     selected_clip: Option<usize>,
+    timeline_controls: SavedTimelineControls,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SavedTimelineControls {
+    snap: bool,
+    preview_axis: bool,
+}
+
+impl Default for SavedTimelineControls {
+    fn default() -> Self {
+        Self {
+            snap: true,
+            preview_axis: false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -177,6 +194,7 @@ impl ProjectFile {
                 })
                 .collect(),
             selected_clip,
+            timeline_controls: SavedTimelineControls::default(),
         }
     }
 
@@ -344,7 +362,12 @@ impl ScissorsRoot {
     }
 
     pub(super) fn project_snapshot(&self) -> ProjectFile {
-        ProjectFile::capture(&self.project, &self.file_queue)
+        let mut file = ProjectFile::capture(&self.project, &self.file_queue);
+        file.timeline_controls = SavedTimelineControls {
+            snap: self.preview_ui.timeline_snap,
+            preview_axis: self.preview_ui.preview_axis_enabled,
+        };
+        file
     }
 
     /// True when closing the current project would lose work.
@@ -466,7 +489,11 @@ impl ScissorsRoot {
         if !self.can_replace_project() {
             return None;
         }
+        let controls = file.timeline_controls;
         let restored = file.restore(|| self.next_file_id());
+        self.preview_ui.timeline_snap = controls.snap;
+        self.preview_ui.preview_axis_enabled = controls.preview_axis;
+        self.preview_ui.preview_axis_time = None;
         let probe_targets = restored
             .library
             .files()
@@ -776,6 +803,31 @@ mod tests {
         assert_eq!(restored.tracks, root.project.tracks);
         assert_eq!(restored.clips[0].placement.track, 0);
         assert_eq!(restored.clips[1].placement.track, 2);
+    }
+
+    #[test]
+    fn timeline_controls_round_trip_and_old_files_use_defaults() {
+        let mut root = ScissorsRoot::new();
+        root.preview_ui.timeline_snap = false;
+        root.preview_ui.preview_axis_enabled = true;
+        let json = serde_json::to_string(&root.project_snapshot()).unwrap();
+        let file = serde_json::from_str(&json).unwrap();
+        let mut loaded = ScissorsRoot::new();
+        loaded
+            .replace_project(PathBuf::from("/tmp/controls.scissors"), file)
+            .unwrap();
+        assert!(!loaded.preview_ui.timeline_snap);
+        assert!(loaded.preview_ui.preview_axis_enabled);
+        assert!(!loaded.project_has_unsaved_changes());
+        loaded.preview_ui.timeline_snap = true;
+        assert!(loaded.project_has_unsaved_changes());
+
+        let old = serde_json::from_str(r#"{"version":1}"#).unwrap();
+        loaded
+            .replace_project(PathBuf::from("/tmp/old.scissors"), old)
+            .unwrap();
+        assert!(loaded.preview_ui.timeline_snap);
+        assert!(!loaded.preview_ui.preview_axis_enabled);
     }
 
     #[test]
