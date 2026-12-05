@@ -15,6 +15,7 @@ pub(super) struct PreviewTransport {
     discrete: VecDeque<TransportRequest>,
     epoch: u64,
     latest: u64,
+    pending_discrete: Option<u64>,
     worker_active: bool,
 }
 
@@ -37,6 +38,12 @@ pub(super) struct TransportCompletion {
 }
 
 impl PreviewTransport {
+    /// Keep optimistic play/pause state until the decoder has applied the
+    /// latest explicit command. Its nonblocking snapshot may still be cached.
+    pub(super) const fn discrete_pending(&self) -> bool {
+        self.pending_discrete.is_some()
+    }
+
     pub(super) fn invalidate_session(&mut self) {
         *self = Self {
             epoch: self.epoch + 1,
@@ -57,7 +64,9 @@ impl PreviewTransport {
         if command.seek_to.is_some() || command.play {
             self.scrub.reset();
         }
-        Some(self.issue(session, commands, None))
+        let request = self.issue(session, commands, None);
+        self.pending_discrete = Some(request.stamp.sequence);
+        Some(request)
     }
 
     /// Context-free callers can run inline only while no worker owns the session.
@@ -142,6 +151,9 @@ impl PreviewTransport {
         if stamp.epoch != self.epoch {
             return TransportCompletion::default();
         }
+        if self.pending_discrete == Some(stamp.sequence) {
+            self.pending_discrete = None;
+        }
         let mut completion = TransportCompletion {
             publish: stamp.sequence == self.latest,
             ..TransportCompletion::default()
@@ -175,8 +187,16 @@ impl TransportRequest {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SeekMode {
+    #[default]
+    Trim,
+    Hover,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct TrimPreviewSeekState {
     restore_seconds: Option<f64>,
+    mode: SeekMode,
     pending_seconds: Option<f64>,
     last_sent_seconds: Option<f64>,
     cooling_down: bool,
@@ -229,11 +249,17 @@ impl TrimPreviewSeekState {
     }
 
     pub(super) fn begin_drag(&mut self, restore_seconds: f64) {
+        self.mode = SeekMode::Trim;
         if self.finish_after_restore {
             self.reset();
         }
         self.restore_seconds.get_or_insert(restore_seconds);
         self.finish_after_restore = false;
+    }
+
+    pub(super) fn begin_hover(&mut self, restore_seconds: f64) {
+        self.begin_drag(restore_seconds);
+        self.mode = SeekMode::Hover;
     }
 
     pub(super) const fn pause_before_next_seek(&mut self) {
@@ -262,7 +288,8 @@ impl TrimPreviewSeekState {
             self.last_sent_seconds = Some(seconds);
             let request = TrimPreviewSeekRequest {
                 seconds,
-                precise: self.restore_seconds.is_some(),
+                precise: is_restore
+                    || (self.restore_seconds.is_some() && self.mode == SeekMode::Trim),
                 pause_first: self.pause_before_next_seek,
             };
             self.pause_before_next_seek = false;
@@ -323,6 +350,32 @@ mod tests {
     #![expect(clippy::float_cmp, reason = "The tests use exact timeline positions.")]
 
     use super::*;
+
+    #[test]
+    fn trim_after_hover_uses_precise_seeks() {
+        let mut state = TrimPreviewSeekState::default();
+        state.begin_hover(3.0);
+        state.begin_drag(3.0);
+        state.queue(6.0);
+        assert!(state.take_next().unwrap().precise);
+    }
+
+    #[test]
+    fn hover_coalesces_fast_seeks_and_restores_precisely() {
+        let mut state = TrimPreviewSeekState::default();
+        state.begin_hover(3.0);
+        state.queue(10.0);
+        state.queue(20.0);
+        let request = state.take_next().unwrap();
+        assert_eq!(request.seconds, 20.0);
+        assert!(!request.precise);
+        assert!(state.finish());
+        let restore = state.take_next().unwrap();
+        assert_eq!(restore.seconds, 3.0);
+        assert!(restore.precise);
+        assert!(state.complete_restore(3.0));
+        assert!(!state.is_active());
+    }
 
     #[test]
     fn trim_preview_seek_state_overwrites_pending_without_starting_worker() {

@@ -1211,6 +1211,28 @@ mod scissors_root_config {
     }
 
     #[test]
+    fn keyboard_pause_blocks_stale_playing_snapshot_until_transport_completes() {
+        let session = test_video_preview_session("pause");
+        let mut root = ScissorsRoot::new();
+        root.preview_ui.playback.handle_play();
+        let request = root
+            .preview_ui
+            .transport
+            .issue_discrete(&session, PlaybackMediaCommand::pause(), true)
+            .unwrap();
+        root.preview_ui.playback.handle_pause();
+        assert!(
+            root.preview_media_snapshot_sync_blocked(),
+            "a stale playing snapshot can disable hover before the queued pause runs"
+        );
+        let stamp = request.stamp;
+        request.run(&session).unwrap();
+        root.preview_ui.transport.complete(stamp);
+        assert!(!root.preview_media_snapshot_sync_blocked());
+        assert!(!root.preview_ui.playback.is_playing());
+    }
+
+    #[test]
     fn preview_transport_ignores_discrete_completion_after_session_replacement() {
         let old_session = test_video_preview_session("old");
         let new_session = test_video_preview_session("new");

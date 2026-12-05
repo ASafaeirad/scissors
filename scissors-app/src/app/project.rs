@@ -224,6 +224,8 @@ impl ScissorsRoot {
                 current: self.preview_ui.playback.current_time(),
                 enabled: !self.is_processing,
                 snap: self.preview_ui.timeline_snap,
+                preview_axis_enabled: self.preview_ui.preview_axis_enabled,
+                preview_axis_time: self.preview_ui.preview_axis_time,
                 can_undo: self.project.history.can_undo(),
                 can_redo: self.project.history.can_redo(),
                 menu: self.preview_ui.timeline_menu.clone(),
@@ -502,6 +504,20 @@ pub(in crate::app) mod tests {
             },
         );
         root
+    }
+
+    #[test]
+    fn hover_axis_split_preserves_edit_playhead() {
+        let mut root = project();
+        root.add_library_clip("source");
+        root.preview_ui.playback =
+            preview_playback_state(PreviewMediaKind::Video, 10.0, None, None);
+        let _ = root.preview_ui.playback.seek_once_to_percent(0.2);
+        root.preview_ui.preview_axis_time = Some(6.0);
+        assert!(root.split_project_clip_at_playhead());
+        assert_eq!(root.project.clips.len(), 2);
+        assert_eq!(root.project_sources()[1].offset_millis, 6_000);
+        assert!((root.preview_ui.playback.current_time() - 2.0).abs() < f64::EPSILON);
     }
 
     #[test]

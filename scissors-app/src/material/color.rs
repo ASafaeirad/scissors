@@ -74,6 +74,8 @@ pub mod palette {
 /// Resolved M3 system color roles (`--md-sys-color-*`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorScheme {
+    /// Timeline hover cursor, distinct from the committed playhead.
+    pub preview_axis: RgbaToken,
     color_theme: ColorTheme,
     pub primary: RgbaToken,
     pub on_primary: RgbaToken,
@@ -145,6 +147,7 @@ impl ColorScheme {
 use palette as p;
 
 pub static LIGHT: ColorScheme = ColorScheme {
+    preview_axis: rgb(0x82, 0x67, 0x00),
     color_theme: ColorTheme::Light,
     primary: p::PRIMARY_40,
     on_primary: p::PRIMARY_100,
@@ -199,6 +202,7 @@ pub static LIGHT: ColorScheme = ColorScheme {
 };
 
 pub static DARK: ColorScheme = ColorScheme {
+    preview_axis: rgb(0xF5, 0xD5, 0x47),
     color_theme: ColorTheme::Dark,
     primary: p::PRIMARY_80,
     on_primary: p::PRIMARY_20,
@@ -303,6 +307,7 @@ pub fn scheme_from_accent(
     );
     let token = |value: Argb| RgbaToken::from_rgb(value.red, value.green, value.blue);
     ColorScheme {
+        preview_axis: scheme(color_theme).preview_axis,
         color_theme,
         primary: token(generated.primary),
         on_primary: token(generated.on_primary),
