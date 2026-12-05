@@ -20,7 +20,7 @@ impl ScissorsRoot {
         let timeline_shortcut =
             matches!(
                 key,
-                "space" | "x" | "q" | "e" | "z" | "y" | "delete" | "backspace"
+                "space" | "x" | "q" | "e" | "z" | "y" | "d" | "delete" | "backspace"
             ) && self.registered_control_contains_focus(PREVIEW_SEEK_FOCUS_ID, window, cx);
         // Space plays and pauses from anywhere in the workspace, like other editors. Text fields
         // keep it for typing, and controls that claim Space stop propagation before it gets here.
@@ -52,7 +52,9 @@ impl ScissorsRoot {
                     self.undo_timeline_edit()
                 }
             }
-            "delete" | "backspace" if self.project.enabled => self.remove_selected_project_clip(),
+            "d" | "delete" | "backspace" if self.project.enabled => {
+                self.remove_selected_project_clip()
+            }
             "space" => {
                 let toggled = self.toggle_preview_playback_with_context(cx);
                 self.space_toggled_playback = toggled;
