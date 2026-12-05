@@ -5276,6 +5276,7 @@ dependencies = [
  "cpal",
  "directories",
  "embed-resource",
+ "futures-util",
  "gpui",
  "gpui_platform",
  "image",

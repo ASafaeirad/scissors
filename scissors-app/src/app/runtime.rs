@@ -3,7 +3,7 @@ use super::*;
 pub fn init_app(cx: &mut App, name: impl Into<SharedString>) {
     cx.activate(true);
     cx.set_text_rendering_mode(TextRenderingMode::PlatformDefault);
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(quit_scissors);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new(
@@ -91,6 +91,24 @@ pub fn init_app(cx: &mut App, name: impl Into<SharedString>) {
     .detach();
 }
 
+fn quit_scissors(_: &Quit, cx: &mut App) {
+    let window = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<ScissorsRoot>());
+    if let Some(window) = window {
+        window
+            .update(cx, |root, window, cx| {
+                if !root.project_autosave_enabled() || root.request_close_project(window, cx) {
+                    window.remove_window();
+                }
+            })
+            .ok();
+    } else {
+        cx.quit();
+    }
+}
+
 /// Opens Scissors' main application window.
 ///
 /// # Panics
@@ -98,10 +116,25 @@ pub fn init_app(cx: &mut App, name: impl Into<SharedString>) {
 /// Panics when GPUI cannot create the main window.
 pub fn open_scissors_window(cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(WINDOW_MIN_WIDTH), px(WINDOW_MIN_HEIGHT)), cx);
-    cx.open_window(scissors_window_options(bounds), |_, cx| {
+    cx.open_window(scissors_window_options(bounds), |window, cx| {
         cx.new(|cx| {
             let mut root = ScissorsRoot::new_with_platform_persistence();
             root.load_runtime_capabilities(cx);
+            if visual_fixture_from_env_value(
+                std::env::var("SCISSORS_GPUI_VISUAL_FIXTURE")
+                    .ok()
+                    .as_deref(),
+            )
+            .is_none()
+            {
+                root.init_project_autosave(cx);
+                let entity = cx.weak_entity();
+                window.on_window_should_close(cx, move |window, cx| {
+                    entity
+                        .update(cx, |root, cx| root.request_close_project(window, cx))
+                        .unwrap_or(true)
+                });
+            }
             root
         })
     })

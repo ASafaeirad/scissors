@@ -9,14 +9,20 @@ use super::project_tracks::{Track, TrackKind, Tracks};
 use super::*;
 use crate::app_persistence::write_bytes_atomically;
 use crate::material::typography;
+use futures_util::future::{FutureExt, Shared};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use thiserror::Error;
 
 pub(super) const PROJECT_FILE_EXTENSION: &str = "scissors";
 const PROJECT_FILE_VERSION: u32 = 1;
 const MAX_PROJECT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PROJECT_ITEMS: usize = 10_000;
+const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
+const AUTOSAVE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+const RECOVERY_FILE: &str = "untitled-project.scissors";
 const UNTITLED_PROJECT: &str = "Untitled project";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -145,13 +151,16 @@ pub(super) struct RestoredProject {
 impl ProjectFile {
     pub(super) fn capture(project: &Project, instances: &FileQueue) -> Self {
         let library = project.library.files();
+        let source_indices: HashMap<_, _> = library
+            .iter()
+            .enumerate()
+            .map(|(index, source)| (source.id.as_str(), index))
+            .collect();
         let clips = project
             .clips
             .with_instances(instances)
             .map(|(clip, file)| SavedClip {
-                source: library
-                    .iter()
-                    .position(|source| source.id == clip.source_id),
+                source: source_indices.get(clip.source_id.as_str()).copied(),
                 path: PathBuf::from(&file.path),
                 kind: clip.kind.into(),
                 track: Some(clip.track),
@@ -309,7 +318,11 @@ impl ProjectFile {
     }
 
     pub(super) fn write(&self, path: &Path) -> Result<(), ProjectFileError> {
+        self.validate()?;
         let json = serde_json::to_vec_pretty(self)?;
+        if json.len() as u64 > MAX_PROJECT_FILE_BYTES {
+            return Err(ProjectFileError::TooLarge);
+        }
         write_bytes_atomically(path, &json)?;
         Ok(())
     }
@@ -337,6 +350,32 @@ pub(super) fn with_project_extension(path: PathBuf) -> PathBuf {
         name.push(PROJECT_FILE_EXTENSION);
         path.with_file_name(name)
     }
+}
+
+type ProjectWriteTask = Shared<gpui::Task<Result<Option<String>, String>>>;
+
+#[derive(Clone)]
+struct ProjectWrite {
+    snapshot: Arc<ProjectFile>,
+    task: ProjectWriteTask,
+    named_path: Option<PathBuf>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum ProjectTransition {
+    #[default]
+    Idle,
+    Prompting,
+    Flushing,
+}
+
+#[derive(Default)]
+pub(super) struct ProjectAutosave {
+    enabled: bool,
+    scheduled: bool,
+    transition: ProjectTransition,
+    write: Option<ProjectWrite>,
+    failed: bool,
 }
 
 /// What the project header shows.
@@ -370,99 +409,372 @@ impl ScissorsRoot {
         file
     }
 
+    #[cfg(test)]
+    fn save_project_to(&mut self, path: PathBuf) -> bool {
+        let snapshot = self.project_snapshot();
+        if snapshot.write(&path).is_err() {
+            return false;
+        }
+        self.project.path = Some(path);
+        self.project.saved = Some(Arc::new(snapshot));
+        true
+    }
+
     /// True when closing the current project would lose work.
     pub(super) fn project_has_unsaved_changes(&self) -> bool {
         let current = self.project_snapshot();
         self.project
             .saved
             .as_ref()
-            .map_or(!current.is_empty(), |saved| *saved != current)
+            .map_or_else(|| !current.is_empty(), |saved| **saved != current)
     }
 
-    /// Writes the project to `path` and makes it the current project file.
-    pub(super) fn save_project_to(&mut self, path: PathBuf) -> bool {
-        let snapshot = self.project_snapshot();
-        match snapshot.write(&path) {
-            Ok(()) => {
-                self.project.path = Some(path);
-                self.project.saved = Some(snapshot);
-                self.project.error = None;
-                true
-            }
-            Err(error) => {
-                self.project.error = Some(error.to_string());
-                false
+    fn recovery_path(&self) -> Option<PathBuf> {
+        self.persistence
+            .as_ref()
+            .map(|persistence| persistence.settings_path().with_file_name(RECOVERY_FILE))
+    }
+
+    pub(super) const fn project_autosave_enabled(&self) -> bool {
+        self.project.autosave.enabled
+    }
+
+    pub(super) fn init_project_autosave(&mut self, cx: &mut Context<Self>) {
+        self.project.autosave.enabled = true;
+        if let Some(path) = self.recovery_path() {
+            match ProjectFile::read(&path) {
+                Ok(file) => {
+                    self.open_project_file(path, file, cx);
+                    self.project.path = None;
+                }
+                Err(ProjectFileError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    self.project.error =
+                        Some(format!("Couldn't recover the untitled project: {error}"));
+                }
             }
         }
+        if self.project.saved.is_none() {
+            self.project.saved = Some(Arc::new(self.project_snapshot()));
+        }
+        cx.observe_self(Self::schedule_project_autosave).detach();
     }
 
-    /// Saves to the current project file, or asks where to save when there isn't one yet.
-    pub(super) fn save_project(&mut self, save_as: bool, window: &Window, cx: &mut Context<Self>) {
-        if !save_as && let Some(path) = self.project.path.clone() {
-            self.save_project_to(path);
-            cx.notify();
+    fn schedule_project_autosave(&mut self, cx: &mut Context<Self>) {
+        let autosave = &self.project.autosave;
+        if !self.project.enabled
+            || autosave.scheduled
+            || autosave.transition == ProjectTransition::Flushing
+            || autosave.write.is_some()
+            || self.project.confirm_discard.is_some()
+        {
             return;
         }
-        let file_name = format!(
-            "{}.{PROJECT_FILE_EXTENSION}",
-            self.project_header_props().title
-        );
-        let dialog = project_save_dialog(window, file_name);
+        if self.project.path.is_none() && self.recovery_path().is_none() {
+            return;
+        }
+
+        // Treat notifications as hints. Inspect the persisted state once per batch, so
+        // playback, metadata, and other UI updates cannot cause unchanged files to be written.
+        let delay = if autosave.failed {
+            AUTOSAVE_RETRY_INTERVAL
+        } else {
+            AUTOSAVE_INTERVAL
+        };
+        self.project.autosave.scheduled = true;
         cx.spawn(async move |this, cx| {
-            let Some(path) = pick_project_save_path(dialog).await else {
-                return;
-            };
-            this.update(cx, |root, cx| {
-                root.save_project_to(with_project_extension(path));
-                cx.notify();
-            })
-            .ok();
+            cx.background_executor().timer(delay).await;
+            let write = this
+                .update(cx, |root, cx| {
+                    root.project.autosave.scheduled = false;
+                    if root.project.autosave.transition == ProjectTransition::Flushing
+                        || root.project.confirm_discard.is_some()
+                    {
+                        return None;
+                    }
+                    root.start_project_write(None, cx).ok().flatten()
+                })
+                .ok()
+                .flatten();
+            if let Some(write) = write {
+                Self::finish_project_write(&this, cx, write).await;
+                this.update(cx, Self::schedule_project_autosave).ok();
+            }
         })
         .detach();
     }
 
-    /// Opens a project file, first confirming if the current project has unsaved changes.
+    fn start_project_write(
+        &mut self,
+        named_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<ProjectWrite>, ()> {
+        if let Some(write) = &self.project.autosave.write {
+            return Ok(Some(write.clone()));
+        }
+
+        let snapshot = Arc::new(self.project_snapshot());
+        if named_path.is_none()
+            && self
+                .project
+                .saved
+                .as_ref()
+                .map_or_else(|| snapshot.is_empty(), |saved| saved == &snapshot)
+        {
+            return Ok(None);
+        }
+
+        let recovery = self.recovery_path();
+        let Some(path) = named_path
+            .clone()
+            .or_else(|| self.project.path.clone())
+            .or_else(|| recovery.clone())
+        else {
+            self.project.error = Some("Choose a project file to save your changes.".into());
+            cx.notify();
+            return Err(());
+        };
+        let remove_recovery = named_path.is_some() && self.project.path.is_none();
+        let written = snapshot.clone();
+        let task = cx
+            .background_spawn(async move {
+                written.write(&path).map_err(|error| error.to_string())?;
+                if remove_recovery
+                    && let Some(recovery) = recovery.filter(|recovery| *recovery != path)
+                    && let Err(error) = std::fs::remove_file(recovery)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Ok(Some(format!(
+                        "Project saved, but its recovery draft couldn't be removed: {error}"
+                    )));
+                }
+                Ok(None)
+            })
+            .shared();
+        let write = ProjectWrite {
+            snapshot,
+            task,
+            named_path,
+        };
+        self.project.autosave.write = Some(write.clone());
+        Ok(Some(write))
+    }
+
+    #[expect(
+        clippy::future_not_send,
+        reason = "GPUI entities are updated on the foreground thread"
+    )]
+    async fn finish_project_write(
+        this: &gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncApp,
+        write: ProjectWrite,
+    ) -> bool {
+        let result = write.task.await;
+        this.update(cx, |root, cx| {
+            if root
+                .project
+                .autosave
+                .write
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&write.snapshot, &active.snapshot))
+            {
+                root.project.autosave.write = None;
+                root.project.autosave.failed = result.is_err();
+                match &result {
+                    Ok(warning) => {
+                        root.project.saved = Some(write.snapshot);
+                        if let Some(path) = write.named_path {
+                            root.project.path = Some(path);
+                        }
+                        root.project.error.clone_from(warning);
+                    }
+                    Err(error) => root.project.error = Some(error.clone()),
+                }
+                cx.notify();
+            }
+        })
+        .ok();
+        result.is_ok()
+    }
+
+    /// Drain an in-flight write before switching paths, then save any newer edits.
+    #[expect(
+        clippy::future_not_send,
+        reason = "GPUI entities are updated on the foreground thread"
+    )]
+    async fn flush_project(
+        this: &gpui::WeakEntity<Self>,
+        cx: &mut gpui::AsyncApp,
+        mut named_path: Option<PathBuf>,
+    ) -> bool {
+        loop {
+            let Ok(write) = this.update(cx, |root, cx| {
+                if root.project.autosave.write.is_some() {
+                    return root.start_project_write(None, cx);
+                }
+                root.start_project_write(named_path.take(), cx)
+            }) else {
+                return false;
+            };
+            let Ok(Some(write)) = write else {
+                return write.is_ok();
+            };
+            if !Self::finish_project_write(this, cx, write).await && named_path.is_none() {
+                return false;
+            }
+        }
+    }
+
+    fn end_project_transition(&mut self, cx: &mut Context<Self>) {
+        self.project.autosave.transition = ProjectTransition::Idle;
+        cx.notify();
+    }
+
+    /// Saves to the current file, or asks where to save a named copy.
+    pub(super) fn save_project(&mut self, save_as: bool, window: &Window, cx: &Context<Self>) {
+        if self.project.autosave.transition != ProjectTransition::Idle {
+            return;
+        }
+        let dialog = (save_as || self.project.path.is_none()).then(|| {
+            project_save_dialog(
+                window,
+                format!(
+                    "{}.{PROJECT_FILE_EXTENSION}",
+                    self.project_header_props().title
+                ),
+            )
+        });
+        self.project.autosave.transition = if dialog.is_some() {
+            ProjectTransition::Prompting
+        } else {
+            ProjectTransition::Flushing
+        };
+        cx.spawn(async move |this, cx| {
+            let path = if let Some(dialog) = dialog {
+                let path = pick_project_save_path(dialog).await;
+                if this
+                    .update(cx, |root, _| {
+                        root.project.autosave.transition = if path.is_some() {
+                            ProjectTransition::Flushing
+                        } else {
+                            ProjectTransition::Idle
+                        };
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let Some(path) = path else { return };
+                Some(with_project_extension(path))
+            } else {
+                let Ok(path) = this.update(cx, |root, _| root.project.path.clone()) else {
+                    return;
+                };
+                path
+            };
+            Self::flush_project(&this, cx, path).await;
+            this.update(cx, Self::end_project_transition).ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn request_close_project(&mut self, window: &Window, cx: &Context<Self>) -> bool {
+        if self.project.autosave.transition != ProjectTransition::Idle {
+            return false;
+        }
+        if self.project.autosave.write.is_none() && !self.project_has_unsaved_changes() {
+            return true;
+        }
+        self.project.autosave.transition = ProjectTransition::Flushing;
+        let window = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if Self::flush_project(&this, cx, None).await {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            } else {
+                this.update(cx, Self::end_project_transition).ok();
+            }
+        })
+        .detach();
+        false
+    }
+
     pub(super) fn request_open_project(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.project.autosave.transition != ProjectTransition::Idle {
+            return;
+        }
         if !self.can_replace_project() {
             self.project.error =
                 Some("Finish or cancel the export before opening another project.".to_string());
             cx.notify();
             return;
         }
-        if self.project_has_unsaved_changes() {
-            self.project.confirm_discard = true;
-            cx.notify();
-            return;
-        }
-        Self::prompt_open_project(window, cx);
-    }
-
-    pub(super) fn confirm_discard_and_open(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.project.confirm_discard = false;
-        cx.notify();
-        Self::prompt_open_project(window, cx);
-    }
-
-    fn prompt_open_project(window: &Window, cx: &Context<Self>) {
+        self.project.autosave.transition = ProjectTransition::Prompting;
         let dialog = project_open_dialog(window);
         cx.spawn(async move |this, cx| {
             let Some(path) = pick_project_file(dialog).await else {
+                this.update(cx, |root, _| {
+                    root.project.autosave.transition = ProjectTransition::Idle;
+                })
+                .ok();
                 return;
             };
-            let read_path = path.clone();
-            let file = cx
-                .background_spawn(async move { ProjectFile::read(&read_path) })
-                .await;
+
+            // Selecting the current project still flushes any edits. Reloading it
+            // from disk could otherwise replace edits made during the background read.
+            let Ok(same_file) =
+                this.update(cx, |root, _| root.project.path.as_ref() == Some(&path))
+            else {
+                return;
+            };
+            let file = if same_file {
+                None
+            } else {
+                let read_path = path.clone();
+                Some(
+                    cx.background_spawn(async move { ProjectFile::read(&read_path) })
+                        .await,
+                )
+            };
+            if this
+                .update(cx, |root, cx| {
+                    root.project.autosave.transition = ProjectTransition::Idle;
+                    if let Some(Err(error)) = &file {
+                        root.project.error = Some(error.to_string());
+                        cx.notify();
+                        return false;
+                    }
+                    root.project.autosave.transition = ProjectTransition::Flushing;
+                    true
+                })
+                .ok()
+                != Some(true)
+            {
+                return;
+            }
+            let flushed = Self::flush_project(&this, cx, None).await;
             this.update(cx, |root, cx| {
-                match file {
-                    Ok(file) => root.open_project_file(path, file, cx),
-                    Err(error) => root.project.error = Some(error.to_string()),
+                if let Some(Ok(file)) = file {
+                    if flushed {
+                        root.open_project_file(path, file, cx);
+                    } else {
+                        root.project.confirm_discard = Some((path, file));
+                    }
                 }
-                cx.notify();
+                root.end_project_transition(cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    fn confirm_discard_and_open(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, file)) = self.project.confirm_discard.take() {
+            self.open_project_file(path, file, cx);
+            cx.notify();
+        }
     }
 
     const fn can_replace_project(&self) -> bool {
@@ -516,7 +828,7 @@ impl ScissorsRoot {
         self.project.enabled = true;
         self.project.path = Some(path);
         self.project.error = None;
-        self.project.confirm_discard = false;
+        self.project.confirm_discard = None;
         self.export_ui.open = false;
         self.export_ui.task_ids.clear();
         self.media_assets.thumbnails.clear();
@@ -528,7 +840,7 @@ impl ScissorsRoot {
             self.select_project_clip(&selected);
         }
         // Compare later edits against what was loaded, not against the file's exact bytes.
-        self.project.saved = Some(self.project_snapshot());
+        self.project.saved = Some(Arc::new(self.project_snapshot()));
         Some(probe_targets)
     }
 
@@ -585,7 +897,7 @@ impl ScissorsRoot {
                         .build(scheme, window, cx)
                         .on_click(cx.listener(
                             |root, _: &ClickEvent, _window, cx| {
-                                root.project.confirm_discard = false;
+                                root.project.confirm_discard = None;
                                 cx.notify();
                             },
                         )),
@@ -599,8 +911,8 @@ impl ScissorsRoot {
                         .focus(&confirm_focus)
                         .build(scheme, window, cx)
                         .on_click(cx.listener(
-                            |root, _: &ClickEvent, window, cx| {
-                                root.confirm_discard_and_open(window, cx);
+                            |root, _: &ClickEvent, _window, cx| {
+                                root.confirm_discard_and_open(cx);
                             },
                         )),
                     ),
@@ -611,7 +923,7 @@ impl ScissorsRoot {
                 cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
                         cx.stop_propagation();
-                        root.project.confirm_discard = false;
+                        root.project.confirm_discard = None;
                         cx.notify();
                         return;
                     }
@@ -626,7 +938,7 @@ impl ScissorsRoot {
             )
             .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
                 cx.stop_propagation();
-                root.project.confirm_discard = false;
+                root.project.confirm_discard = None;
                 cx.notify();
             }))
             .child(dialog)
@@ -696,6 +1008,146 @@ mod tests {
         root.project.output_name = "Holiday".to_string();
         root.file_queue.select_existing_file(&second);
         root
+    }
+
+    #[test]
+    fn autosave_batches_changes_and_skips_unchanged_notifications() {
+        let mut app = gpui::TestAppContext::single();
+        let path = temp_project_path();
+        let root = app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = edited_project();
+                assert!(root.save_project_to(path.clone()));
+                root.init_project_autosave(cx);
+                root
+            })
+        });
+        root.update(&mut app, |root, cx| {
+            root.project.output_name = "First edit".into();
+            cx.notify();
+        });
+        app.run_until_parked();
+        app.executor().advance_clock(AUTOSAVE_INTERVAL / 2);
+        root.update(&mut app, |root, cx| {
+            root.project.output_name = "Latest edit".into();
+            cx.notify();
+        });
+        assert_eq!(ProjectFile::read(&path).unwrap().output_name, "Holiday");
+
+        app.executor().advance_clock(AUTOSAVE_INTERVAL / 2);
+        app.run_until_parked();
+        assert_eq!(ProjectFile::read(&path).unwrap().output_name, "Latest edit");
+        assert!(!app.read(|cx| root.read(cx).project_has_unsaved_changes()));
+
+        // A notification with no project changes must leave the file alone.
+        std::fs::remove_file(&path).unwrap();
+        root.update(&mut app, |_, cx| cx.notify());
+        app.run_until_parked();
+        app.executor().advance_clock(AUTOSAVE_INTERVAL);
+        app.run_until_parked();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn closing_flushes_an_untitled_project_before_the_timer_and_restores_it() {
+        let mut app = gpui::TestAppContext::single();
+        let dir = temp_project_path();
+        let persistence =
+            crate::app_persistence::AppPersistence::from_settings_path(dir.join("settings.json"));
+        let window = app.add_window(|_, cx| {
+            let mut root = ScissorsRoot::new_with_persistence(persistence.clone());
+            root.init_project_autosave(cx);
+            root
+        });
+        window
+            .update(&mut app, |root, window, cx| {
+                root.project.output_name = "Untitled edit".into();
+                cx.notify();
+                assert!(!root.request_close_project(window, cx));
+            })
+            .unwrap();
+        assert!(!dir.join(RECOVERY_FILE).exists());
+        app.run_until_parked();
+        assert!(app.read(|cx| window.read(cx).is_err()));
+        assert_eq!(
+            ProjectFile::read(&dir.join(RECOVERY_FILE))
+                .unwrap()
+                .output_name,
+            "Untitled edit"
+        );
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = ScissorsRoot::new_with_persistence(persistence);
+                root.init_project_autosave(cx);
+                assert!(root.project.path.is_none());
+                assert_eq!(root.project.output_name, "Untitled edit");
+                assert!(!root.project_has_unsaved_changes());
+                root
+            })
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_drains_an_in_flight_write_and_saves_newer_edits() {
+        let mut app = gpui::TestAppContext::single();
+        let path = temp_project_path();
+        let window = app.add_window(|_, cx| {
+            let mut root = edited_project();
+            assert!(root.save_project_to(path.clone()));
+            root.init_project_autosave(cx);
+            root
+        });
+        window
+            .update(&mut app, |root, window, cx| {
+                root.project.output_name = "In-flight edit".into();
+                assert!(root.start_project_write(None, cx).unwrap().is_some());
+                root.project.output_name = "Final edit".into();
+                assert!(!root.request_close_project(window, cx));
+            })
+            .unwrap();
+        app.run_until_parked();
+        assert!(app.read(|cx| window.read(cx).is_err()));
+        assert_eq!(ProjectFile::read(&path).unwrap().output_name, "Final edit");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_autosave_keeps_edits_and_retries_after_the_error_clears() {
+        let mut app = gpui::TestAppContext::single();
+        let dir = temp_project_path();
+        let path = dir.join("retry.scissors");
+        let root = app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = edited_project();
+                assert!(root.save_project_to(path.clone()));
+                root.init_project_autosave(cx);
+                root
+            })
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "blocks the project directory").unwrap();
+        root.update(&mut app, |root, cx| {
+            root.project.output_name = "Recoverable edit".into();
+            cx.notify();
+        });
+        app.run_until_parked();
+        app.executor().advance_clock(AUTOSAVE_INTERVAL);
+        app.run_until_parked();
+        assert!(app.read(|cx| {
+            let root = root.read(cx);
+            root.project.error.is_some() && root.project_has_unsaved_changes()
+        }));
+
+        std::fs::remove_file(&dir).unwrap();
+        app.executor().advance_clock(AUTOSAVE_RETRY_INTERVAL);
+        app.run_until_parked();
+        assert_eq!(
+            ProjectFile::read(&path).unwrap().output_name,
+            "Recoverable edit"
+        );
+        assert!(app.read(|cx| root.read(cx).project.error.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

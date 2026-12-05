@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 cpal = "0.18.1"
 directories = "6.0.0"
+futures-util = "0.3"
 scissors-core = { path = "../scissors-core" }
 gpui = { package = "gpui", git = "https://github.com/gpui-ce/gpui-ce" }
 gpui_platform = { git = "https://github.com/gpui-ce/gpui-ce", features = ["font-kit"] }
