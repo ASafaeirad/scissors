@@ -1,5 +1,8 @@
 <div align="center">
-  <img src="./icon.png" width="256" height="256" alt="Scissors Icon" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./logo-light.png" />
+    <img src="./logo-dark.png" width="256" height="256" alt="Scissors logo" />
+  </picture>
   <h1>Scissors</h1>
 </div>
 
