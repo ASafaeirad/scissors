@@ -40,6 +40,20 @@ const AUDIO_START_READY_TIMEOUT: Duration = Duration::from_secs(2);
 const AUDIO_PREBUFFER_MS: u32 = 30;
 const VIDEO_START_WAIT_INTERVAL: Duration = Duration::from_millis(2);
 const VIDEO_FRAME_TIMING_EPSILON_SECONDS: f64 = 0.002;
+/// Project previews render in windows this long so each `FFmpeg` process opens
+/// only the clips near the playhead instead of every clip until the end. A
+/// whole number of seconds keeps each window's frame and sample count exact.
+const PROJECT_PREVIEW_WINDOW_SECONDS: f64 = 8.0;
+/// Project span a paused single-frame render opens clips for.
+const PROJECT_FRAME_WINDOW_SECONDS: f64 = 1.0;
+/// Seconds of a window read before the next window's process is started, so
+/// startup is not slowed by two processes opening inputs at once.
+const PROJECT_PREWARM_AFTER_SECONDS: u64 = 1;
+/// Audio kept queued ahead of the device for project previews. They pace on
+/// buffer level instead of `arealtime`, which would add latency at every
+/// window switch because the next window is decoded ahead of time.
+const PROJECT_AUDIO_LEAD_MS: u32 = 80;
+const AUDIO_PACE_INTERVAL: Duration = Duration::from_millis(2);
 
 pub struct RunningPreviewProcess {
     config: PreviewSessionConfig,
@@ -61,6 +75,43 @@ struct RunningProcessState {
     stdout_worker: Option<JoinHandle<()>>,
     stderr_worker: Option<JoinHandle<()>>,
     stop_requested: Option<Arc<AtomicBool>>,
+    chained: Option<ChainedChildren>,
+}
+
+/// Processes started for later project windows of one stream.
+type ChainedChildren = Arc<Mutex<Vec<Child>>>;
+
+/// One project window being rendered: its output and the project second it
+/// ends at.
+struct ProjectWindow {
+    stdout: Box<dyn Read + Send>,
+    end_seconds: f64,
+}
+
+type ProjectWindowSpawn = Box<dyn FnMut(f64) -> Option<ProjectWindow> + Send>;
+
+/// Reads consecutive project windows as one stream. Once the current window
+/// has produced some output, the next window's process starts so its inputs
+/// are open by the time the current window ends.
+struct WindowedStdout {
+    current: Box<dyn Read + Send>,
+    current_end: f64,
+    current_bytes: u64,
+    prewarm_after_bytes: u64,
+    next: Option<ProjectWindow>,
+    exhausted: bool,
+    spawn_window: ProjectWindowSpawn,
+}
+
+/// Starts the `FFmpeg` process for a later window of a project stream.
+struct ProjectWindowSpawner {
+    executable: String,
+    config: PreviewSessionConfig,
+    audio_output: Option<AudioOutputSpec>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    stop_requested: Arc<AtomicBool>,
+    children: ChainedChildren,
+    metrics: PreviewRuntimeMetricsStore,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +129,7 @@ struct ProcessHandles {
     stdout_worker: Option<JoinHandle<()>>,
     stderr_worker: Option<JoinHandle<()>>,
     stop_requested: Option<Arc<AtomicBool>>,
+    chained: Option<ChainedChildren>,
 }
 
 struct SpawnedVideoStream {
@@ -85,6 +137,7 @@ struct SpawnedVideoStream {
     stdout: Box<dyn Read + Send>,
     stderr_worker: JoinHandle<()>,
     stop_requested: Arc<AtomicBool>,
+    chained: Option<ChainedChildren>,
     spec: FrameStreamSpec,
 }
 
@@ -136,6 +189,8 @@ struct AudioStdoutWorkerConfig {
     mark_ended_on_eof: bool,
     generation: u64,
     prebuffer_samples: usize,
+    /// When set, reading pauses while more samples than this are queued.
+    pace_lead_samples: Option<usize>,
     ready_tx: mpsc::Sender<AudioStartStatus>,
 }
 
@@ -775,6 +830,7 @@ impl RunningPreviewProcess {
                     stdout_worker: None,
                     stderr_worker: Some(stream.stderr_worker),
                     stop_requested: Some(stream.stop_requested),
+                    chained: stream.chained,
                 };
                 let _ = stop_process_handles(handles);
                 let _ = self.stop_audio_process();
@@ -788,6 +844,7 @@ impl RunningPreviewProcess {
             stdout_worker: Some(stdout_worker),
             stderr_worker: Some(stream.stderr_worker),
             stop_requested: Some(stream.stop_requested),
+            chained: stream.chained,
         };
         drop(state);
 
@@ -859,7 +916,16 @@ impl RunningPreviewProcess {
         seconds: f64,
         precise: bool,
     ) -> Result<SpawnedVideoStream, PreviewEngineError> {
-        let plan = preview_plan(config, seconds, true, precise)?;
+        let window_end = project_window_end(config, seconds, PROJECT_PREVIEW_WINDOW_SECONDS);
+        // The stdout worker already paces frames on the wallclock, and a
+        // prewarmed window would only reach `realtime` after waiting anyway.
+        let plan = preview_plan(
+            config,
+            seconds,
+            window_end.is_none(),
+            precise,
+            PROJECT_PREVIEW_WINDOW_SECONDS,
+        )?;
         self.metrics.record_video_process_spawn();
         let spawned_at = Instant::now();
         let mut child = Command::new(&self.executable)
@@ -892,12 +958,24 @@ impl RunningPreviewProcess {
                 return Err(error);
             }
         };
+        let bytes_per_second = u64::try_from(plan.frame_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(plan.fps));
+        let (stdout, chained) = self.chain_project_windows(
+            config,
+            Box::new(stdout),
+            window_end,
+            None,
+            bytes_per_second,
+            &stop_requested,
+        );
 
         Ok(SpawnedVideoStream {
             child,
-            stdout: Box::new(stdout),
+            stdout,
             stderr_worker,
             stop_requested,
+            chained,
             spec: FrameStreamSpec {
                 width: plan.width,
                 height: plan.height,
@@ -909,6 +987,39 @@ impl RunningPreviewProcess {
                 spawned_at,
             },
         })
+    }
+
+    /// Wraps the first window's output of a project stream so later windows
+    /// follow it. Single-source previews have no window end and pass through.
+    fn chain_project_windows(
+        &self,
+        config: &PreviewSessionConfig,
+        stdout: Box<dyn Read + Send>,
+        window_end: Option<f64>,
+        audio_output: Option<AudioOutputSpec>,
+        bytes_per_second: u64,
+        stop_requested: &Arc<AtomicBool>,
+    ) -> (Box<dyn Read + Send>, Option<ChainedChildren>) {
+        let Some(window_end) = window_end else {
+            return (stdout, None);
+        };
+        let children = ChainedChildren::default();
+        let spawner = ProjectWindowSpawner {
+            executable: self.executable.clone(),
+            config: config.clone(),
+            audio_output,
+            stderr_lines: Arc::clone(&self.stderr),
+            stop_requested: Arc::clone(stop_requested),
+            children: Arc::clone(&children),
+            metrics: self.metrics.clone(),
+        };
+        let windowed = WindowedStdout::new(
+            stdout,
+            window_end,
+            bytes_per_second.saturating_mul(PROJECT_PREWARM_AFTER_SECONDS),
+            Box::new(move |seconds| spawner.spawn(seconds)),
+        );
+        (Box::new(windowed), Some(children))
     }
 
     const fn has_visual_stream(&self) -> bool {
@@ -968,7 +1079,15 @@ impl RunningPreviewProcess {
 
         self.stop_audio_process()?;
         let output_spec = AudioOutputSpec::default_output()?;
-        let plan = preview_audio_plan(config, seconds, true, precise, output_spec)?;
+        let window_end = project_window_end(config, seconds, PROJECT_PREVIEW_WINDOW_SECONDS);
+        let plan = preview_audio_plan(
+            config,
+            seconds,
+            window_end.is_none(),
+            precise,
+            output_spec,
+            PROJECT_PREVIEW_WINDOW_SECONDS,
+        )?;
         self.metrics.record_audio_process_spawn();
         let mut child = Command::new(&self.executable)
             .args(&plan.args)
@@ -987,6 +1106,17 @@ impl RunningPreviewProcess {
             PreviewEngineError::Ffmpeg("ffmpeg audio stderr was not captured".to_string())
         })?;
         let stop_requested = Arc::new(AtomicBool::new(false));
+        let bytes_per_second = u64::from(output_spec.sample_rate)
+            .saturating_mul(u64::from(output_spec.channels))
+            .saturating_mul(4);
+        let (stdout, chained) = self.chain_project_windows(
+            config,
+            Box::new(stdout),
+            window_end,
+            Some(output_spec),
+            bytes_per_second,
+            &stop_requested,
+        );
         let (ready_tx, ready_rx) = mpsc::channel();
         let stdout_worker = spawn_audio_stdout_worker(
             stdout,
@@ -998,6 +1128,8 @@ impl RunningPreviewProcess {
                 mark_ended_on_eof,
                 generation,
                 prebuffer_samples: audio_prebuffer_samples(output_spec),
+                pace_lead_samples: window_end
+                    .map(|_| audio_samples_for_ms(output_spec, PROJECT_AUDIO_LEAD_MS)),
                 ready_tx,
             },
         )?;
@@ -1013,6 +1145,7 @@ impl RunningPreviewProcess {
             stdout_worker: Some(stdout_worker),
             stderr_worker: Some(stderr_worker),
             stop_requested: Some(stop_requested),
+            chained,
         };
         drop(state);
         Ok(PendingAudioStart::Waiting {
@@ -1123,21 +1256,12 @@ impl RunningPreviewProcess {
         mark_ended: bool,
     ) -> bool {
         let mut state = lock_process(process);
-        let Some(child) = state.child.as_mut() else {
+        if !stream_finished(&mut state) {
             return false;
-        };
-        let Ok(Some(_status)) = child.try_wait() else {
-            return false;
-        };
-
-        state.child = None;
-        let stdout_worker = state.stdout_worker.take();
-        let stderr_worker = state.stderr_worker.take();
-        state.stop_requested = None;
+        }
+        let handles = take_state_handles(&mut state);
         drop(state);
-
-        join_worker(stdout_worker);
-        join_worker(stderr_worker);
+        let _ = stop_process_handles(handles);
         if mark_ended {
             let mut playback = lock_playback(&self.playback);
             playback.playing = false;
@@ -1157,9 +1281,22 @@ fn stop_process_handles(handles: ProcessHandles) -> Result<(), PreviewEngineErro
         }
         let _ = child.wait();
     }
+    // The stop flag is already set, so no window starts after this; killing
+    // them also unblocks a reader waiting on their output.
+    if let Some(chained) = handles.chained {
+        stop_chained_children(&chained);
+    }
     join_worker(handles.stdout_worker);
     join_worker(handles.stderr_worker);
     Ok(())
+}
+
+fn stop_chained_children(children: &ChainedChildren) {
+    let children = std::mem::take(&mut *lock_children(children));
+    for mut child in children {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 fn stop_spawned_video_stream(stream: SpawnedVideoStream) -> Result<(), PreviewEngineError> {
@@ -1168,24 +1305,186 @@ fn stop_spawned_video_stream(stream: SpawnedVideoStream) -> Result<(), PreviewEn
         stdout_worker: None,
         stderr_worker: Some(stream.stderr_worker),
         stop_requested: Some(stream.stop_requested),
+        chained: stream.chained,
     })
 }
 
 fn take_process_handles(process: &Mutex<RunningProcessState>) -> ProcessHandles {
-    let mut state = lock_process(process);
+    take_state_handles(&mut lock_process(process))
+}
+
+/// A project stream outlives its first process, which exits after the first
+/// window, so a stream with a reader is done only once the reader is.
+fn stream_finished(state: &mut RunningProcessState) -> bool {
+    match (&state.stdout_worker, &mut state.child) {
+        (_, None) => false,
+        (Some(worker), Some(_)) => worker.is_finished(),
+        (None, Some(child)) => matches!(child.try_wait(), Ok(Some(_))),
+    }
+}
+
+const fn take_state_handles(state: &mut RunningProcessState) -> ProcessHandles {
     ProcessHandles {
         child: state.child.take(),
         stdout_worker: state.stdout_worker.take(),
         stderr_worker: state.stderr_worker.take(),
         stop_requested: state.stop_requested.take(),
+        chained: state.chained.take(),
     }
 }
 
 fn audio_prebuffer_samples(output: AudioOutputSpec) -> usize {
+    audio_samples_for_ms(output, AUDIO_PREBUFFER_MS)
+}
+
+fn audio_samples_for_ms(output: AudioOutputSpec, milliseconds: u32) -> usize {
     let samples_per_second = usize::try_from(output.sample_rate)
         .unwrap_or(48_000)
         .saturating_mul(usize::from(output.channels));
-    samples_per_second.saturating_mul(usize::try_from(AUDIO_PREBUFFER_MS).unwrap_or(30)) / 1_000
+    samples_per_second.saturating_mul(usize::try_from(milliseconds).unwrap_or(usize::MAX)) / 1_000
+}
+
+impl WindowedStdout {
+    fn new(
+        first: Box<dyn Read + Send>,
+        first_end: f64,
+        prewarm_after_bytes: u64,
+        spawn_window: ProjectWindowSpawn,
+    ) -> Self {
+        Self {
+            current: first,
+            current_end: first_end,
+            current_bytes: 0,
+            prewarm_after_bytes,
+            next: None,
+            exhausted: false,
+            spawn_window,
+        }
+    }
+
+    fn prewarm_next(&mut self) {
+        if self.next.is_some() || self.exhausted {
+            return;
+        }
+        match (self.spawn_window)(self.current_end) {
+            Some(window) => self.next = Some(window),
+            None => self.exhausted = true,
+        }
+    }
+}
+
+impl Read for WindowedStdout {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let read = self.current.read(buf)?;
+            if read > 0 {
+                self.current_bytes = self
+                    .current_bytes
+                    .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+                if self.current_bytes >= self.prewarm_after_bytes {
+                    self.prewarm_next();
+                }
+                return Ok(read);
+            }
+            self.prewarm_next();
+            let Some(next) = self.next.take() else {
+                return Ok(0);
+            };
+            self.current = next.stdout;
+            self.current_end = next.end_seconds;
+            self.current_bytes = 0;
+        }
+    }
+}
+
+impl ProjectWindowSpawner {
+    /// Starts the window that begins at `seconds`, or returns `None` at the
+    /// project end, after a stop, or when the process cannot start.
+    fn spawn(&self, seconds: f64) -> Option<ProjectWindow> {
+        let end_seconds =
+            project_window_end(&self.config, seconds, PROJECT_PREVIEW_WINDOW_SECONDS)?;
+        if end_seconds - seconds <= SEEK_END_EPSILON {
+            return None;
+        }
+        let args = self.audio_output.map_or_else(
+            || {
+                preview_plan(
+                    &self.config,
+                    seconds,
+                    false,
+                    true,
+                    PROJECT_PREVIEW_WINDOW_SECONDS,
+                )
+                .map(|plan| plan.args)
+            },
+            |output| {
+                preview_audio_plan(
+                    &self.config,
+                    seconds,
+                    false,
+                    true,
+                    output,
+                    PROJECT_PREVIEW_WINDOW_SECONDS,
+                )
+                .map(|plan| plan.args)
+            },
+        );
+        let args = match args {
+            Ok(args) => args,
+            Err(error) => {
+                push_stderr_line(
+                    &self.stderr_lines,
+                    format!("project window failed: {error}"),
+                );
+                return None;
+            }
+        };
+
+        let mut children = lock_children(&self.children);
+        if self.stop_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        children.retain_mut(|child| !matches!(child.try_wait(), Ok(Some(_))));
+        let mut child = match Command::new(&self.executable)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                push_stderr_line(
+                    &self.stderr_lines,
+                    format!("project window failed to start: {error}"),
+                );
+                return None;
+            }
+        };
+        if self.audio_output.is_some() {
+            self.metrics.record_audio_process_spawn();
+        } else {
+            self.metrics.record_video_process_spawn();
+        }
+        let stdout = child.stdout.take();
+        if let Some(stderr) = child.stderr.take() {
+            // Detached: it ends when the child exits or is killed.
+            let _ = spawn_stderr_worker(
+                stderr,
+                Arc::clone(&self.stderr_lines),
+                Arc::clone(&self.stop_requested),
+            );
+        }
+        children.push(child);
+        drop(children);
+        Some(ProjectWindow {
+            stdout: Box::new(stdout?),
+            end_seconds,
+        })
+    }
 }
 
 fn wait_for_audio_start(receiver: &mpsc::Receiver<AudioStartStatus>) -> AudioStartStatus {
@@ -1232,7 +1531,13 @@ fn decode_single_preview_frame(
     precise: bool,
     image_identity: RenderImageIdentity,
 ) -> Result<DecodedPreviewFrame, PreviewEngineError> {
-    let plan = preview_plan(config, seconds, false, precise)?;
+    let plan = preview_plan(
+        config,
+        seconds,
+        false,
+        precise,
+        PROJECT_FRAME_WINDOW_SECONDS,
+    )?;
     let mut args = plan.args.clone();
     insert_frame_limit(&mut args, 1);
     let read_started = Instant::now();
@@ -1554,6 +1859,23 @@ fn spawn_audio_stdout_worker(
                 if !clock_generation_matches(&config.playback, config.generation) {
                     break;
                 }
+                if let Some(lead_samples) = config.pace_lead_samples
+                    && output_started
+                {
+                    let Some(output) = &output else {
+                        // Unpaced reading would decode the whole project for
+                        // nothing; only an audio-only preview needs its end.
+                        if config.mark_ended_on_eof {
+                            thread::sleep(AUDIO_PACE_INTERVAL);
+                            continue;
+                        }
+                        break;
+                    };
+                    if lock_audio_buffer(&output.buffer).samples.len() > lead_samples {
+                        thread::sleep(AUDIO_PACE_INTERVAL);
+                        continue;
+                    }
+                }
 
                 match stdout.read(&mut read_buffer) {
                     Ok(0) => break,
@@ -1813,14 +2135,35 @@ fn f32_to_u16(sample: f32) -> u16 {
     converted
 }
 
+/// End of the project window of `window_seconds` that starts at `seconds`, or
+/// `None` for a single-source preview, which streams in one process.
+fn project_window_end(
+    config: &PreviewSessionConfig,
+    seconds: f64,
+    window_seconds: f64,
+) -> Option<f64> {
+    let clips = &config.conversion_config.timeline_sources;
+    if clips.is_empty() {
+        return None;
+    }
+    let project_end = parsed_time(config.conversion_config.end_time.as_deref())
+        .filter(|end_seconds| *end_seconds > seconds)
+        .unwrap_or_else(|| scissors_core::project_timeline::duration_seconds(clips));
+    Some((seconds + window_seconds).min(project_end))
+}
+
+/// `window_seconds` limits how much of a project one process renders.
 fn preview_plan(
     config: &PreviewSessionConfig,
     seconds: f64,
     realtime: bool,
     precise: bool,
+    window_seconds: f64,
 ) -> Result<PreviewFfmpegPlan, PreviewEngineError> {
-    let end_seconds = parsed_time(config.conversion_config.end_time.as_deref())
-        .filter(|end_seconds| *end_seconds > seconds);
+    let end_seconds = project_window_end(config, seconds, window_seconds).or_else(|| {
+        parsed_time(config.conversion_config.end_time.as_deref())
+            .filter(|end_seconds| *end_seconds > seconds)
+    });
     build_ffmpeg_preview_args(
         config.path.to_string_lossy().as_ref(),
         &config.conversion_config,
@@ -1846,6 +2189,7 @@ fn preview_audio_plan(
     realtime: bool,
     precise: bool,
     output: AudioOutputSpec,
+    window_seconds: f64,
 ) -> Result<scissors_core::preview::PreviewAudioFfmpegPlan, PreviewEngineError> {
     let selected_track = match config.selected_audio_track {
         Some(track) => track,
@@ -1858,9 +2202,11 @@ fn preview_audio_plan(
             ));
         }
     };
-    let end_seconds = parsed_time(config.conversion_config.end_time.as_deref())
-        .or(Some(config.duration_seconds))
-        .filter(|end_seconds| *end_seconds > seconds);
+    let end_seconds = project_window_end(config, seconds, window_seconds).or_else(|| {
+        parsed_time(config.conversion_config.end_time.as_deref())
+            .or(Some(config.duration_seconds))
+            .filter(|end_seconds| *end_seconds > seconds)
+    });
     build_ffmpeg_preview_audio_args(
         config.path.to_string_lossy().as_ref(),
         &config.conversion_config,
@@ -1968,6 +2314,12 @@ fn lock_audio_buffer(buffer: &Mutex<AudioSampleBuffer>) -> MutexGuard<'_, AudioS
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn lock_children(children: &Mutex<Vec<Child>>) -> MutexGuard<'_, Vec<Child>> {
+    children
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1990,6 +2342,133 @@ mod tests {
         }
     }
 
+    fn project_config(clip_offsets_seconds: &[u64]) -> PreviewSessionConfig {
+        let mut config = preview_config();
+        let clip_config = config.conversion_config.clone();
+        config.conversion_config.timeline_sources = clip_offsets_seconds
+            .iter()
+            .map(|offset| scissors_core::types::TimelineSource {
+                path: format!("/media/{offset}.mp4"),
+                kind: "video".to_string(),
+                offset_millis: offset * 1_000,
+                duration_millis: 20_000,
+                muted: false,
+                speed: 1.0,
+                hidden: false,
+                config: Box::new(clip_config.clone()),
+            })
+            .collect();
+        config
+    }
+
+    fn input_count(args: &[String]) -> usize {
+        args.iter().filter(|arg| *arg == "-i").count()
+    }
+
+    #[test]
+    fn project_window_end_stops_at_window_or_project_end() {
+        let config = project_config(&[0]);
+
+        assert_eq!(project_window_end(&config, 2.0, 8.0), Some(10.0));
+        assert_eq!(project_window_end(&config, 15.0, 8.0), Some(20.0));
+        assert_eq!(project_window_end(&preview_config(), 2.0, 8.0), None);
+    }
+
+    #[test]
+    fn project_preview_plans_open_only_clips_in_their_window() {
+        let mut config = project_config(&[0, 20, 40, 60]);
+        config.selected_audio_track = Some(1);
+        let output = AudioOutputSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+
+        let video = preview_plan(&config, 1.0, false, true, PROJECT_PREVIEW_WINDOW_SECONDS)
+            .expect("video plan");
+        let straddling = preview_plan(&config, 15.0, false, true, PROJECT_PREVIEW_WINDOW_SECONDS)
+            .expect("video plan");
+        let audio = preview_audio_plan(
+            &config,
+            1.0,
+            false,
+            true,
+            output,
+            PROJECT_PREVIEW_WINDOW_SECONDS,
+        )
+        .expect("audio plan");
+
+        assert_eq!(input_count(&video.args), 1);
+        assert_eq!(input_count(&straddling.args), 2);
+        assert_eq!(input_count(&audio.args), 1);
+    }
+
+    fn window_spawner(
+        starts: &Arc<Mutex<Vec<f64>>>,
+        windows: Vec<(&'static [u8], f64)>,
+    ) -> ProjectWindowSpawn {
+        let starts = Arc::clone(starts);
+        let mut windows = windows.into_iter();
+        Box::new(move |seconds| {
+            starts.lock().expect("starts").push(seconds);
+            let (bytes, end_seconds) = windows.next()?;
+            Some(ProjectWindow {
+                stdout: Box::new(std::io::Cursor::new(bytes)),
+                end_seconds,
+            })
+        })
+    }
+
+    #[test]
+    fn windowed_stdout_prewarms_and_reads_windows_in_order() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut stdout = WindowedStdout::new(
+            Box::new(std::io::Cursor::new(&b"ab"[..])),
+            8.0,
+            1,
+            window_spawner(&starts, vec![(b"cd", 16.0), (b"ef", 20.0)]),
+        );
+
+        let mut first = [0_u8; 1];
+        stdout.read_exact(&mut first).expect("first byte");
+        assert_eq!(*starts.lock().expect("starts"), vec![8.0]);
+
+        let mut rest = Vec::new();
+        stdout.read_to_end(&mut rest).expect("rest");
+        assert_eq!(&first, b"a");
+        assert_eq!(rest, b"bcdef");
+        assert_eq!(*starts.lock().expect("starts"), vec![8.0, 16.0, 20.0]);
+    }
+
+    #[test]
+    fn windowed_stdout_waits_for_prewarm_threshold_and_stops_when_no_window_starts() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut stdout = WindowedStdout::new(
+            Box::new(std::io::Cursor::new(&b"abcd"[..])),
+            8.0,
+            3,
+            window_spawner(&starts, Vec::new()),
+        );
+
+        let mut first = [0_u8; 2];
+        stdout.read_exact(&mut first).expect("first bytes");
+        assert!(starts.lock().expect("starts").is_empty());
+
+        let mut rest = Vec::new();
+        stdout.read_to_end(&mut rest).expect("rest");
+        assert_eq!(rest, b"cd");
+        assert_eq!(*starts.lock().expect("starts"), vec![8.0]);
+    }
+
+    #[test]
+    fn audio_samples_for_ms_scales_with_rate_and_channels() {
+        let output = AudioOutputSpec {
+            sample_rate: 48_000,
+            channels: 2,
+        };
+
+        assert_eq!(audio_samples_for_ms(output, PROJECT_AUDIO_LEAD_MS), 7_680);
+    }
+
     #[test]
     fn insert_frame_limit_adds_single_frame_before_pipe_output() {
         let mut args = vec![
@@ -2010,7 +2489,8 @@ mod tests {
         let mut config = preview_config();
         config.conversion_config.end_time = Some("00:00:10.000".to_string());
 
-        let plan = preview_plan(&config, 2.0, true, true).expect("plan");
+        let plan =
+            preview_plan(&config, 2.0, true, true, PROJECT_PREVIEW_WINDOW_SECONDS).expect("plan");
 
         assert!(plan.args.windows(2).any(|args| args == ["-t", "8.000"]));
     }
@@ -2030,6 +2510,7 @@ mod tests {
                 sample_rate: 44_100,
                 channels: 2,
             },
+            PROJECT_PREVIEW_WINDOW_SECONDS,
         )
         .expect("audio plan");
 
@@ -2051,6 +2532,7 @@ mod tests {
                 sample_rate: 44_100,
                 channels: 2,
             },
+            PROJECT_PREVIEW_WINDOW_SECONDS,
         )
         .expect_err("audio preview should require an explicit source track");
 
