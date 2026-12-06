@@ -44,6 +44,8 @@ pub(super) struct ProjectFile {
 struct SavedTimelineControls {
     snap: bool,
     preview_axis: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zoom_span_seconds: Option<f64>,
 }
 
 impl Default for SavedTimelineControls {
@@ -51,6 +53,7 @@ impl Default for SavedTimelineControls {
         Self {
             snap: true,
             preview_axis: false,
+            zoom_span_seconds: None,
         }
     }
 }
@@ -405,6 +408,12 @@ impl ScissorsRoot {
         file.timeline_controls = SavedTimelineControls {
             snap: self.preview_ui.timeline_snap,
             preview_axis: self.preview_ui.preview_axis_enabled,
+            zoom_span_seconds: self
+                .preview_ui
+                .project_timeline_view
+                .filter(|_| self.preview_ui.timeline_zoom_set)
+                .map(super::project_timeline::TimelineView::span)
+                .filter(|span| span.is_finite() && *span > 0.0),
         };
         file
     }
@@ -806,6 +815,12 @@ impl ScissorsRoot {
         self.preview_ui.timeline_snap = controls.snap;
         self.preview_ui.preview_axis_enabled = controls.preview_axis;
         self.preview_ui.preview_axis_time = None;
+        self.preview_ui.project_timeline_view = controls
+            .zoom_span_seconds
+            .and_then(super::project_timeline::TimelineView::from_saved_span);
+        self.preview_ui.timeline_zoom_set = self.preview_ui.project_timeline_view.is_some();
+        self.preview_ui.first_clip_zoomed =
+            self.preview_ui.timeline_zoom_set || !restored.clips.is_empty();
         let probe_targets = restored
             .library
             .files()
@@ -1262,6 +1277,8 @@ mod tests {
         let mut root = ScissorsRoot::new();
         root.preview_ui.timeline_snap = false;
         root.preview_ui.preview_axis_enabled = true;
+        root.zoom_project_timeline(2.0, None);
+        let zoomed_view = root.project_timeline_view();
         let json = serde_json::to_string(&root.project_snapshot()).unwrap();
         let file = serde_json::from_str(&json).unwrap();
         let mut loaded = ScissorsRoot::new();
@@ -1270,8 +1287,12 @@ mod tests {
             .unwrap();
         assert!(!loaded.preview_ui.timeline_snap);
         assert!(loaded.preview_ui.preview_axis_enabled);
+        assert_eq!(loaded.project_timeline_view(), zoomed_view);
         assert!(!loaded.project_has_unsaved_changes());
         loaded.preview_ui.timeline_snap = true;
+        assert!(loaded.project_has_unsaved_changes());
+        loaded.preview_ui.timeline_snap = false;
+        loaded.zoom_project_timeline(2.0, None);
         assert!(loaded.project_has_unsaved_changes());
 
         let old = serde_json::from_str(r#"{"version":1}"#).unwrap();
@@ -1280,6 +1301,11 @@ mod tests {
             .unwrap();
         assert!(loaded.preview_ui.timeline_snap);
         assert!(!loaded.preview_ui.preview_axis_enabled);
+        assert_eq!(
+            loaded.project_timeline_view(),
+            super::super::project_timeline::TimelineView::fit(0.0)
+        );
+        assert!(!loaded.project_has_unsaved_changes());
     }
 
     #[test]

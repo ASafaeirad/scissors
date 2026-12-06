@@ -19,6 +19,14 @@ pub(super) struct TimelineView {
 }
 
 impl TimelineView {
+    pub(super) fn from_saved_span(span: f64) -> Option<Self> {
+        (span.is_finite() && span > 0.0).then_some(Self { start: 0.0, span })
+    }
+
+    pub(super) const fn span(self) -> f64 {
+        self.span
+    }
+
     pub(super) const fn fit(duration: f64) -> Self {
         Self {
             start: 0.0,
@@ -116,10 +124,18 @@ impl ScissorsRoot {
             .unwrap_or_else(|| TimelineView::fit(self.project_duration()))
     }
 
-    fn zoom_project_timeline(&mut self, factor: f64, anchor: Option<f64>) {
-        let mut view = self.project_timeline_view();
-        view.zoom(factor, anchor);
+    fn set_project_timeline_zoom(&mut self, view: TimelineView) {
         self.preview_ui.project_timeline_view = Some(view);
+        self.preview_ui.timeline_zoom_set = true;
+    }
+
+    pub(super) fn zoom_project_timeline(&mut self, factor: f64, anchor: Option<f64>) {
+        let mut view = self.project_timeline_view();
+        let previous_span = view.span;
+        view.zoom(factor, anchor);
+        if (view.span - previous_span).abs() > f64::EPSILON {
+            self.set_project_timeline_zoom(view);
+        }
     }
 
     fn zoom_project_timeline_from_gesture(&mut self, factor: f64) {
@@ -249,7 +265,7 @@ impl ScissorsRoot {
         if std::mem::replace(&mut self.preview_ui.first_clip_zoomed, true) {
             return;
         }
-        self.preview_ui.project_timeline_view = Some(TimelineView {
+        self.set_project_timeline_zoom(TimelineView {
             start: 0.0,
             span: self.project_duration() * FIRST_CLIP_TRACK_SPAN,
         });
@@ -861,8 +877,9 @@ fn toolbar(
                         .size(m3::ButtonSize::ExtraSmall)
                         .build(scheme, window, cx)
                         .on_click(cx.listener(|root, _, _, cx| {
-                            root.preview_ui.project_timeline_view =
-                                Some(TimelineView::fit(root.project_duration()));
+                            root.set_project_timeline_zoom(TimelineView::fit(
+                                root.project_duration(),
+                            ));
                             cx.notify();
                         })),
                 ),
@@ -883,7 +900,7 @@ fn zoom_slider(
             let span = span_from_zoom_fraction(fraction + delta, fit_span);
             let mut view = root.project_timeline_view();
             view.span = span;
-            root.preview_ui.project_timeline_view = Some(view);
+            root.set_project_timeline_zoom(view);
             cx.stop_propagation();
             cx.notify();
         }
@@ -911,7 +928,7 @@ fn zoom_slider(
             let fraction = timeline_slider_percent_from_bounds(event.event.position, event.bounds);
             let mut view = root.project_timeline_view();
             view.span = span_from_zoom_fraction(fraction, fit_span);
-            root.preview_ui.project_timeline_view = Some(view);
+            root.set_project_timeline_zoom(view);
             cx.notify();
         }))
 }

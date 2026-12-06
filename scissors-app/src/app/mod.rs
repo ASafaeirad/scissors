@@ -328,6 +328,8 @@ struct PreviewUiState {
     overlay_opacity_slider_bounds: Option<Bounds<Pixels>>,
     timeline_track_bounds: Option<Bounds<Pixels>>,
     project_timeline_view: Option<project_timeline::TimelineView>,
+    /// The initial layout can fit the timeline without changing the saved zoom.
+    timeline_zoom_set: bool,
     first_clip_zoomed: bool,
     /// Clip moves and trims snap to clip edges and the playhead.
     timeline_snap: bool,
@@ -373,6 +375,7 @@ impl Default for PreviewUiState {
             overlay_opacity_slider_bounds: None,
             timeline_track_bounds: None,
             project_timeline_view: None,
+            timeline_zoom_set: false,
             first_clip_zoomed: false,
             timeline_snap: true,
             preview_axis_enabled: false,
