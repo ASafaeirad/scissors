@@ -47,6 +47,7 @@ fn session_config_rejects_unpaired_source_dimensions() {
         max_width: DEFAULT_PREVIEW_MAX_WIDTH,
         max_height: DEFAULT_PREVIEW_MAX_HEIGHT,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: default_core_config(),
     };
 
@@ -70,6 +71,7 @@ fn session_config_accepts_silent_audio_source_without_selected_track() {
         max_width: DEFAULT_PREVIEW_MAX_WIDTH,
         max_height: DEFAULT_PREVIEW_MAX_HEIGHT,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: default_core_config(),
     };
 
@@ -213,6 +215,7 @@ fn test_preview_session_command_is_noop_without_pipeline() {
         max_width: DEFAULT_PREVIEW_MAX_WIDTH,
         max_height: DEFAULT_PREVIEW_MAX_HEIGHT,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: default_core_config(),
     };
     let session = PreviewSession::new_for_test(config);
@@ -237,6 +240,7 @@ fn test_preview_session_reports_the_newest_queued_seek_until_it_runs() {
         max_width: DEFAULT_PREVIEW_MAX_WIDTH,
         max_height: DEFAULT_PREVIEW_MAX_HEIGHT,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: default_core_config(),
     };
     let session = PreviewSession::new_for_test(config);
@@ -265,6 +269,7 @@ fn test_preview_session_snapshot_exposes_runtime_metrics() {
         max_width: DEFAULT_PREVIEW_MAX_WIDTH,
         max_height: DEFAULT_PREVIEW_MAX_HEIGHT,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: default_core_config(),
     };
     let session = PreviewSession::new_for_test(config);
@@ -385,6 +390,36 @@ fn ffmpeg_preview_session_collects_audio_video_metrics_for_sync_fixture() {
     );
 }
 
+#[test]
+#[ignore = "requires FFmpeg/FFprobe; run with --ignored"]
+fn ffmpeg_preview_session_plays_faster_at_a_higher_playback_rate() {
+    let path = temp_preview_video("playback-rate");
+    let session = PreviewSession::start(real_video_preview_config(path.clone())).expect("session");
+    session
+        .command(PreviewCommand::SetPlaybackRate(2.0))
+        .expect("rate");
+    session.command(PreviewCommand::Play).expect("play");
+    let started_at = Instant::now();
+    thread::sleep(Duration::from_millis(400));
+    let fast = session.snapshot().playback.position_seconds;
+    let elapsed = started_at.elapsed().as_secs_f64();
+
+    // Changing the rate mid-play restarts at the playhead and keeps playing.
+    session
+        .command(PreviewCommand::SetPlaybackRate(1.0))
+        .expect("rate");
+    let after = session.snapshot().playback;
+    let _ = std::fs::remove_file(&path);
+    session.stop().expect("preview session should stop");
+
+    assert!(
+        fast >= elapsed * 1.5 && fast <= elapsed.mul_add(2.0, 0.15),
+        "2x preview should advance about twice the wall clock: position={fast:.3}s elapsed={elapsed:.3}s"
+    );
+    assert!(after.playing);
+    assert!(after.position_seconds >= fast - 0.05);
+}
+
 fn real_video_preview_config(path: PathBuf) -> PreviewSessionConfig {
     PreviewSessionConfig {
         file_id: "video-real".to_string(),
@@ -397,6 +432,7 @@ fn real_video_preview_config(path: PathBuf) -> PreviewSessionConfig {
         max_width: 320,
         max_height: 180,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: default_core_config(),
     }
 }
@@ -413,6 +449,7 @@ fn real_av_preview_config(path: PathBuf) -> PreviewSessionConfig {
         max_width: 320,
         max_height: 180,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: default_core_config(),
     }
 }

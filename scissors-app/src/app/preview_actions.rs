@@ -26,6 +26,7 @@ impl ScissorsRoot {
             !self.preview_ui.overlay.overlay_mode(),
             preview_dimensions,
         )?;
+        request.config.playback_rate = self.preview_ui.playback_rate;
         if self.project.enabled
             && !self.preview_ui.crop_mode
             && !self.preview_ui.overlay.overlay_mode()
@@ -216,6 +217,8 @@ impl ScissorsRoot {
                         root.preview_ui.runtime_key = Some(key);
                         root.preview_ui.session = Some(session);
                         root.preview_ui.runtime_error = None;
+                        // The rate may have changed while the session started.
+                        root.sync_preview_playback_rate(cx);
                         root.refresh_preview_render_image(cx);
                         root.schedule_preview_frame_tick(cx);
                     }
@@ -1996,26 +1999,81 @@ impl ScissorsRoot {
         if command.seek_to.is_some() || command.play {
             self.preview_ui.preview_axis_time = None;
         }
-        let transport = &mut self.preview_ui.transport;
-        let Some(session) = self.preview_ui.session.as_deref() else {
+        let Some(session) = self.preview_ui.session.clone() else {
             return self.apply_preview_command_to_local_state(command);
         };
 
-        if let Some(request) = transport.issue_discrete(session, command, precise_seek) {
-            if let Some(request) = transport.dispatch_discrete(request, cx.is_some()) {
-                let stamp = request.stamp;
-                let result = request.run(session);
-                transport.complete(stamp);
-                self.preview_ui.runtime_error = result.err().map(|error| error.to_string());
-                if self.preview_ui.runtime_error.is_some() {
-                    return false;
-                }
-            } else if let Some(cx) = cx {
-                self.start_preview_transport_worker(cx);
-            }
+        if let Some(request) =
+            self.preview_ui
+                .transport
+                .issue_discrete(&session, command, precise_seek)
+            && !self.dispatch_preview_request(&session, request, cx)
+        {
+            return false;
         }
 
         self.apply_preview_command_to_local_state(command)
+    }
+
+    /// Runs `request` inline without a context, or queues it for the transport
+    /// worker. Returns false when an inline run failed.
+    fn dispatch_preview_request(
+        &mut self,
+        session: &PreviewSession,
+        request: preview_transport::TransportRequest,
+        cx: Option<&Context<Self>>,
+    ) -> bool {
+        let transport = &mut self.preview_ui.transport;
+        if let Some(request) = transport.dispatch_discrete(request, cx.is_some()) {
+            let stamp = request.stamp;
+            let result = request.run(session);
+            transport.complete(stamp);
+            self.preview_ui.runtime_error = result.err().map(|error| error.to_string());
+            return self.preview_ui.runtime_error.is_none();
+        }
+        if let Some(cx) = cx {
+            self.start_preview_transport_worker(cx);
+        }
+        true
+    }
+
+    pub(super) const fn preview_playback_rate(&self) -> f64 {
+        self.preview_ui.playback_rate
+    }
+
+    /// Steps the preview speed through [`PREVIEW_PLAYBACK_RATES`], wrapping at
+    /// either end. Only the preview plays faster; clip speeds are untouched.
+    pub(super) fn cycle_preview_playback_rate(
+        &mut self,
+        forward: bool,
+        cx: Option<&Context<Self>>,
+    ) -> bool {
+        let rate = next_preview_playback_rate(self.preview_ui.playback_rate, forward);
+        self.preview_ui.playback_rate = rate;
+        // Always issue: earlier rate changes may still be queued ahead of this one.
+        self.issue_preview_playback_rate(cx);
+        true
+    }
+
+    /// Catches a new session up with a rate chosen while it was starting.
+    fn sync_preview_playback_rate(&mut self, cx: &Context<Self>) {
+        if self.preview_ui.session.as_ref().is_some_and(|session| {
+            (session.playback_rate() - self.preview_ui.playback_rate).abs() >= f64::EPSILON
+        }) {
+            self.issue_preview_playback_rate(Some(cx));
+        }
+    }
+
+    fn issue_preview_playback_rate(&mut self, cx: Option<&Context<Self>>) {
+        let rate = self.preview_ui.playback_rate;
+        let Some(session) = self.preview_ui.session.clone() else {
+            return;
+        };
+        let request = self
+            .preview_ui
+            .transport
+            .issue_playback_rate(&session, rate);
+        self.dispatch_preview_request(&session, request, cx);
     }
 
     const fn apply_preview_command_to_local_state(
@@ -2121,6 +2179,7 @@ fn preview_runtime_request(
         max_width: preview_dimensions.max_width,
         max_height: preview_dimensions.max_height,
         fps: DEFAULT_PREVIEW_FPS,
+        playback_rate: 1.0,
         conversion_config: core_config,
     };
 
@@ -2443,6 +2502,65 @@ pub(in crate::app) fn preview_canvas_pan_limits(
         (viewport_width * PREVIEW_CANVAS_MAX_PAN).max(metrics.width) / 2.0,
         (viewport_height * PREVIEW_CANVAS_MAX_PAN).max(metrics.height) / 2.0,
     ))
+}
+
+/// Preview speeds `W` steps through, slowest first.
+pub(in crate::app) const PREVIEW_PLAYBACK_RATES: [f64; 3] = [1.0, 1.5, 2.0];
+
+/// The preview speed after `current`, wrapping at either end. A rate outside
+/// the list moves to the nearest listed rate in that direction.
+pub(in crate::app) fn next_preview_playback_rate(current: f64, forward: bool) -> f64 {
+    const EPSILON: f64 = 1e-6;
+    let rates = PREVIEW_PLAYBACK_RATES;
+    if forward {
+        rates
+            .into_iter()
+            .find(|rate| *rate > current + EPSILON)
+            .unwrap_or(rates[0])
+    } else {
+        rates
+            .into_iter()
+            .rev()
+            .find(|rate| *rate < current - EPSILON)
+            .unwrap_or(rates[rates.len() - 1])
+    }
+}
+
+/// Short speed label for the preview toolbar, e.g. `1×` or `1.5×`.
+pub(in crate::app) fn format_preview_playback_rate(rate: f64) -> String {
+    let rounded = (rate * 100.0).round() / 100.0;
+    format!("{rounded}×")
+}
+
+#[cfg(test)]
+mod playback_rate_tests {
+    #![expect(clippy::float_cmp, reason = "The rates are exact list entries.")]
+
+    use super::{format_preview_playback_rate, next_preview_playback_rate};
+
+    #[test]
+    fn preview_playback_rate_cycles_both_ways_and_wraps() {
+        assert_eq!(next_preview_playback_rate(1.0, true), 1.5);
+        assert_eq!(next_preview_playback_rate(1.5, true), 2.0);
+        assert_eq!(next_preview_playback_rate(2.0, true), 1.0);
+        assert_eq!(next_preview_playback_rate(1.0, false), 2.0);
+        assert_eq!(next_preview_playback_rate(2.0, false), 1.5);
+        assert_eq!(next_preview_playback_rate(1.5, false), 1.0);
+    }
+
+    #[test]
+    fn unlisted_preview_playback_rate_moves_to_its_neighbour() {
+        assert_eq!(next_preview_playback_rate(1.25, true), 1.5);
+        assert_eq!(next_preview_playback_rate(1.25, false), 1.0);
+        assert_eq!(next_preview_playback_rate(3.0, true), 1.0);
+    }
+
+    #[test]
+    fn preview_playback_rate_labels_drop_trailing_zeros() {
+        assert_eq!(format_preview_playback_rate(1.0), "1×");
+        assert_eq!(format_preview_playback_rate(1.5), "1.5×");
+        assert_eq!(format_preview_playback_rate(2.0), "2×");
+    }
 }
 
 const PREVIEW_KEYBOARD_NUDGE: f64 = 0.01;

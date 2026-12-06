@@ -120,6 +120,8 @@ struct PreviewPlaybackClock {
     base_seconds: f64,
     last_frame_seconds: f64,
     started_at: Instant,
+    /// Source seconds that pass per wall-clock second while playing.
+    rate: f64,
     playing: bool,
     ended: bool,
 }
@@ -246,15 +248,24 @@ impl PreviewPlaybackClock {
         self.generation
     }
 
-    fn start_generation(&mut self, generation: u64, seconds: f64) {
+    fn start_generation(&mut self, generation: u64, seconds: f64, rate: f64) {
         if self.generation != generation {
             return;
         }
         self.base_seconds = seconds;
         self.last_frame_seconds = seconds;
         self.started_at = Instant::now();
+        self.rate = rate;
         self.playing = true;
         self.ended = false;
+    }
+
+    /// The source position the wall clock has reached since playback started.
+    fn clock_seconds(&self) -> f64 {
+        self.started_at
+            .elapsed()
+            .as_secs_f64()
+            .mul_add(self.rate, self.base_seconds)
     }
 
     fn park_generation(&mut self, generation: u64, seconds: f64) {
@@ -509,8 +520,7 @@ impl RunningPreviewProcess {
         self.reap_finished_processes();
         let playback = lock_playback(&self.playback);
         if playback.playing {
-            let clock_seconds = playback.base_seconds + playback.started_at.elapsed().as_secs_f64();
-            clock_seconds.max(playback.last_frame_seconds)
+            playback.clock_seconds().max(playback.last_frame_seconds)
         } else {
             playback.last_frame_seconds
         }
@@ -536,6 +546,35 @@ impl RunningPreviewProcess {
         let result = self.stop_running_processes();
         log_preview_runtime_metrics("stop", self.metrics.snapshot());
         result
+    }
+
+    /// Changes the preview speed. A playing stream restarts at the playhead,
+    /// because the audio is time-stretched by its `FFmpeg` process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the rate is unsupported or the replacement
+    /// stream cannot start.
+    pub fn set_playback_rate(&mut self, rate: f64) -> Result<(), PreviewEngineError> {
+        super::validate_playback_rate(rate)?;
+        if (self.config.playback_rate - rate).abs() < f64::EPSILON {
+            return Ok(());
+        }
+        self.config.playback_rate = rate;
+        let (playing, generation) = {
+            let playback = lock_playback(&self.playback);
+            (playback.playing, playback.generation)
+        };
+        let seconds = self.position();
+        if playing {
+            return self.start_streaming(seconds, true);
+        }
+        // Audio prewarmed for a paused seek was stretched for the old rate.
+        if lock_pending_audio_start(&self.pending_audio_start).is_some() {
+            self.stop_audio_process()?;
+            self.prewarm_audio_for_generation(&self.config, seconds, true, generation);
+        }
+        Ok(())
     }
 
     /// Rebuilds the `FFmpeg` preview command for a new conversion config while
@@ -592,7 +631,7 @@ impl RunningPreviewProcess {
                         "audio preview start readiness timed out".to_string(),
                     ));
                 }
-                self.start_playback_generation(generation, seconds);
+                self.start_playback_generation(generation, seconds, config.playback_rate);
             } else {
                 self.park_playback_generation(generation, seconds);
             }
@@ -623,6 +662,7 @@ impl RunningPreviewProcess {
                 base_seconds: start_seconds,
                 last_frame_seconds: start_seconds,
                 started_at: Instant::now(),
+                rate: 1.0,
                 playing: false,
                 ended: false,
             })),
@@ -684,8 +724,8 @@ impl RunningPreviewProcess {
         generation
     }
 
-    fn start_playback_generation(&self, generation: u64, seconds: f64) {
-        lock_playback(&self.playback).start_generation(generation, seconds);
+    fn start_playback_generation(&self, generation: u64, seconds: f64, rate: f64) {
+        lock_playback(&self.playback).start_generation(generation, seconds, rate);
     }
 
     fn park_playback_generation(&self, generation: u64, seconds: f64) {
@@ -732,7 +772,7 @@ impl RunningPreviewProcess {
                     "audio preview start readiness timed out".to_string(),
                 ));
             }
-            self.start_playback_generation(generation, seconds);
+            self.start_playback_generation(generation, seconds, self.config.playback_rate);
             return Ok(());
         }
 
@@ -861,7 +901,7 @@ impl RunningPreviewProcess {
             generation,
         );
 
-        self.start_playback_generation(generation, seconds);
+        self.start_playback_generation(generation, seconds, config.playback_rate);
         Ok(dimensions)
     }
 
@@ -1659,8 +1699,7 @@ fn frame_presentation_state(
     if !playback.playing {
         return PlaybackStreamState::Waiting;
     }
-    let clock_seconds = playback.base_seconds + playback.started_at.elapsed().as_secs_f64();
-    if clock_seconds + VIDEO_FRAME_TIMING_EPSILON_SECONDS >= timestamp_seconds {
+    if playback.clock_seconds() + VIDEO_FRAME_TIMING_EPSILON_SECONDS >= timestamp_seconds {
         PlaybackStreamState::Ready
     } else {
         PlaybackStreamState::Waiting
@@ -2174,8 +2213,9 @@ fn preview_plan(
             source_height: config.source_height,
             max_width: config.max_width,
             max_height: config.max_height,
-            fps: config.fps,
+            fps: super::playback_fps(config.fps, config.playback_rate),
             realtime,
+            playback_rate: config.playback_rate,
             precise_seek: precise,
             source_is_image: config.source_kind == PreviewSourceKind::Image,
         },
@@ -2216,6 +2256,7 @@ fn preview_audio_plan(
             sample_rate: output.sample_rate,
             channels: output.channels,
             realtime,
+            playback_rate: config.playback_rate,
             precise_seek: precise,
             selected_track,
         },
@@ -2338,6 +2379,7 @@ mod tests {
             max_width: 1280,
             max_height: 720,
             fps: 30,
+            playback_rate: 1.0,
             conversion_config: core_config_from_gpui(&ConversionConfig::default()),
         }
     }
@@ -2546,6 +2588,7 @@ mod tests {
             base_seconds: 0.0,
             last_frame_seconds: 0.0,
             started_at: Instant::now(),
+            rate: 1.0,
             playing: true,
             ended: true,
         };
@@ -2566,6 +2609,7 @@ mod tests {
             base_seconds: 0.0,
             last_frame_seconds: 0.0,
             started_at: Instant::now(),
+            rate: 1.0,
             playing: true,
             ended: false,
         }));
@@ -2576,7 +2620,7 @@ mod tests {
             PlaybackStreamState::Waiting
         );
 
-        lock_playback(&playback).start_generation(generation, 2.5);
+        lock_playback(&playback).start_generation(generation, 2.5, 1.0);
 
         assert_eq!(
             playback_stream_state(&playback, generation),
@@ -2591,6 +2635,7 @@ mod tests {
             base_seconds: 10.0,
             last_frame_seconds: 10.0,
             started_at: Instant::now(),
+            rate: 1.0,
             playing: true,
             ended: false,
         }));
@@ -2611,6 +2656,7 @@ mod tests {
             base_seconds: 10.0,
             last_frame_seconds: 10.0,
             started_at,
+            rate: 1.0,
             playing: true,
             ended: false,
         }));
@@ -2628,6 +2674,7 @@ mod tests {
             base_seconds: 0.0,
             last_frame_seconds: 0.0,
             started_at: Instant::now(),
+            rate: 1.0,
             playing: false,
             ended: false,
         }));
@@ -2646,6 +2693,7 @@ mod tests {
             base_seconds: 0.0,
             last_frame_seconds: 0.0,
             started_at: Instant::now(),
+            rate: 1.0,
             playing: true,
             ended: false,
         }));
@@ -2704,6 +2752,7 @@ mod tests {
             base_seconds: 0.0,
             last_frame_seconds: 0.0,
             started_at: Instant::now(),
+            rate: 1.0,
             playing: false,
             ended: false,
         }));
@@ -2729,6 +2778,7 @@ mod tests {
             base_seconds: 0.0,
             last_frame_seconds: 0.0,
             started_at: Instant::now(),
+            rate: 1.0,
             playing: true,
             ended: false,
         }));

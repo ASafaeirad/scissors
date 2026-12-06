@@ -69,6 +69,17 @@ impl PreviewTransport {
         Some(request)
     }
 
+    /// Orders a preview speed change after any play, pause, or seek issued before it.
+    pub(super) fn issue_playback_rate(
+        &mut self,
+        session: &PreviewSession,
+        rate: f64,
+    ) -> TransportRequest {
+        let request = self.issue(session, vec![PreviewCommand::SetPlaybackRate(rate)], None);
+        self.pending_discrete = Some(request.stamp.sequence);
+        request
+    }
+
     /// Context-free callers can run inline only while no worker owns the session.
     pub(super) fn dispatch_discrete(
         &mut self,

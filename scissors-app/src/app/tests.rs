@@ -1204,6 +1204,7 @@ mod scissors_root_config {
             max_width: DEFAULT_PREVIEW_MAX_WIDTH,
             max_height: DEFAULT_PREVIEW_MAX_HEIGHT,
             fps: DEFAULT_PREVIEW_FPS,
+            playback_rate: 1.0,
             conversion_config: crate::conversion_runner::core_config_from_gpui(
                 &ConversionConfig::default(),
             ),

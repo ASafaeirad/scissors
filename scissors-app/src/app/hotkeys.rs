@@ -25,15 +25,24 @@ impl ScissorsRoot {
         // Space plays and pauses from anywhere in the workspace, like other editors. Text fields
         // keep it for typing, and controls that claim Space stop propagation before it gets here.
         let playback_shortcut = key == "space" && !text_input_has_focus(window);
+        // W speeds the preview up and Shift+W slows it down, from anywhere but a text field.
+        let speed_shortcut = key.eq_ignore_ascii_case("w")
+            && !event.is_held
+            && !modifiers.control
+            && !modifiers.alt
+            && !modifiers.platform
+            && !modifiers.function
+            && !text_input_has_focus(window);
         let toggle_shortcut = matches!(key, "s" | "p")
             && self.project.enabled
             && !self.is_processing
             && !text_input_has_focus(window);
-        if (event.is_held || modifiers.modified()) && !history_shortcut
+        if (event.is_held || modifiers.modified()) && !history_shortcut && !speed_shortcut
             || window.focused(cx).is_some()
                 && !root_focus.is_focused(window)
                 && !timeline_shortcut
                 && !playback_shortcut
+                && !speed_shortcut
                 && !toggle_shortcut
             || self.active_view != ActiveView::Workspace
             || self.settings_ui.is_present
@@ -45,6 +54,7 @@ impl ScissorsRoot {
         }
 
         let handled = match key {
+            _ if speed_shortcut => self.cycle_preview_playback_rate(!modifiers.shift, Some(cx)),
             "z" | "y" if history_shortcut => {
                 if key == "y" || modifiers.shift {
                     self.redo_timeline_edit()
@@ -292,6 +302,46 @@ mod tests {
         cx.simulate_keystrokes("s p");
         assert!(root.read_with(cx, |root, _| root.preview_ui.timeline_snap
             && !root.preview_ui.preview_axis_enabled));
+    }
+
+    #[test]
+    #[expect(clippy::float_cmp, reason = "The rates are exact list entries.")]
+    fn w_cycles_preview_speed_and_shift_w_cycles_back() {
+        let mut app = TestAppContext::single();
+        let (root, cx) = preview_window(&mut app);
+        let rate = |cx: &mut VisualTestContext| {
+            root.read_with(cx, |root, _| root.preview_ui.playback_rate)
+        };
+        let edit = |cx: &mut VisualTestContext| {
+            root.read_with(cx, |root, _| root.selected_config().cloned())
+        };
+        let before = edit(cx);
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            cx.simulate_keystrokes("w");
+            seen.push(rate(cx));
+        }
+        assert_eq!(seen, [1.5, 2.0, 1.0]);
+
+        seen.clear();
+        for _ in 0..3 {
+            cx.simulate_keystrokes("shift-w");
+            seen.push(rate(cx));
+        }
+        assert_eq!(seen, [2.0, 1.5, 1.0]);
+
+        // Focused controls still pass W through; text fields and other modifiers keep it.
+        focus(&root, "other-control", cx);
+        cx.simulate_keystrokes("w");
+        assert_eq!(rate(cx), 1.5);
+        cx.simulate_keystrokes("ctrl-w alt-w");
+        assert_eq!(rate(cx), 1.5);
+        focus(&root, "text-field", cx);
+        cx.simulate_keystrokes("w shift-w");
+        assert_eq!(rate(cx), 1.5);
+        // Only the preview speeds up; the edit is untouched.
+        assert_eq!(edit(cx), before);
     }
 
     #[test]

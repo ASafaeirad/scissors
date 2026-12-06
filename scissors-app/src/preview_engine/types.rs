@@ -183,6 +183,8 @@ pub struct PreviewSessionConfig {
     pub max_width: u32,
     pub max_height: u32,
     pub fps: u32,
+    /// Preview speed multiplier; see [`PreviewCommand::SetPlaybackRate`].
+    pub playback_rate: f64,
     pub conversion_config: CoreConversionConfig,
 }
 
@@ -217,6 +219,7 @@ impl PreviewSessionConfig {
             MAX_PREVIEW_DIMENSION,
         )?;
         validate_range("fps", self.fps, MIN_PREVIEW_FPS, MAX_PREVIEW_FPS)?;
+        validate_playback_rate(self.playback_rate)?;
         match (self.source_width, self.source_height) {
             (Some(width), Some(height)) => {
                 validate_range(
@@ -284,6 +287,32 @@ pub enum PreviewCommand {
     Pause,
     SeekFast(f64),
     SeekPrecise(f64),
+    /// Watch the preview faster or slower without changing the edit. Playing
+    /// streams restart at the playhead with the new rate.
+    SetPlaybackRate(f64),
+}
+
+/// Rejects rates the preview pipeline cannot play.
+///
+/// # Errors
+///
+/// Returns an error when `rate` is outside the supported preview range.
+pub fn validate_playback_rate(rate: f64) -> Result<(), PreviewEngineError> {
+    use scissors_core::preview::{MAX_PREVIEW_PLAYBACK_RATE, MIN_PREVIEW_PLAYBACK_RATE};
+    if (MIN_PREVIEW_PLAYBACK_RATE..=MAX_PREVIEW_PLAYBACK_RATE).contains(&rate) {
+        return Ok(());
+    }
+    Err(PreviewEngineError::InvalidInput(format!(
+        "playback_rate must be between {MIN_PREVIEW_PLAYBACK_RATE} and {MAX_PREVIEW_PLAYBACK_RATE}"
+    )))
+}
+
+/// Frames per second a stream decodes at `rate`, so the wall-clock frame rate
+/// stays near `fps` instead of multiplying the decode and render work.
+#[must_use]
+pub fn playback_fps(fps: u32, rate: f64) -> u32 {
+    let scaled = (f64::from(fps) / rate.max(1.0)).round();
+    crate::numeric::rounded_f64_to_u32(scaled).clamp(MIN_PREVIEW_FPS, fps.max(MIN_PREVIEW_FPS))
 }
 
 #[must_use]

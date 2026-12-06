@@ -203,6 +203,7 @@ fn gif_audio_timeline_exports_and_previews_aligned_sound() -> TestResult {
             sample_rate: 48000,
             channels: 1,
             realtime: false,
+            playback_rate: 1.0,
             precise_seek: true,
             selected_track: u32::MAX,
         },
@@ -213,6 +214,32 @@ fn gif_audio_timeline_exports_and_previews_aligned_sound() -> TestResult {
     assert!(sample_energy(&preview, 4800, 19200) > 0.01);
     assert!(sample_energy(&preview, 43200, 57600) < 0.001);
 
+    // At 2x the same 1.25 source seconds play in half the time.
+    let fast = scissors_core::preview::build_ffmpeg_preview_audio_args(
+        &path_arg(&gif),
+        &config,
+        &scissors_core::preview::PreviewAudioFfmpegOptions {
+            start_seconds: 1.25,
+            end_seconds: Some(2.5),
+            sample_rate: 48000,
+            channels: 1,
+            realtime: false,
+            playback_rate: 2.0,
+            precise_seek: true,
+            selected_track: u32::MAX,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let fast = pcm_samples(&run_tool_output(&tools.ffmpeg, &fast.args)?);
+    // `atempo` drops a few milliseconds at the end of a stretched stream.
+    assert!(
+        (29_000..=30_000).contains(&fast.len()),
+        "{} samples",
+        fast.len()
+    );
+    assert!(sample_energy(&fast, 2400, 9600) > 0.01);
+    assert!(sample_energy(&fast, 21600, 28800) < 0.001);
+
     let realtime = scissors_core::preview::build_ffmpeg_preview_audio_args(
         &path_arg(&gif),
         &config,
@@ -222,6 +249,7 @@ fn gif_audio_timeline_exports_and_previews_aligned_sound() -> TestResult {
             sample_rate: 48000,
             channels: 1,
             realtime: true,
+            playback_rate: 1.0,
             precise_seek: true,
             selected_track: u32::MAX,
         },
@@ -393,6 +421,7 @@ fn project_timeline_exports_sequence_and_previews_the_same_frames_and_audio() ->
                 max_height: 90,
                 fps: 30,
                 realtime: false,
+                playback_rate: 1.0,
                 precise_seek: true,
                 source_is_image: false,
             },
@@ -412,6 +441,7 @@ fn project_timeline_exports_sequence_and_previews_the_same_frames_and_audio() ->
         sample_rate: 48000,
         channels: 1,
         realtime: false,
+        playback_rate: 1.0,
         precise_seek: true,
         selected_track: u32::MAX,
     };
@@ -426,6 +456,25 @@ fn project_timeline_exports_sequence_and_previews_the_same_frames_and_audio() ->
     assert!(sample_energy(&samples, 4800, 19200) < 0.001);
     assert!(sample_energy(&samples, 28800, 43200) > 0.005);
     assert!(sample_energy(&samples, 81600, 91200) < 0.001);
+    // At 2x the same two project seconds play in one, the tone moved to match.
+    let fast = scissors_core::preview::build_ffmpeg_preview_audio_args(
+        &path_arg(&red),
+        &config,
+        &scissors_core::preview::PreviewAudioFfmpegOptions {
+            playback_rate: 2.0,
+            ..audio_options
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    let fast = pcm_samples(&run_tool_output(&tools.ffmpeg, &fast.args)?);
+    assert!(
+        (47_000..=49_000).contains(&fast.len()),
+        "{} samples",
+        fast.len()
+    );
+    assert!(sample_energy(&fast, 2400, 9600) < 0.001);
+    assert!(sample_energy(&fast, 14400, 21600) > 0.005);
+    assert!(sample_energy(&fast, 40800, 45600) < 0.001);
     config.timeline_sources[2].muted = true;
     let plan = scissors_core::preview::build_ffmpeg_preview_audio_args(
         &path_arg(&red),
@@ -509,6 +558,7 @@ fn project_preview_keeps_a_seeked_later_clip_silent_until_its_offset() -> TestRe
             sample_rate: 48000,
             channels: 1,
             realtime: false,
+            playback_rate: 1.0,
             precise_seek: true,
             selected_track: u32::MAX,
         },
@@ -1510,6 +1560,7 @@ fn display_matrix_rotation_should_produce_portrait_preview_frame() -> TestResult
             max_height: 160,
             fps: 12,
             realtime: false,
+            playback_rate: 1.0,
             precise_seek: true,
             source_is_image: false,
         },

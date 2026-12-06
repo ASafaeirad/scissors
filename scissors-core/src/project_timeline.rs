@@ -334,7 +334,7 @@ pub fn add_graph(args: &mut Vec<String>, clips: &[TimelineSource], window: &Rend
 }
 
 /// Keep each tempo stage within 0.5..=2 to preserve audio quality at high rates.
-fn speed_audio_filters(mut speed: f64) -> Vec<String> {
+pub(crate) fn speed_audio_filters(mut speed: f64) -> Vec<String> {
     let mut filters = Vec::new();
     loop {
         if speed <= 2.0 {

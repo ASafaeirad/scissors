@@ -262,6 +262,7 @@ impl Render for ScissorsRoot {
                         },
                         seek_focus: &preview_seek_focus,
                         playback: preview_playback,
+                        playback_rate: self.preview_playback_rate(),
                         presentation: preview_presentation,
                         render_image: preview_render_image,
                         runtime_error: preview_runtime_error,

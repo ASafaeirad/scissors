@@ -336,6 +336,8 @@ struct PreviewUiState {
     timeline_menu: Option<project_timeline::TimelineMenu>,
     playback_file_id: Option<String>,
     playback: PreviewPlaybackState,
+    /// How fast the editor watches the preview. It never changes the edit.
+    playback_rate: f64,
     active_preview_dimensions: Option<PreviewRuntimeDimensions>,
     preview_dimensions_debounce_until: Option<Instant>,
     filter_preview_debounce_until: Option<Instant>,
@@ -378,6 +380,7 @@ impl Default for PreviewUiState {
             timeline_menu: None,
             playback_file_id: None,
             playback: PreviewPlaybackState::new(false),
+            playback_rate: 1.0,
             active_preview_dimensions: None,
             preview_dimensions_debounce_until: None,
             filter_preview_debounce_until: None,

@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use crate::{
     error::ConversionError,
     filters::{
@@ -8,6 +10,10 @@ use crate::{
 };
 
 const MIN_PREVIEW_DIMENSION: u32 = 16;
+/// Slowest preview playback rate. `atempo` accepts no less in one stage.
+pub const MIN_PREVIEW_PLAYBACK_RATE: f64 = 0.5;
+/// Fastest preview playback rate.
+pub const MAX_PREVIEW_PLAYBACK_RATE: f64 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreviewFfmpegOptions {
@@ -19,6 +25,9 @@ pub struct PreviewFfmpegOptions {
     pub max_height: u32,
     pub fps: u32,
     pub realtime: bool,
+    /// Preview speed multiplier. Only realtime pacing follows it: frames keep
+    /// source timestamps and the caller presents them faster.
+    pub playback_rate: f64,
     pub precise_seek: bool,
     pub source_is_image: bool,
 }
@@ -30,6 +39,9 @@ pub struct PreviewAudioFfmpegOptions {
     pub sample_rate: u32,
     pub channels: u16,
     pub realtime: bool,
+    /// Preview speed multiplier. The PCM output is time-stretched to it
+    /// without changing pitch, so the output runs on the wall clock.
+    pub playback_rate: f64,
     pub precise_seek: bool,
     pub selected_track: u32,
 }
@@ -107,7 +119,7 @@ pub fn build_ffmpeg_preview_args(
     }
     if options.realtime {
         args.push("-readrate".to_string());
-        args.push("1".to_string());
+        args.push(format_rate(options.playback_rate));
     }
     args.push("-i".to_string());
     args.push(input.to_string());
@@ -181,7 +193,7 @@ pub fn build_ffmpeg_preview_audio_args(
     }
     if options.realtime && !crate::audio_timeline::has_external_audio(config) {
         args.push("-readrate".to_string());
-        args.push("1".to_string());
+        args.push(format_rate(options.playback_rate));
     }
     args.push("-i".to_string());
     args.push(input.to_string());
@@ -189,9 +201,11 @@ pub fn build_ffmpeg_preview_audio_args(
     if crate::audio_timeline::has_external_audio(config) {
         crate::audio_timeline::add_inputs(&mut args, config);
     }
+    let tempo = crate::project_timeline::speed_audio_filters(options.playback_rate);
     if let Some(duration) = audio_preview_duration(options) {
+        // `-t` limits the output, which `atempo` has already shortened.
         args.push("-t".to_string());
-        args.push(format_seconds(duration));
+        args.push(format_seconds(duration / options.playback_rate));
     }
 
     if crate::audio_timeline::has_external_audio(config) {
@@ -204,9 +218,16 @@ pub fn build_ffmpeg_preview_audio_args(
             .collect();
         let mut graph =
             crate::audio_timeline::mix_graph(config, 1, &tracks, options.start_seconds, duration);
+        let mut output_filters = tempo.clone();
         if options.realtime {
             // Pace the mixed output, including generated silence before delayed clips.
-            graph = graph.replace("[scissors_audio_out]", ",arealtime[scissors_audio_out]");
+            output_filters.push("arealtime".to_string());
+        }
+        if !output_filters.is_empty() {
+            graph = graph.replace(
+                "[scissors_audio_out]",
+                &format!(",{}[scissors_audio_out]", output_filters.join(",")),
+            );
         }
         crate::audio_timeline::add_graph(&mut args, graph);
     }
@@ -218,7 +239,8 @@ pub fn build_ffmpeg_preview_audio_args(
         args.push(format!("0:{}", options.selected_track));
     }
 
-    let audio_filters = build_audio_filters(config);
+    let mut audio_filters = build_audio_filters(config);
+    audio_filters.extend(tempo);
     if !crate::audio_timeline::has_external_audio(config) && !audio_filters.is_empty() {
         args.push("-af".to_string());
         args.push(audio_filters.join(","));
@@ -272,7 +294,7 @@ fn validate_preview_options(
             "Preview FPS must be non-zero".to_string(),
         ));
     }
-    Ok(())
+    validate_playback_rate(options.playback_rate)
 }
 
 fn preview_duration(options: &PreviewFfmpegOptions) -> Option<f64> {
@@ -313,7 +335,16 @@ fn validate_preview_audio_options(
             "Preview audio channel count must be non-zero".to_string(),
         ));
     }
-    Ok(())
+    validate_playback_rate(options.playback_rate)
+}
+
+fn validate_playback_rate(rate: f64) -> Result<(), ConversionError> {
+    if (MIN_PREVIEW_PLAYBACK_RATE..=MAX_PREVIEW_PLAYBACK_RATE).contains(&rate) {
+        return Ok(());
+    }
+    Err(ConversionError::InvalidInput(format!(
+        "Preview playback rate must be between {MIN_PREVIEW_PLAYBACK_RATE} and {MAX_PREVIEW_PLAYBACK_RATE}"
+    )))
 }
 
 fn audio_preview_duration(options: &PreviewAudioFfmpegOptions) -> Option<f64> {
@@ -536,6 +567,26 @@ fn format_seconds(seconds: f64) -> String {
     format!("{seconds:.3}")
 }
 
+fn format_rate(rate: f64) -> String {
+    format!("{rate}")
+}
+
+/// Runs the graph's `label` output through `filters` and returns the new label.
+fn extend_graph_output(args: &mut [String], label: &str, filters: &[String]) -> String {
+    if filters.is_empty() {
+        return label.to_string();
+    }
+    let output = format!("{label}_rate");
+    if let Some(graph) = args
+        .iter()
+        .position(|arg| arg == "-filter_complex")
+        .and_then(|index| args.get_mut(index + 1))
+    {
+        let _ = write!(graph, ";[{label}]{}[{output}]", filters.join(","));
+    }
+    output
+}
+
 fn build_project_preview(
     config: &ConversionConfig,
     options: &PreviewFfmpegOptions,
@@ -546,6 +597,15 @@ fn build_project_preview(
     let end = options
         .end_seconds
         .unwrap_or_else(|| crate::project_timeline::duration_seconds(&config.timeline_sources));
+    // Frames keep project timestamps, so faster playback only paces faster.
+    let retimed_pacing = if options.realtime && (options.playback_rate - 1.0).abs() > f64::EPSILON {
+        vec![format!(
+            "realtime=speed={}",
+            format_rate(options.playback_rate)
+        )]
+    } else {
+        Vec::new()
+    };
     let mut args = vec![
         "-hide_banner".to_string(),
         "-nostdin".to_string(),
@@ -565,12 +625,13 @@ fn build_project_preview(
             end,
             video: true,
             audio: false,
-            realtime: options.realtime,
+            realtime: options.realtime && retimed_pacing.is_empty(),
         },
     );
+    let output = extend_graph_output(&mut args, "project_video_out", &retimed_pacing);
     args.extend([
         "-map".to_string(),
-        "[project_video_out]".to_string(),
+        format!("[{output}]"),
         "-an".to_string(),
         "-sn".to_string(),
         "-pix_fmt".to_string(),
@@ -595,6 +656,7 @@ fn build_project_audio_preview(
     let end = options
         .end_seconds
         .unwrap_or_else(|| crate::project_timeline::duration_seconds(&config.timeline_sources));
+    let tempo = crate::project_timeline::speed_audio_filters(options.playback_rate);
     let mut args = vec![
         "-hide_banner".to_string(),
         "-nostdin".to_string(),
@@ -614,12 +676,18 @@ fn build_project_audio_preview(
             end,
             video: false,
             audio: true,
-            realtime: options.realtime,
+            realtime: options.realtime && tempo.is_empty(),
         },
     );
+    let mut output_filters = tempo.clone();
+    if options.realtime && !tempo.is_empty() {
+        // Pace after the stretch so the output runs on the wall clock.
+        output_filters.push("arealtime".to_string());
+    }
+    let output = extend_graph_output(&mut args, "project_audio_out", &output_filters);
     args.extend([
         "-map".to_string(),
-        "[project_audio_out]".to_string(),
+        format!("[{output}]"),
         "-vn".to_string(),
         "-sn".to_string(),
         "-ac".to_string(),
@@ -708,6 +776,7 @@ mod tests {
             max_height: 720,
             fps: 30,
             realtime: true,
+            playback_rate: 1.0,
             precise_seek: true,
             source_is_image: false,
         }
@@ -720,6 +789,7 @@ mod tests {
             sample_rate: 48_000,
             channels: 2,
             realtime: true,
+            playback_rate: 1.0,
             precise_seek: true,
             selected_track: 0,
         }
@@ -887,6 +957,127 @@ mod tests {
             .expect("preview args");
 
         assert_eq!(plan.fps, 15);
+    }
+
+    fn project_config() -> ConversionConfig {
+        let mut config = default_config();
+        config.selected_audio_tracks = vec![1];
+        config.timeline_sources = vec![crate::types::TimelineSource {
+            path: "/media/clip.mp4".to_string(),
+            kind: "video".to_string(),
+            offset_millis: 0,
+            duration_millis: 10_000,
+            muted: false,
+            speed: 1.0,
+            hidden: false,
+            config: Box::new(config.clone()),
+        }];
+        config
+    }
+
+    fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+            .map(String::as_str)
+    }
+
+    #[test]
+    fn preview_playback_rate_paces_video_reads_without_retiming_frames() {
+        let options = PreviewFfmpegOptions {
+            playback_rate: 1.5,
+            ..default_options()
+        };
+        let plan =
+            build_ffmpeg_preview_args("input.mp4", &default_config(), &options).expect("args");
+
+        assert_eq!(arg_after(&plan.args, "-readrate"), Some("1.5"));
+        assert_eq!(arg_after(&plan.args, "-t"), Some("2.655"));
+        assert!(!plan.args.iter().any(|arg| arg.contains("setpts=PTS/")));
+    }
+
+    #[test]
+    fn preview_playback_rate_stretches_audio_and_shortens_its_output() {
+        let options = PreviewAudioFfmpegOptions {
+            playback_rate: 2.0,
+            ..default_audio_options()
+        };
+        let plan = build_ffmpeg_preview_audio_args("input.mp4", &default_config(), &options)
+            .expect("args");
+
+        assert_eq!(arg_after(&plan.args, "-readrate"), Some("2"));
+        assert_eq!(arg_after(&plan.args, "-af"), Some("atempo=2.000000"));
+        // 2.5 source seconds play in 1.25 output seconds.
+        assert_eq!(arg_after(&plan.args, "-t"), Some("1.250"));
+    }
+
+    #[test]
+    fn normal_playback_rate_adds_no_tempo_filter() {
+        let plan = build_ffmpeg_preview_audio_args(
+            "input.mp4",
+            &default_config(),
+            &default_audio_options(),
+        )
+        .expect("args");
+
+        assert_eq!(arg_after(&plan.args, "-readrate"), Some("1"));
+        assert!(!plan.args.iter().any(|arg| arg.contains("atempo")));
+    }
+
+    #[test]
+    fn project_audio_preview_stretches_before_realtime_pacing() {
+        let options = PreviewAudioFfmpegOptions {
+            playback_rate: 1.5,
+            ..default_audio_options()
+        };
+        let plan = build_ffmpeg_preview_audio_args("input.mp4", &project_config(), &options)
+            .expect("args");
+        let graph = arg_after(&plan.args, "-filter_complex").expect("graph");
+
+        assert!(
+            graph
+                .ends_with(";[project_audio_out]atempo=1.500000,arealtime[project_audio_out_rate]")
+        );
+        assert!(!graph.contains(",arealtime[project_audio_out]"));
+        assert_eq!(
+            arg_after(&plan.args, "-map"),
+            Some("[project_audio_out_rate]")
+        );
+    }
+
+    #[test]
+    fn project_video_preview_paces_at_playback_rate() {
+        let options = PreviewFfmpegOptions {
+            playback_rate: 2.0,
+            ..default_options()
+        };
+        let plan =
+            build_ffmpeg_preview_args("input.mp4", &project_config(), &options).expect("args");
+        let graph = arg_after(&plan.args, "-filter_complex").expect("graph");
+
+        assert!(graph.ends_with(";[project_video_out]realtime=speed=2[project_video_out_rate]"));
+        assert_eq!(
+            arg_after(&plan.args, "-map"),
+            Some("[project_video_out_rate]")
+        );
+    }
+
+    #[test]
+    fn preview_playback_rate_outside_supported_range_is_rejected() {
+        for playback_rate in [0.25, 8.0, f64::NAN] {
+            let options = PreviewAudioFfmpegOptions {
+                playback_rate,
+                ..default_audio_options()
+            };
+            assert!(
+                build_ffmpeg_preview_audio_args("input.mp4", &default_config(), &options).is_err()
+            );
+            let options = PreviewFfmpegOptions {
+                playback_rate,
+                ..default_options()
+            };
+            assert!(build_ffmpeg_preview_args("input.mp4", &default_config(), &options).is_err());
+        }
     }
 
     #[test]
