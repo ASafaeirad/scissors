@@ -96,6 +96,8 @@ impl PreviewSession {
 
     /// Rebuilds the preview pipeline in-place while keeping the existing frame
     /// store alive until the replacement process has produced its first frame.
+    /// The session keeps its current playback rate; `config.playback_rate` is
+    /// only read by [`Self::start`].
     ///
     /// # Errors
     ///
@@ -105,10 +107,13 @@ impl PreviewSession {
         clippy::significant_drop_tightening,
         reason = "The pipeline mutex guard must live across the in-place FFmpeg reconfiguration."
     )]
-    pub fn reconfigure(&self, config: PreviewSessionConfig) -> Result<(), PreviewEngineError> {
+    pub fn reconfigure(&self, mut config: PreviewSessionConfig) -> Result<(), PreviewEngineError> {
         config.validate()?;
         let dimensions = {
             let mut pipeline_guard = lock(&self.pipeline);
+            // Read under the pipeline lock, which `SetPlaybackRate` also holds,
+            // so a rate change queued while this request was built still wins.
+            config.playback_rate = lock(&self.config).playback_rate;
             let playing = *lock(&self.playing);
             let Some(pipeline) = pipeline_guard.as_mut() else {
                 let (pipeline, dimensions, _) = start_ffmpeg_preview_process(
@@ -126,6 +131,11 @@ impl PreviewSession {
 
         self.store_reconfigured_state(config, dimensions);
         Ok(())
+    }
+
+    #[must_use]
+    pub fn playback_rate(&self) -> f64 {
+        lock(&self.config).playback_rate
     }
 
     #[must_use]
@@ -164,7 +174,7 @@ impl PreviewSession {
                 *lock(&self.pending_seek) = Some((ticket, seconds));
                 ticket
             }
-            PreviewCommand::Play | PreviewCommand::Pause => 0,
+            PreviewCommand::Play | PreviewCommand::Pause | PreviewCommand::SetPlaybackRate(_) => 0,
         };
         QueuedPreviewCommand { command, ticket }
     }
@@ -208,8 +218,12 @@ impl PreviewSession {
         superseded: &dyn Fn() -> bool,
     ) -> Result<(), PreviewEngineError> {
         let next_playing = {
-            let pipeline = lock(&self.pipeline);
-            let Some(pipeline) = pipeline.as_ref() else {
+            let mut pipeline = lock(&self.pipeline);
+            if let PreviewCommand::SetPlaybackRate(rate) = command {
+                super::validate_playback_rate(rate)?;
+                lock(&self.config).playback_rate = rate;
+            }
+            let Some(pipeline) = pipeline.as_mut() else {
                 return Ok(());
             };
             // A later seek may have been queued while this one waited.
@@ -234,6 +248,10 @@ impl PreviewSession {
                 PreviewCommand::SeekPrecise(seconds) => {
                     let was_playing = *lock(&self.playing);
                     pipeline.seek(seconds, !was_playing, true)?;
+                    None
+                }
+                PreviewCommand::SetPlaybackRate(rate) => {
+                    pipeline.set_playback_rate(rate)?;
                     None
                 }
             }
@@ -370,6 +388,7 @@ mod tests {
             max_width: crate::preview_engine::DEFAULT_PREVIEW_MAX_WIDTH,
             max_height: crate::preview_engine::DEFAULT_PREVIEW_MAX_HEIGHT,
             fps: crate::preview_engine::DEFAULT_PREVIEW_FPS,
+            playback_rate: 1.0,
             conversion_config: crate::conversion_runner::core_config_from_gpui(
                 &crate::settings::ConversionConfig::default(),
             ),
@@ -386,5 +405,21 @@ mod tests {
         let _pipeline = lock(&session.pipeline);
 
         assert!((session.snapshot().playback.position_seconds - 7.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn playback_rate_command_updates_the_session_and_rejects_bad_rates() {
+        let session = session();
+        session
+            .command(PreviewCommand::SetPlaybackRate(1.5))
+            .expect("rate");
+        assert!((session.playback_rate() - 1.5).abs() < f64::EPSILON);
+
+        assert!(
+            session
+                .command(PreviewCommand::SetPlaybackRate(0.0))
+                .is_err()
+        );
+        assert!((session.playback_rate() - 1.5).abs() < f64::EPSILON);
     }
 }

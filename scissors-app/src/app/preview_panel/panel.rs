@@ -125,6 +125,8 @@ pub(in crate::app) struct PreviewPanelProps<'a> {
     pub(in crate::app) viewport_focuses: PreviewViewportFocuses<'a>,
     pub(in crate::app) seek_focus: &'a FocusHandle,
     pub(in crate::app) playback: PreviewPlaybackState,
+    /// Preview speed multiplier, shown on the toolbar's speed button.
+    pub(in crate::app) playback_rate: f64,
     pub(in crate::app) presentation: PreviewRenderPresentation,
     pub(in crate::app) render_image: Option<Arc<RenderImage>>,
     pub(in crate::app) runtime_error: Option<String>,
@@ -187,6 +189,7 @@ pub(in crate::app) fn preview_panel(
     cx: &mut Context<ScissorsRoot>,
 ) -> PreviewPanelParts {
     let project_enabled = props.project.is_some();
+    let playback_rate = props.playback_rate;
     let mut state = preview_shell_state(PreviewShellStateInput {
         selected_file: file_queue.selected_file(),
         settings,
@@ -312,6 +315,12 @@ pub(in crate::app) fn preview_panel(
                             format_timeline_time(state.duration_seconds, state.duration_seconds)
                         )),
                 )
+                .child(preview_playback_rate_button(
+                    playback_rate,
+                    scheme,
+                    window,
+                    cx,
+                ))
                 .when(!project_enabled, |bar| {
                     bar.child(preview_cut_button(&state, window, cx))
                 }),
@@ -523,4 +532,29 @@ pub(in crate::app) fn preview_playback_state(
         playback.sync_initial_values(start_time, end_time);
     }
     playback
+}
+
+/// Cycles the preview speed like `W`. Tonal while the preview runs faster than normal.
+fn preview_playback_rate_button(
+    rate: f64,
+    scheme: &material::ColorScheme,
+    window: &mut Window,
+    cx: &mut Context<ScissorsRoot>,
+) -> impl IntoElement {
+    let variant = if (rate - 1.0).abs() < f64::EPSILON {
+        m3::ButtonVariant::Text
+    } else {
+        m3::ButtonVariant::Tonal
+    };
+    m3::Button::new(
+        "preview-playback-rate",
+        crate::app::preview_actions::format_preview_playback_rate(rate),
+        variant,
+    )
+    .build(scheme, window, cx)
+    .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
+        if root.cycle_preview_playback_rate(true, Some(cx)) {
+            cx.notify();
+        }
+    }))
 }
