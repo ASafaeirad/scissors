@@ -589,6 +589,9 @@ const LANE_GAP: f32 = 4.0;
 /// Clips sit this far inside their lane.
 const CLIP_INSET: f32 = 3.0;
 const CLIP_HEADER_HEIGHT: f32 = 18.0;
+const CLIP_CORNER_RADIUS: f32 = shape::CORNER_MEDIUM;
+// GPUI caps the radius at half the height of the painted header.
+const VIDEO_CLIP_HEADER_HEIGHT: f32 = 2.0 * CLIP_CORNER_RADIUS;
 /// Video clips end with a waveform band for the audio they export.
 const VIDEO_WAVEFORM_HEIGHT: f32 = 32.0;
 /// Audio clips fill the space under their header with the waveform.
@@ -1405,6 +1408,11 @@ fn clip(
     let id = placement.id.clone();
     let (start, length) = clip_extent(source);
     let video = placement.kind == SourceKind::Video;
+    let header_height = if video {
+        VIDEO_CLIP_HEADER_HEIGHT
+    } else {
+        CLIP_HEADER_HEIGHT
+    };
     let (container, on_container) = match placement.kind {
         SourceKind::Audio => (scheme.tertiary_container, scheme.on_tertiary_container),
         SourceKind::Video | SourceKind::Image => {
@@ -1465,6 +1473,7 @@ fn clip(
     };
     let grab = Rc::new(Cell::new(px(0.0)));
     let debug_id = id.clone();
+    let corner = theme::ui_rem(CLIP_CORNER_RADIUS);
 
     div()
         .id(format!("project-clip-{id}"))
@@ -1475,7 +1484,7 @@ fn clip(
         .left(relative(view.fraction(start)))
         .w(relative(crate::numeric::f64_to_f32(length / view.span)))
         .min_w(theme::ui_rem(8.0))
-        .rounded(theme::ui_rem(shape::CORNER_SMALL))
+        .rounded(corner)
         .overflow_hidden()
         .bg(color(if video {
             scheme.surface_container_highest
@@ -1556,12 +1565,14 @@ fn clip(
         .when_some(filmstrip, |clip, filmstrip| {
             clip.child(
                 super::filmstrip::element(filmstrip, ranges.clone())
-                    .top(theme::ui_rem(CLIP_HEADER_HEIGHT))
-                    .bottom(theme::ui_rem(if waveform_stream.is_some() {
-                        VIDEO_WAVEFORM_HEIGHT
+                    .top(theme::ui_rem(header_height))
+                    // GPUI clips children to a rectangle. Keep thumbnails above the
+                    // rounded bottom when there is no waveform band below them.
+                    .bottom(if waveform_stream.is_some() {
+                        theme::ui_rem(VIDEO_WAVEFORM_HEIGHT)
                     } else {
-                        0.0
-                    })),
+                        corner
+                    }),
             )
         })
         .when(video && waveform_stream.is_some(), |clip| {
@@ -1572,14 +1583,15 @@ fn clip(
                     .right_0()
                     .bottom_0()
                     .h(theme::ui_rem(VIDEO_WAVEFORM_HEIGHT))
+                    .rounded_b(corner)
                     .bg(color(container)),
             )
         })
         .when_some(waveform, |clip, waveform| {
             clip.child(
                 super::waveform::element(waveform, ranges, color(on_container))
-                    .bottom(theme::ui_rem(2.0))
-                    .h(theme::ui_rem(waveform_height - 2.0)),
+                    .bottom(corner)
+                    .h(theme::ui_rem(waveform_height - CLIP_CORNER_RADIUS)),
             )
         })
         .child(
@@ -1588,13 +1600,15 @@ fn clip(
                 .top_0()
                 .left_0()
                 .right_0()
-                .h(theme::ui_rem(CLIP_HEADER_HEIGHT))
+                .h(theme::ui_rem(header_height))
                 .px(theme::ui_rem(6.0))
                 .flex()
                 .items_center()
                 .gap(theme::ui_rem(4.0))
                 .overflow_hidden()
-                .bg(color(container))
+                .when(video, |header| {
+                    header.rounded_t(corner).bg(color(container))
+                })
                 .m3_type(typography::LABEL_SMALL)
                 .child(m3::m3_icon(symbol, false, 12.0, color(on_container)))
                 .child(div().flex_none().truncate().child(source_name))
@@ -1605,17 +1619,21 @@ fn clip(
                         .child(format_timecode(length)),
                 ),
         )
-        // Drawn over the content so selecting a clip doesn't shift or resize anything.
-        .when(selected, |clip| {
-            clip.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(theme::ui_rem(shape::CORNER_SMALL))
-                    .border_2()
-                    .border_color(color(scheme.primary)),
-            )
-        })
+        // Draw the outline over the media at every clip boundary.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(corner)
+                .when(selected, |outline| {
+                    outline.border_2().border_color(color(scheme.primary))
+                })
+                .when(!selected, |outline| {
+                    outline
+                        .border_1()
+                        .border_color(color(scheme.outline_variant))
+                }),
+        )
         .children([true, false].into_iter().map(|leading| {
             div()
                 .id(format!("project-trim-{id}-{leading}"))
