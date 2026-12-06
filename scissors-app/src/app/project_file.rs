@@ -23,6 +23,7 @@ const MAX_PROJECT_ITEMS: usize = 10_000;
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
 const AUTOSAVE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const RECOVERY_FILE: &str = "untitled-project.scissors";
+const LAST_PROJECT_FILE: &str = "last-project.json";
 const UNTITLED_PROJECT: &str = "Untitled project";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -438,10 +439,54 @@ impl ScissorsRoot {
             .map_or_else(|| !current.is_empty(), |saved| **saved != current)
     }
 
-    fn recovery_path(&self) -> Option<PathBuf> {
+    fn project_state_paths(&self, name: &str) -> Option<(PathBuf, Option<PathBuf>)> {
         self.persistence
             .as_ref()
-            .map(|persistence| persistence.settings_path().with_file_name(RECOVERY_FILE))
+            .map(|persistence| persistence.state_file_paths(name))
+    }
+
+    fn remember_project(&mut self) {
+        let (Some((record, _)), Some(path)) = (
+            self.project_state_paths(LAST_PROJECT_FILE),
+            &self.project.path,
+        ) else {
+            return;
+        };
+        let result = serde_json::to_vec(path)
+            .map_err(std::io::Error::from)
+            .and_then(|bytes| write_bytes_atomically(&record, &bytes));
+        if let Err(error) = result {
+            self.project
+                .error
+                .get_or_insert_with(|| format!("Couldn't remember the active project: {error}"));
+        }
+    }
+
+    fn restore_last_project(&mut self, cx: &mut Context<Self>) -> Result<bool, String> {
+        let Some((record, legacy)) = self.project_state_paths(LAST_PROJECT_FILE) else {
+            return Ok(false);
+        };
+        let bytes = match std::fs::read(record).or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound
+                && let Some(legacy) = legacy
+            {
+                return std::fs::read(legacy);
+            }
+            Err(error)
+        }) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("Couldn't read the last project location: {error}")),
+        };
+        let path: PathBuf = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("Couldn't read the last project location: {error}"))?;
+        let file = ProjectFile::read(&path).map_err(|error| {
+            format!(
+                "Couldn't reopen the last project ({}): {error}",
+                path.display()
+            )
+        })?;
+        Ok(self.open_project_file(path, file, cx))
     }
 
     pub(super) const fn project_autosave_enabled(&self) -> bool {
@@ -450,19 +495,29 @@ impl ScissorsRoot {
 
     pub(super) fn init_project_autosave(&mut self, cx: &mut Context<Self>) {
         self.project.autosave.enabled = true;
-        if let Some(path) = self.recovery_path() {
-            match ProjectFile::read(&path) {
-                Ok(file) => {
-                    self.open_project_file(path, file, cx);
-                    self.project.path = None;
-                }
-                Err(ProjectFileError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    self.project.error =
-                        Some(format!("Couldn't recover the untitled project: {error}"));
+        let restored = self.restore_last_project(cx);
+        if !matches!(restored, Ok(true))
+            && let Some((path, legacy)) = self.project_state_paths(RECOVERY_FILE)
+        {
+            for path in std::iter::once(path).chain(legacy) {
+                match ProjectFile::read(&path) {
+                    Ok(file) => {
+                        self.open_project_file(path, file, cx);
+                        self.project.path = None;
+                        break;
+                    }
+                    Err(ProjectFileError::Io(error))
+                        if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        self.project.error =
+                            Some(format!("Couldn't recover the untitled project: {error}"));
+                        break;
+                    }
                 }
             }
+        }
+        if let Err(error) = restored {
+            self.project.error.get_or_insert(error);
         }
         if self.project.saved.is_none() {
             self.project.saved = Some(Arc::new(self.project_snapshot()));
@@ -480,7 +535,7 @@ impl ScissorsRoot {
         {
             return;
         }
-        if self.project.path.is_none() && self.recovery_path().is_none() {
+        if self.project.path.is_none() && self.persistence.is_none() {
             return;
         }
 
@@ -534,7 +589,9 @@ impl ScissorsRoot {
             return Ok(None);
         }
 
-        let recovery = self.recovery_path();
+        let (recovery, legacy_recovery) = self
+            .project_state_paths(RECOVERY_FILE)
+            .map_or((None, None), |(path, legacy)| (Some(path), legacy));
         let Some(path) = named_path
             .clone()
             .or_else(|| self.project.path.clone())
@@ -549,14 +606,19 @@ impl ScissorsRoot {
         let task = cx
             .background_spawn(async move {
                 written.write(&path).map_err(|error| error.to_string())?;
-                if remove_recovery
-                    && let Some(recovery) = recovery.filter(|recovery| *recovery != path)
-                    && let Err(error) = std::fs::remove_file(recovery)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Ok(Some(format!(
-                        "Project saved, but its recovery draft couldn't be removed: {error}"
-                    )));
+                if remove_recovery {
+                    let mut warning = None;
+                    for recovery in recovery.into_iter().chain(legacy_recovery) {
+                        if recovery != path
+                            && let Err(error) = std::fs::remove_file(recovery)
+                            && error.kind() != std::io::ErrorKind::NotFound
+                        {
+                            warning = Some(format!(
+                                "Project saved, but its recovery draft couldn't be removed: {error}"
+                            ));
+                        }
+                    }
+                    return Ok(warning);
                 }
                 Ok(None)
             })
@@ -593,10 +655,11 @@ impl ScissorsRoot {
                 match &result {
                     Ok(warning) => {
                         root.project.saved = Some(write.snapshot);
+                        root.project.error.clone_from(warning);
                         if let Some(path) = write.named_path {
                             root.project.path = Some(path);
+                            root.remember_project();
                         }
-                        root.project.error.clone_from(warning);
                     }
                     Err(error) => root.project.error = Some(error.clone()),
                 }
@@ -767,7 +830,7 @@ impl ScissorsRoot {
             this.update(cx, |root, cx| {
                 if let Some(Ok(file)) = file {
                     if flushed {
-                        root.open_project_file(path, file, cx);
+                        root.open_named_project(path, file, cx);
                     } else {
                         root.project.confirm_discard = Some((path, file));
                     }
@@ -781,7 +844,7 @@ impl ScissorsRoot {
 
     fn confirm_discard_and_open(&mut self, cx: &mut Context<Self>) {
         if let Some((path, file)) = self.project.confirm_discard.take() {
-            self.open_project_file(path, file, cx);
+            self.open_named_project(path, file, cx);
             cx.notify();
         }
     }
@@ -790,15 +853,27 @@ impl ScissorsRoot {
         !self.is_processing
     }
 
-    fn open_project_file(&mut self, path: PathBuf, file: ProjectFile, cx: &mut Context<Self>) {
+    fn open_named_project(&mut self, path: PathBuf, file: ProjectFile, cx: &mut Context<Self>) {
+        if self.open_project_file(path, file, cx) {
+            self.remember_project();
+        }
+    }
+
+    fn open_project_file(
+        &mut self,
+        path: PathBuf,
+        file: ProjectFile,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(probe_targets) = self.replace_project(path, file) else {
             self.project.error =
                 Some("Finish or cancel the export before opening another project.".to_string());
-            return;
+            return false;
         };
         for (id, path) in probe_targets {
             self.queue_restored_source_metadata_probe(id, path, cx);
         }
+        true
     }
 
     /// Swaps in a loaded project. Returns the media to probe, or `None` while an export runs.
@@ -1067,8 +1142,10 @@ mod tests {
     fn closing_flushes_an_untitled_project_before_the_timer_and_restores_it() {
         let mut app = gpui::TestAppContext::single();
         let dir = temp_project_path();
+        let state_dir = dir.join("state");
         let persistence =
-            crate::app_persistence::AppPersistence::from_settings_path(dir.join("settings.json"));
+            crate::app_persistence::AppPersistence::from_settings_path(dir.join("settings.json"))
+                .with_state_dir(&state_dir);
         let window = app.add_window(|_, cx| {
             let mut root = ScissorsRoot::new_with_persistence(persistence.clone());
             root.init_project_autosave(cx);
@@ -1081,11 +1158,11 @@ mod tests {
                 assert!(!root.request_close_project(window, cx));
             })
             .unwrap();
-        assert!(!dir.join(RECOVERY_FILE).exists());
+        assert!(!state_dir.join(RECOVERY_FILE).exists());
         app.run_until_parked();
         assert!(app.read(|cx| window.read(cx).is_err()));
         assert_eq!(
-            ProjectFile::read(&dir.join(RECOVERY_FILE))
+            ProjectFile::read(&state_dir.join(RECOVERY_FILE))
                 .unwrap()
                 .output_name,
             "Untitled edit"
@@ -1097,6 +1174,79 @@ mod tests {
                 assert!(root.project.path.is_none());
                 assert_eq!(root.project.output_name, "Untitled edit");
                 assert!(!root.project_has_unsaved_changes());
+                root
+            })
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_restores_the_last_opened_or_saved_project() {
+        let mut app = gpui::TestAppContext::single();
+        let dir = temp_project_path();
+        let state_dir = dir.join("state");
+        let persistence =
+            crate::app_persistence::AppPersistence::from_settings_path(dir.join("settings.json"));
+        let original = dir.join("original.scissors");
+        let copy = dir.join("copy.scissors");
+        let mut draft = ScissorsRoot::new().project_snapshot();
+        draft.output_name = "Untitled draft".into();
+        draft.write(&dir.join(RECOVERY_FILE)).unwrap();
+        let mut named = draft.clone();
+        named.output_name = "Named project".into();
+        named.write(&original).unwrap();
+
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = ScissorsRoot::new_with_persistence(persistence.clone());
+                root.init_project_autosave(cx);
+                root.open_named_project(
+                    original.clone(),
+                    ProjectFile::read(&original).unwrap(),
+                    cx,
+                );
+                root
+            })
+        });
+        let persistence = persistence.with_state_dir(&state_dir);
+        let reopened = app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = ScissorsRoot::new_with_persistence(persistence.clone());
+                root.init_project_autosave(cx);
+                assert_eq!(root.project.path.as_ref(), Some(&original));
+                assert_eq!(root.project.output_name, "Named project");
+                assert!(!root.project_has_unsaved_changes());
+                root
+            })
+        });
+        reopened.update(&mut app, |root, cx| {
+            root.project.output_name = "Edited copy".into();
+            let copy = copy.clone();
+            cx.spawn(async move |this, cx| {
+                assert!(ScissorsRoot::flush_project(&this, cx, Some(copy)).await);
+            })
+            .detach();
+        });
+        app.run_until_parked();
+        assert!(state_dir.join(LAST_PROJECT_FILE).is_file());
+
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = ScissorsRoot::new_with_persistence(persistence.clone());
+                root.init_project_autosave(cx);
+                assert_eq!(root.project.path.as_ref(), Some(&copy));
+                assert_eq!(root.project.output_name, "Edited copy");
+                root
+            })
+        });
+        std::fs::remove_file(copy).unwrap();
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = ScissorsRoot::new_with_persistence(persistence);
+                root.init_project_autosave(cx);
+                assert!(root.project.path.is_none());
+                assert_eq!(root.project.output_name, "Untitled draft");
+                assert!(root.project.error.is_some());
                 root
             })
         });

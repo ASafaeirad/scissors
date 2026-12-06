@@ -66,6 +66,7 @@ impl Default for AppSettings {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPersistence {
     settings_path: PathBuf,
+    state_dir: Option<PathBuf>,
     previous_settings_path: Option<PathBuf>,
 }
 
@@ -81,6 +82,9 @@ impl AppPersistence {
             .ok_or(AppPersistenceError::ConfigDirectoryUnavailable)?;
         let mut persistence =
             Self::from_settings_path(project_dirs.config_dir().join(SETTINGS_FILE_NAME));
+        if let Some(state_dir) = project_dirs.state_dir() {
+            persistence = persistence.with_state_dir(state_dir);
+        }
         // Read existing Frame settings until Scissors saves its own settings.
         persistence.previous_settings_path = ProjectDirs::from("", "", "Frame")
             .map(|dirs| dirs.config_dir().join(SETTINGS_FILE_NAME));
@@ -91,8 +95,25 @@ impl AppPersistence {
     pub fn from_settings_path(path: impl Into<PathBuf>) -> Self {
         Self {
             settings_path: path.into(),
+            state_dir: None,
             previous_settings_path: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_state_dir(mut self, state_dir: impl Into<PathBuf>) -> Self {
+        self.state_dir = Some(state_dir.into());
+        self
+    }
+
+    pub(crate) fn state_file_paths(&self, name: &str) -> (PathBuf, Option<PathBuf>) {
+        let legacy = self.settings_path().with_file_name(name);
+        let Some(state_dir) = &self.state_dir else {
+            return (legacy, None);
+        };
+        let path = state_dir.join(name);
+        let legacy = (path != legacy).then_some(legacy);
+        (path, legacy)
     }
 
     #[must_use]
