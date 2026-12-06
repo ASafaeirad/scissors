@@ -124,7 +124,7 @@ impl ScissorsRoot {
             .unwrap_or_else(|| TimelineView::fit(self.project_duration()))
     }
 
-    fn set_project_timeline_zoom(&mut self, view: TimelineView) {
+    const fn set_project_timeline_zoom(&mut self, view: TimelineView) {
         self.preview_ui.project_timeline_view = Some(view);
         self.preview_ui.timeline_zoom_set = true;
     }

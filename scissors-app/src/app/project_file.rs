@@ -1,8 +1,9 @@
 //! Saving and opening projects.
 //!
 //! A project file stores the library, every timeline clip with its own settings, and the
-//! project output as versioned JSON. Media are referenced by path, not copied. Metadata and
-//! thumbnails are probed again on open, so a moved or deleted source shows up as an error clip.
+//! project output and playhead as versioned JSON. Media are referenced by path, not copied.
+//! Metadata and thumbnails are probed again on open, so a moved or deleted source shows up as
+//! an error clip.
 use super::m3::M3Text;
 use super::project::{ClipPlacement, ClipState, Project};
 use super::project_tracks::{Track, TrackKind, Tracks};
@@ -38,6 +39,7 @@ pub(super) struct ProjectFile {
     /// Absent in files saved before tracks existed.
     tracks: Vec<SavedTrack>,
     selected_clip: Option<usize>,
+    playhead_millis: u64,
     timeline_controls: SavedTimelineControls,
 }
 
@@ -208,6 +210,7 @@ impl ProjectFile {
                 })
                 .collect(),
             selected_clip,
+            playhead_millis: 0,
             timeline_controls: SavedTimelineControls::default(),
         }
     }
@@ -407,6 +410,8 @@ impl ScissorsRoot {
 
     pub(super) fn project_snapshot(&self) -> ProjectFile {
         let mut file = ProjectFile::capture(&self.project, &self.file_queue);
+        file.playhead_millis =
+            crate::numeric::rounded_f64_to_u64(self.project_playhead_seconds() * 1000.0);
         file.timeline_controls = SavedTimelineControls {
             snap: self.preview_ui.timeline_snap,
             preview_axis: self.preview_ui.preview_axis_enabled,
@@ -570,7 +575,9 @@ impl ScissorsRoot {
                     {
                         return None;
                     }
-                    root.start_project_write(None, cx).ok().flatten()
+                    root.start_project_write(root.project_snapshot(), None, cx)
+                        .ok()
+                        .flatten()
                 })
                 .ok()
                 .flatten();
@@ -584,6 +591,7 @@ impl ScissorsRoot {
 
     fn start_project_write(
         &mut self,
+        snapshot: ProjectFile,
         named_path: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Result<Option<ProjectWrite>, ()> {
@@ -591,7 +599,7 @@ impl ScissorsRoot {
             return Ok(Some(write.clone()));
         }
 
-        let snapshot = Arc::new(self.project_snapshot());
+        let snapshot = Arc::new(snapshot);
         if named_path.is_none()
             && self
                 .project
@@ -693,12 +701,16 @@ impl ScissorsRoot {
         cx: &mut gpui::AsyncApp,
         mut named_path: Option<PathBuf>,
     ) -> bool {
+        let mut playhead_millis = None;
         loop {
             let Ok(write) = this.update(cx, |root, cx| {
-                if root.project.autosave.write.is_some() {
-                    return root.start_project_write(None, cx);
+                if let Some(write) = &root.project.autosave.write {
+                    return Ok(Some(write.clone()));
                 }
-                root.start_project_write(named_path.take(), cx)
+                let mut snapshot = root.project_snapshot();
+                // Playback can advance during the write. Flush edits against one timestamp.
+                snapshot.playhead_millis = *playhead_millis.get_or_insert(snapshot.playhead_millis);
+                root.start_project_write(snapshot, named_path.take(), cx)
             }) else {
                 return false;
             };
@@ -883,6 +895,9 @@ impl ScissorsRoot {
                 Some("Finish or cancel the export before opening another project.".to_string());
             return false;
         };
+        if let Err(error) = self.clear_preview_runtime(cx) {
+            eprintln!("Failed to stop the FFmpeg preview runtime: {error}");
+        }
         for (id, path) in probe_targets {
             self.queue_restored_source_metadata_probe(id, path, cx);
         }
@@ -899,6 +914,7 @@ impl ScissorsRoot {
             return None;
         }
         let controls = file.timeline_controls;
+        let playhead = Duration::from_millis(file.playhead_millis).as_secs_f64();
         let restored = file.restore(|| self.next_file_id());
         self.preview_ui.timeline_snap = controls.snap;
         self.preview_ui.preview_axis_enabled = controls.preview_axis;
@@ -941,6 +957,11 @@ impl ScissorsRoot {
         self.active_view = ActiveView::Workspace;
         if let Some(selected) = restored.selected {
             self.select_project_clip(&selected);
+        }
+        self.preview_ui.project_playhead_seconds = playhead;
+        self.init_project_playback(playhead);
+        if self.preview_ui.timeline_zoom_set && playhead > 0.0 {
+            self.reveal_project_playhead();
         }
         // Compare later edits against what was loaded, not against the file's exact bytes.
         self.project.saved = Some(Arc::new(self.project_snapshot()));
@@ -1152,6 +1173,34 @@ mod tests {
     }
 
     #[test]
+    fn autosave_persists_playhead_only_changes() {
+        let mut app = gpui::TestAppContext::single();
+        let path = temp_project_path();
+        let root = app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = edited_project();
+                root.init_project_playback(0.0);
+                assert!(root.save_project_to(path.clone()));
+                root.init_project_autosave(cx);
+                root
+            })
+        });
+        root.update(&mut app, |root, cx| {
+            let position_in_gap = 11.25 / root.project_duration();
+            assert!(root.seek_project_percent(position_in_gap, None, Some(cx)));
+            cx.notify();
+        });
+        app.run_until_parked();
+        app.executor().advance_clock(AUTOSAVE_INTERVAL);
+        app.run_until_parked();
+        let file = ProjectFile::read(&path).unwrap();
+        assert_eq!(file.playhead_millis, 11_250);
+        assert_eq!(file.selected_clip, Some(1));
+        assert_eq!(file, app.read(|cx| root.read(cx).project_snapshot()));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn closing_flushes_an_untitled_project_before_the_timer_and_restores_it() {
         let mut app = gpui::TestAppContext::single();
         let dir = temp_project_path();
@@ -1205,7 +1254,7 @@ mod tests {
         let mut draft = ScissorsRoot::new().project_snapshot();
         draft.output_name = "Untitled draft".into();
         draft.write(&dir.join(RECOVERY_FILE)).unwrap();
-        let mut named = draft.clone();
+        let mut named = draft;
         named.output_name = "Named project".into();
         named.write(&original).unwrap();
 
@@ -1297,7 +1346,11 @@ mod tests {
         window
             .update(&mut app, |root, window, cx| {
                 root.project.output_name = "In-flight edit".into();
-                assert!(root.start_project_write(None, cx).unwrap().is_some());
+                assert!(
+                    root.start_project_write(root.project_snapshot(), None, cx)
+                        .unwrap()
+                        .is_some()
+                );
                 root.project.output_name = "Final edit".into();
                 assert!(!root.request_close_project(window, cx));
             })
@@ -1348,9 +1401,10 @@ mod tests {
 
     #[test]
     fn saved_project_reopens_with_the_same_timeline_and_settings() {
-        let original = edited_project();
         let path = temp_project_path();
         let mut saver = edited_project();
+        saver.init_project_playback(11.25);
+        saver.preview_ui.preview_axis_time = Some(3.0);
         assert!(saver.save_project_to(path.clone()));
         assert!(!saver.project_has_unsaved_changes());
 
@@ -1365,7 +1419,9 @@ mod tests {
             4,
             "two sources and two clips are probed again"
         );
-        assert_eq!(root.project_snapshot(), original.project_snapshot());
+        assert_eq!(root.project_snapshot(), saver.project_snapshot());
+        assert!((root.preview_ui.playback.current_time() - 11.25).abs() < f64::EPSILON);
+        assert!(!root.preview_ui.playback.is_playing());
         assert_eq!(root.project.library.files().len(), 2);
         let clip = &root.project.clips[1];
         assert_eq!(clip.offset_millis, 12_000);
@@ -1476,12 +1532,14 @@ mod tests {
         loaded.zoom_project_timeline(2.0, None);
         assert!(loaded.project_has_unsaved_changes());
 
+        loaded.init_project_playback(4.0);
         let old = serde_json::from_str(r#"{"version":1}"#).unwrap();
         loaded
             .replace_project(PathBuf::from("/tmp/old.scissors"), old)
             .unwrap();
         assert!(loaded.preview_ui.timeline_snap);
         assert!(!loaded.preview_ui.preview_axis_enabled);
+        assert!(loaded.preview_ui.playback.current_time().abs() < f64::EPSILON);
         assert_eq!(
             loaded.project_timeline_view(),
             super::super::project_timeline::TimelineView::fit(0.0)

@@ -31,6 +31,15 @@ impl ScissorsRoot {
             && !self.preview_ui.crop_mode
             && !self.preview_ui.overlay.overlay_mode()
         {
+            let duration = self.project_duration();
+            // The saved playhead can be beyond the portion of the timeline probed so far.
+            if self.project_playhead_seconds() > duration
+                && self.project.clips.iter().any(|clip| {
+                    self.source_metadata.entry_for(&clip.id).status == MetadataStatus::Loading
+                })
+            {
+                return None;
+            }
             let mut config = self.project_config()?;
             let visual = self
                 .project
@@ -57,7 +66,7 @@ impl ScissorsRoot {
             };
             request.key.source_width = width;
             request.key.source_height = height;
-            request.key.duration_millis = rounded_f64_to_u64(self.project_duration() * 1000.0);
+            request.key.duration_millis = rounded_f64_to_u64(duration * 1000.0);
             request.key.visual_hash = hash;
             request.key.audio_hash = hash;
             request.config.file_id = "project".to_string();
@@ -66,7 +75,7 @@ impl ScissorsRoot {
             request.config.source_width = width;
             request.config.source_height = height;
             request.config.selected_audio_track = Some(u32::MAX);
-            request.config.duration_seconds = self.project_duration();
+            request.config.duration_seconds = duration;
             request.config.conversion_config = config;
         }
         Some(request)
@@ -214,13 +223,7 @@ impl ScissorsRoot {
                 root.preview_ui.pending_runtime_key = None;
                 match result {
                     Ok(session) => {
-                        root.preview_ui.runtime_key = Some(key);
-                        root.preview_ui.session = Some(session);
-                        root.preview_ui.runtime_error = None;
-                        // The rate may have changed while the session started.
-                        root.sync_preview_playback_rate(cx);
-                        root.refresh_preview_render_image(cx);
-                        root.schedule_preview_frame_tick(cx);
+                        root.install_preview_session(key, session, cx);
                     }
                     Err(error) => {
                         root.preview_ui.runtime_error = Some(error.to_string());
@@ -231,6 +234,36 @@ impl ScissorsRoot {
             .ok();
         })
         .detach();
+    }
+
+    fn install_preview_session(
+        &mut self,
+        key: PreviewRuntimeKey,
+        session: Arc<PreviewSession>,
+        cx: &mut Context<Self>,
+    ) {
+        let project_preview = key.file_id == "project";
+        self.preview_ui.runtime_key = Some(key);
+        self.preview_ui.session = Some(session);
+        self.preview_ui.runtime_error = None;
+        // The rate and project playhead may have changed while the session started.
+        self.sync_preview_playback_rate(cx);
+        if project_preview && self.preview_ui.playback_file_id.as_deref() == Some("project") {
+            let time = self
+                .preview_ui
+                .playback
+                .current_time()
+                .min(self.project_duration());
+            if time > 0.0 {
+                self.apply_preview_media_command(
+                    PlaybackMediaCommand::pause_and_seek(time),
+                    true,
+                    Some(cx),
+                );
+            }
+        }
+        self.refresh_preview_render_image(cx);
+        self.schedule_preview_frame_tick(cx);
     }
 
     pub(super) fn preview_render_image(&self) -> Option<Arc<RenderImage>> {
@@ -469,6 +502,24 @@ impl ScissorsRoot {
         changed
     }
 
+    pub(super) fn project_playhead_seconds(&self) -> f64 {
+        match self.preview_ui.playback_file_id.as_deref() {
+            None | Some("project") => self.preview_ui.playback.current_time(),
+            Some(_) => self.preview_ui.project_playhead_seconds,
+        }
+    }
+
+    pub(super) fn init_project_playback(&mut self, time: f64) {
+        self.preview_ui.playback_file_id = Some("project".to_string());
+        self.preview_ui.transport.scrub.reset();
+        self.preview_ui.playback = PreviewPlaybackState::new(false);
+        self.preview_ui.playback.sync_media(MediaSnapshot {
+            current_time: time,
+            duration: self.project_duration(),
+            paused: true,
+        });
+    }
+
     pub(super) fn sync_preview_playback_for_selection(
         &mut self,
         selected_file_id: Option<&str>,
@@ -481,28 +532,33 @@ impl ScissorsRoot {
             && !self.preview_ui.overlay.overlay_mode()
         {
             if self.preview_ui.playback_file_id.as_deref() != Some("project") {
-                self.preview_ui.playback_file_id = Some("project".to_string());
-                self.preview_ui.transport.scrub.reset();
-                self.preview_ui.playback = preview_playback_state(
-                    PreviewMediaKind::Video,
-                    self.project_duration(),
-                    None,
-                    None,
-                );
+                self.init_project_playback(self.preview_ui.project_playhead_seconds);
             }
             self.preview_ui.playback.set_is_image(false);
             self.preview_ui.playback.sync_initial_values(None, None);
             self.preview_ui.playback.sync_cut_segments(&[]);
+            let duration = self.project_duration();
             if let Some(session) = &self.preview_ui.session {
                 let snapshot = session.snapshot();
                 if !self.preview_media_snapshot_sync_blocked()
                     && self.sync_project_playback_media(MediaSnapshot {
                         current_time: snapshot.playback.position_seconds,
-                        duration: self.project_duration(),
+                        duration,
                         paused: !snapshot.playback.playing,
                     })
                 {
                     cx.notify();
+                }
+            } else if (self.preview_ui.playback.duration() - duration).abs() > f64::EPSILON {
+                let previous_duration = self.preview_ui.playback.duration();
+                let time = self.preview_ui.playback.current_time();
+                self.preview_ui.playback.sync_media(MediaSnapshot {
+                    current_time: time,
+                    duration,
+                    paused: true,
+                });
+                if previous_duration < time && time <= duration {
+                    self.reveal_project_playhead();
                 }
             }
             return;
@@ -522,6 +578,9 @@ impl ScissorsRoot {
         let duration_seconds = preview_duration_seconds(metadata);
 
         if self.preview_ui.playback_file_id.as_deref() != selected_file_id {
+            if self.preview_ui.playback_file_id.as_deref() == Some("project") {
+                self.preview_ui.project_playhead_seconds = self.preview_ui.playback.current_time();
+            }
             self.preview_ui.transport.scrub.reset();
             self.preview_ui.playback_file_id = selected_file_id.map(str::to_string);
             self.preview_ui.playback = preview_playback_state(

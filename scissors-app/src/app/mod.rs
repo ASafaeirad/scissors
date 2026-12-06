@@ -337,6 +337,8 @@ struct PreviewUiState {
     preview_axis_time: Option<f64>,
     timeline_menu: Option<project_timeline::TimelineMenu>,
     playback_file_id: Option<String>,
+    /// Project time retained while the preview shows an individual source.
+    project_playhead_seconds: f64,
     playback: PreviewPlaybackState,
     /// How fast the editor watches the preview. It never changes the edit.
     playback_rate: f64,
@@ -382,6 +384,7 @@ impl Default for PreviewUiState {
             preview_axis_time: None,
             timeline_menu: None,
             playback_file_id: None,
+            project_playhead_seconds: 0.0,
             playback: PreviewPlaybackState::new(false),
             playback_rate: 1.0,
             active_preview_dimensions: None,
