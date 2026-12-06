@@ -23,7 +23,8 @@ const MAX_PROJECT_ITEMS: usize = 10_000;
 const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(2);
 const AUTOSAVE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const RECOVERY_FILE: &str = "untitled-project.scissors";
-const LAST_PROJECT_FILE: &str = "last-project.json";
+const LAST_PROJECT_FILE: &str = "last-project";
+const LEGACY_LAST_PROJECT_FILE: &str = "last-project.json";
 const UNTITLED_PROJECT: &str = "Untitled project";
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -452,9 +453,12 @@ impl ScissorsRoot {
         ) else {
             return;
         };
-        let result = serde_json::to_vec(path)
-            .map_err(std::io::Error::from)
-            .and_then(|bytes| write_bytes_atomically(&record, &bytes));
+        let result = path
+            .to_str()
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "project path is not UTF-8")
+            })
+            .and_then(|path| write_bytes_atomically(&record, path.as_bytes()));
         if let Err(error) = result {
             self.project
                 .error
@@ -463,30 +467,39 @@ impl ScissorsRoot {
     }
 
     fn restore_last_project(&mut self, cx: &mut Context<Self>) -> Result<bool, String> {
-        let Some((record, legacy)) = self.project_state_paths(LAST_PROJECT_FILE) else {
-            return Ok(false);
-        };
-        let bytes = match std::fs::read(record).or_else(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound
-                && let Some(legacy) = legacy
-            {
-                return std::fs::read(legacy);
+        for (name, is_json) in [(LAST_PROJECT_FILE, false), (LEGACY_LAST_PROJECT_FILE, true)] {
+            let Some((record, fallback)) = self.project_state_paths(name) else {
+                return Ok(false);
+            };
+            for record in std::iter::once(record).chain(fallback) {
+                let contents = match std::fs::read_to_string(record) {
+                    Ok(contents) => contents,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(format!("Couldn't read the last project location: {error}"));
+                    }
+                };
+                let path = if is_json {
+                    serde_json::from_str(&contents).map_err(|error| {
+                        format!("Couldn't read the last project location: {error}")
+                    })?
+                } else {
+                    PathBuf::from(contents)
+                };
+                let file = ProjectFile::read(&path).map_err(|error| {
+                    format!(
+                        "Couldn't reopen the last project ({}): {error}",
+                        path.display()
+                    )
+                })?;
+                let opened = self.open_project_file(path, file, cx);
+                if opened && is_json {
+                    self.remember_project();
+                }
+                return Ok(opened);
             }
-            Err(error)
-        }) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(format!("Couldn't read the last project location: {error}")),
-        };
-        let path: PathBuf = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("Couldn't read the last project location: {error}"))?;
-        let file = ProjectFile::read(&path).map_err(|error| {
-            format!(
-                "Couldn't reopen the last project ({}): {error}",
-                path.display()
-            )
-        })?;
-        Ok(self.open_project_file(path, file, cx))
+        }
+        Ok(false)
     }
 
     pub(super) const fn project_autosave_enabled(&self) -> bool {
@@ -1188,7 +1201,7 @@ mod tests {
         let persistence =
             crate::app_persistence::AppPersistence::from_settings_path(dir.join("settings.json"));
         let original = dir.join("original.scissors");
-        let copy = dir.join("copy.scissors");
+        let copy = dir.join("copy with spaces.scissors");
         let mut draft = ScissorsRoot::new().project_snapshot();
         draft.output_name = "Untitled draft".into();
         draft.write(&dir.join(RECOVERY_FILE)).unwrap();
@@ -1208,6 +1221,17 @@ mod tests {
                 root
             })
         });
+        let legacy_record = dir.join(LAST_PROJECT_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&legacy_record).unwrap(),
+            original.to_str().unwrap()
+        );
+        std::fs::remove_file(legacy_record).unwrap();
+        std::fs::write(
+            dir.join(LEGACY_LAST_PROJECT_FILE),
+            serde_json::to_vec(&original).unwrap(),
+        )
+        .unwrap();
         let persistence = persistence.with_state_dir(&state_dir);
         let reopened = app.update(|cx| {
             cx.new(|cx| {
@@ -1219,6 +1243,10 @@ mod tests {
                 root
             })
         });
+        assert_eq!(
+            std::fs::read_to_string(state_dir.join(LAST_PROJECT_FILE)).unwrap(),
+            original.to_str().unwrap()
+        );
         reopened.update(&mut app, |root, cx| {
             root.project.output_name = "Edited copy".into();
             let copy = copy.clone();
@@ -1228,7 +1256,10 @@ mod tests {
             .detach();
         });
         app.run_until_parked();
-        assert!(state_dir.join(LAST_PROJECT_FILE).is_file());
+        assert_eq!(
+            std::fs::read_to_string(state_dir.join("last-project")).unwrap(),
+            copy.to_str().unwrap()
+        );
 
         app.update(|cx| {
             cx.new(|cx| {
