@@ -34,11 +34,18 @@ impl TimelineView {
         fraction.mul_add(self.span, self.start).max(0.0)
     }
 
-    fn zoom(&mut self, factor: f64) {
+    fn zoom(&mut self, factor: f64, anchor: Option<f64>) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        self.span = (self.span / factor).clamp(MIN_SPAN, MAX_SPAN);
+        let span = (self.span / factor).clamp(MIN_SPAN, MAX_SPAN);
+        if let Some(time) = anchor {
+            let fraction = (time - self.start) / self.span;
+            if (0.0..=1.0).contains(&fraction) {
+                self.start = fraction.mul_add(self.span - span, self.start).max(0.0);
+            }
+        }
+        self.span = span;
     }
 }
 
@@ -109,10 +116,18 @@ impl ScissorsRoot {
             .unwrap_or_else(|| TimelineView::fit(self.project_duration()))
     }
 
-    fn zoom_project_timeline(&mut self, factor: f64) {
+    fn zoom_project_timeline(&mut self, factor: f64, anchor: Option<f64>) {
         let mut view = self.project_timeline_view();
-        view.zoom(factor);
+        view.zoom(factor, anchor);
         self.preview_ui.project_timeline_view = Some(view);
+    }
+
+    fn zoom_project_timeline_from_gesture(&mut self, factor: f64) {
+        let anchor = self
+            .preview_ui
+            .preview_axis_time
+            .unwrap_or_else(|| self.preview_ui.playback.current_time());
+        self.zoom_project_timeline(factor, Some(anchor));
     }
 
     /// Keep the current zoom; pan only when playback starts outside the view.
@@ -134,7 +149,7 @@ impl ScissorsRoot {
     fn scroll_project_timeline(&mut self, event: &ScrollWheelEvent) -> bool {
         let delta = event.delta.pixel_delta(px(20.0));
         if event.modifiers.control {
-            self.zoom_project_timeline((f64::from(delta.y.as_f32()) * 0.01).exp());
+            self.zoom_project_timeline_from_gesture((f64::from(delta.y.as_f32()) * 0.01).exp());
         } else {
             // Linux and Windows already convert Shift+wheel to an X delta.
             // Use Y only when the platform leaves the wheel on its original axis.
@@ -627,7 +642,7 @@ pub(super) fn project_timeline(
         .relative()
         .child(preview_axis_pointer_listener(cx.entity()))
         .on_pinch(cx.listener(|root, event: &PinchEvent, _, cx| {
-            root.zoom_project_timeline(1.0 + f64::from(event.delta));
+            root.zoom_project_timeline_from_gesture(1.0 + f64::from(event.delta));
             cx.stop_propagation();
             cx.notify();
         }))
@@ -823,7 +838,7 @@ fn toolbar(
                         .size(m3::IconButtonSize::ExtraSmall)
                         .build(scheme, window, cx)
                         .on_click(cx.listener(|root, _, _, cx| {
-                            root.zoom_project_timeline(0.8);
+                            root.zoom_project_timeline(0.8, None);
                             cx.notify();
                         })),
                 )
@@ -833,7 +848,7 @@ fn toolbar(
                         .size(m3::IconButtonSize::ExtraSmall)
                         .build(scheme, window, cx)
                         .on_click(cx.listener(|root, _, _, cx| {
-                            root.zoom_project_timeline(1.25);
+                            root.zoom_project_timeline(1.25, None);
                             cx.notify();
                         })),
                 )
@@ -2486,17 +2501,17 @@ mod tests {
         for start in [0.0, 30.0] {
             let original = TimelineView { start, span: 100.0 };
             let mut view = original;
-            view.zoom(4.0);
+            view.zoom(4.0, None);
             assert_eq!(view, TimelineView { start, span: 25.0 });
-            view.zoom(0.25);
+            view.zoom(0.25, None);
             assert_eq!(view, original);
             for factor in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-                view.zoom(factor);
+                view.zoom(factor, Some(start + 50.0));
                 assert_eq!(view, original);
             }
-            view.zoom(1e9);
+            view.zoom(1e9, None);
             assert_eq!(view, TimelineView { start, span: 0.1 });
-            view.zoom(1e-9);
+            view.zoom(1e-9, None);
             assert_eq!(
                 view,
                 TimelineView {
@@ -2505,6 +2520,34 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn zoom_keeps_visible_anchor_at_its_fraction_until_the_project_start() {
+        let original = TimelineView {
+            start: 5.0,
+            span: 20.0,
+        };
+        let anchor = Some(15.0);
+        let mut view = original;
+        view.zoom(2.0, anchor);
+        assert_eq!(
+            view,
+            TimelineView {
+                start: 10.0,
+                span: 10.0
+            }
+        );
+        view.zoom(0.5, anchor);
+        assert_eq!(view, original);
+        view.zoom(0.5, anchor);
+        assert_eq!(
+            view,
+            TimelineView {
+                start: 0.0,
+                span: 40.0
+            }
+        );
     }
 
     #[test]
@@ -2802,6 +2845,7 @@ mod tests {
         };
         root.update(cx, |root, _| {
             root.preview_ui.project_timeline_view = Some(initial_view);
+            let _ = root.preview_ui.playback.seek_once_to_percent(0.5);
         });
         let position = bounds.center();
         cx.simulate_event(ScrollWheelEvent {
@@ -2815,15 +2859,20 @@ mod tests {
         });
         let wheel_view = root.read_with(cx, |root, _| root.project_timeline_view());
         assert!(wheel_view.span < duration);
-        assert!((wheel_view.start - initial_view.start).abs() < f64::EPSILON);
+        assert!((wheel_view.time(f64::from(initial_view.fraction(4.0))) - 4.0).abs() < 1e-6);
+        let axis_time = wheel_view.time(0.75);
+        root.update(cx, |root, _| {
+            root.preview_ui.preview_axis_enabled = true;
+            root.preview_ui.preview_axis_time = Some(axis_time);
+        });
         cx.simulate_event(PinchEvent {
-            position: point(bounds.left() + bounds.size.width * 0.75, position.y),
+            position,
             delta: 1.0,
             ..PinchEvent::default()
         });
         let pinch_view = root.read_with(cx, |root, _| root.project_timeline_view());
         assert!((pinch_view.span - wheel_view.span / 2.0).abs() < 0.001);
-        assert!((pinch_view.start - initial_view.start).abs() < f64::EPSILON);
+        assert!((pinch_view.time(0.75) - axis_time).abs() < 1e-6);
         cx.simulate_click(position, Modifiers::default());
         root.read_with(cx, |root, _| {
             assert!(
