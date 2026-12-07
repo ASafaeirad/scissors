@@ -59,7 +59,9 @@ pub(in crate::app) fn settings_resolution_grid(
                 if disabled {
                     return;
                 }
-                if root.update_selected_config(|config| apply_resolution(config, resolution)) {
+                if root.update_clip_selection_settings(move |config| {
+                    apply_resolution(config, resolution)
+                }) {
                     cx.notify();
                 }
             })),
@@ -149,8 +151,9 @@ pub(in crate::app) fn settings_video_scaling_section(
                 if disabled {
                     return;
                 }
-                if root.update_selected_config(|config| apply_scaling_algorithm(config, algorithm))
-                {
+                if root.update_clip_selection_settings(move |config| {
+                    apply_scaling_algorithm(config, algorithm)
+                }) {
                     cx.notify();
                 }
             })),

@@ -1784,21 +1784,20 @@ impl ScissorsRoot {
         }
 
         let percent = timeline_slider_percent_from_bounds(position, bounds);
-        self.seek_project_percent(percent, None, cx)
+        self.seek_project_percent(percent, PlayheadChange::Seek(None), cx)
     }
 
     pub(super) fn seek_project_percent(
         &mut self,
         percent: f64,
-        track: Option<usize>,
+        trigger: PlayheadChange,
         cx: Option<&Context<Self>>,
     ) -> bool {
         if !self.preview_timeline_enabled() {
             return false;
         }
-        let (command, _) = self.update_project_playhead(PlayheadChange::Seek(track), |playback| {
-            playback.seek_once_to_percent(percent)
-        });
+        let (command, _) = self
+            .update_project_playhead(trigger, |playback| playback.seek_once_to_percent(percent));
         self.apply_preview_media_command(command, true, cx)
     }
 
@@ -2135,15 +2134,12 @@ impl ScissorsRoot {
         self.dispatch_preview_request(&session, request, cx);
     }
 
-    const fn apply_preview_command_to_local_state(
-        &mut self,
-        command: PlaybackMediaCommand,
-    ) -> bool {
+    fn apply_preview_command_to_local_state(&mut self, command: PlaybackMediaCommand) -> bool {
         if command.pause {
             self.preview_ui.playback.handle_pause();
         }
         if command.play {
-            self.preview_ui.playback.handle_play();
+            self.update_project_playhead(PlayheadChange::Play, PreviewPlaybackState::handle_play);
         }
         command.pause || command.play || command.seek_to.is_some()
     }

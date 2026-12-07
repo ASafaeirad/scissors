@@ -12,6 +12,8 @@ pub(super) struct Project {
     pub(super) library: FileQueue,
     pub(super) clips: ProjectClips,
     pub(super) tracks: super::project_tracks::Tracks,
+    pub(super) clip_selection: super::clip_selection::ClipSelection,
+    pub(super) clip_settings: super::clip_selection::ClipSettingsQueue,
     pub(super) history: super::project_history::TimelineHistory,
     pub(super) output: ConversionConfig,
     pub(super) output_name: String,
@@ -220,6 +222,8 @@ impl ScissorsRoot {
                 tracks: self.project.tracks.clone(),
                 files: self.file_queue.files().to_vec(),
                 selected: self.file_queue.selected_file_id().map(str::to_string),
+                selection: self.selected_project_clip_ids(),
+                marquee: self.preview_ui.timeline_marquee,
                 duration: self.project_duration(),
                 view: self.project_timeline_view(),
                 current: self.preview_ui.playback.current_time(),
@@ -239,9 +243,18 @@ impl ScissorsRoot {
     }
 
     pub(super) fn select_project_clip(&mut self, id: &str) -> bool {
-        if !self.select_workspace_file(id) {
+        if !self.focus_project_clip(id) {
             return false;
         }
+        self.project.clip_selection.clear();
+        true
+    }
+
+    pub(super) fn focus_project_clip(&mut self, id: &str) -> bool {
+        if self.is_processing || !self.file_queue.select_existing_file(id) {
+            return false;
+        }
+        self.apply_pending_settings_for_clip(id);
         let audio = self
             .project
             .clips

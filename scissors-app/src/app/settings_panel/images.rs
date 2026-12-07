@@ -108,7 +108,9 @@ fn settings_images_pixel_format_section(
                 if !enabled {
                     return;
                 }
-                if root.update_selected_config(|config| apply_pixel_format(config, pixel_format)) {
+                if root.update_clip_selection_settings(move |config| {
+                    apply_pixel_format(config, pixel_format)
+                }) {
                     cx.notify();
                 }
             })),
@@ -305,8 +307,9 @@ fn settings_image_webp_mode_grid(
                 if disabled {
                     return;
                 }
-                if root.update_selected_config(|config| apply_image_webp_lossless(config, lossless))
-                {
+                if root.update_clip_selection_settings(move |config| {
+                    apply_image_webp_lossless(config, lossless)
+                }) {
                     cx.notify();
                 }
             })),
@@ -386,7 +389,7 @@ fn settings_image_range_slider(
         }
         owner.update(cx, move |root, cx| {
             if let Some(value) = range_value_for_key(value, min, max, "right")
-                && root.update_selected_config(|config| {
+                && root.update_clip_selection_settings(move |config| {
                     apply_settings_image_range_value(config, target, value)
                 })
             {
@@ -400,7 +403,7 @@ fn settings_image_range_slider(
         }
         decrement_owner.update(cx, move |root, cx| {
             if let Some(value) = range_value_for_key(value, min, max, "left")
-                && root.update_selected_config(|config| {
+                && root.update_clip_selection_settings(move |config| {
                     apply_settings_image_range_value(config, target, value)
                 })
             {
@@ -418,7 +421,7 @@ fn settings_image_range_slider(
             let drag = *event.drag(cx);
             let fraction = timeline_slider_percent_from_bounds(event.event.position, event.bounds);
             let value = range_value_from_fraction(fraction, drag.min, drag.max);
-            let changed = root.update_selected_config(|config| {
+            let changed = root.update_clip_selection_settings(move |config| {
                 apply_settings_image_range_value(config, drag.target, value)
             });
             if changed {
@@ -432,7 +435,7 @@ fn settings_image_range_slider(
             else {
                 return;
             };
-            if root.update_selected_config(|config| {
+            if root.update_clip_selection_settings(move |config| {
                 apply_settings_image_range_value(config, target, value)
             }) {
                 cx.notify();
@@ -531,7 +534,7 @@ fn settings_image_option_list(
                 if !enabled {
                     return;
                 }
-                if root.update_selected_config(|config| apply(config, id)) {
+                if root.update_clip_selection_settings(move |config| apply(config, id)) {
                     cx.notify();
                 }
             })),

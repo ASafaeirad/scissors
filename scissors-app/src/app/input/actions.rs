@@ -180,6 +180,20 @@ impl ScissorsRoot {
         }
     }
 
+    fn write_config_input(
+        &mut self,
+        target: Option<EditTarget>,
+        update: impl Fn(&mut crate::settings::ConversionConfig) -> bool + 'static,
+    ) -> Option<()> {
+        let target = target?;
+        if matches!(target, EditTarget::Clip(_)) {
+            self.update_clip_selection_settings(update);
+        } else {
+            update(self.config_for_mut(&target)?);
+        }
+        Some(())
+    }
+
     pub(in crate::app) fn write_text_input_value(
         &mut self,
         kind: ScissorsTextInputKind,
@@ -201,16 +215,14 @@ impl ScissorsRoot {
             }
             ScissorsTextInputKind::AudioBitrate => {
                 let next = sanitize_number_input(candidate);
-                self.config_for_mut(target.as_ref()?).map(|config| {
-                    apply_audio_bitrate(config, &next);
-                })?;
+                let value = next.clone();
+                self.write_config_input(target, move |config| apply_audio_bitrate(config, &value))?;
                 Some(next)
             }
             ScissorsTextInputKind::VideoCustomWidth => {
                 let next = sanitize_number_input(candidate);
-                self.config_for_mut(target.as_ref()?).map(|config| {
-                    apply_custom_width(config, &next);
-                })?;
+                let value = next.clone();
+                self.write_config_input(target, move |config| apply_custom_width(config, &value))?;
                 if kind.is_export() {
                     self.sync_export_linked_dimension(
                         ScissorsTextInputKind::ExportVideoCustomWidth,
@@ -220,9 +232,8 @@ impl ScissorsRoot {
             }
             ScissorsTextInputKind::VideoCustomHeight => {
                 let next = sanitize_number_input(candidate);
-                self.config_for_mut(target.as_ref()?).map(|config| {
-                    apply_custom_height(config, &next);
-                })?;
+                let value = next.clone();
+                self.write_config_input(target, move |config| apply_custom_height(config, &value))?;
                 if kind.is_export() {
                     self.sync_export_linked_dimension(
                         ScissorsTextInputKind::ExportVideoCustomHeight,
@@ -232,8 +243,8 @@ impl ScissorsRoot {
             }
             ScissorsTextInputKind::GifLoop => {
                 let next = sanitize_number_input(candidate);
-                self.config_for_mut(target.as_ref()?).map(|config| {
-                    apply_gif_loop(config, &next);
+                self.write_config_input(target.clone(), move |config| {
+                    apply_gif_loop(config, &next)
                 })?;
                 Some(self.config_for(target.as_ref()?)?.gif_loop.to_string())
             }
@@ -256,10 +267,12 @@ impl ScissorsRoot {
             | ScissorsTextInputKind::MetadataServiceName
             | ScissorsTextInputKind::MetadataServiceProvider => {
                 let field = metadata_field_for_text_input(kind)?;
-                self.config_for_mut(target.as_ref()?).map(|config| {
-                    apply_metadata_field(config, field, candidate);
+                let next = candidate.to_string();
+                let value = next.clone();
+                self.write_config_input(target, move |config| {
+                    apply_metadata_field(config, field, &value)
                 })?;
-                Some(candidate.to_string())
+                Some(next)
             }
             ScissorsTextInputKind::PresetName => {
                 let next: String = candidate.chars().filter(|ch| !ch.is_control()).collect();

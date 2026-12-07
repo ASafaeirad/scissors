@@ -36,6 +36,7 @@ impl Render for ScissorsRoot {
 
         self.reconcile_text_input_focus(window, cx);
 
+        self.schedule_clip_settings(window, cx);
         let state = self.app_state();
         let source_metadata_entry = self.selected_source_metadata_entry();
         let source_metadata = source_metadata_entry.metadata.clone();

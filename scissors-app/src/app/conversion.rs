@@ -5,6 +5,7 @@ impl ScissorsRoot {
         if self.is_processing {
             return Vec::new();
         }
+        self.flush_clip_settings();
         let Some(output_directory) = self
             .default_output_directory
             .as_ref()
