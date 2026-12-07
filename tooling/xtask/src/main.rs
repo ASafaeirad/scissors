@@ -478,16 +478,32 @@ fn download_file(url: &str) -> Result<Vec<u8>> {
 }
 
 fn verify_bytes_sha256(bytes: &[u8], expected: &str, subject: &str) -> Result<()> {
-    let actual = format!("{:x}", Sha256::digest(bytes));
+    let actual = lower_hex(&Sha256::digest(bytes));
     verify_sha256(&actual, expected, subject)
 }
 
 fn file_sha256_hex(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)?;
-    let actual = format!("{:x}", hasher.finalize());
-    Ok(actual)
+    let mut buffer = vec![0; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(lower_hex(&hasher.finalize()))
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    use fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
 }
 
 fn verify_file_sha256(path: &Path, expected: &str) -> Result<()> {
