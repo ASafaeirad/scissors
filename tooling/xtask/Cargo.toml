@@ -6,9 +6,9 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
 syn = { version = "3", features = ["full", "visit"] }
-ureq = "3"
+ureq = "3.6"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
