@@ -13,11 +13,11 @@ use gpui::{AppContext, StatefulInteractiveElement, prelude::FluentBuilder};
 
 /// Speeds the slider snaps to, in order. Must start at the minimum and end at the maximum
 /// accepted by `set_project_clip_speed`.
-const SPEED_STOPS: [f64; 16] = [
-    0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0,
+const SPEED_STOPS: [f64; 18] = [
+    0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0,
 ];
 /// One-tap presets shown as chips under the slider.
-const SPEED_PRESETS: [f64; 6] = [0.5, 1.0, 2.0, 4.0, 10.0, 20.0];
+const SPEED_PRESETS: [f64; 6] = [0.5, 1.2, 1.5, 2.0, 10.0, 20.0];
 const PRESET_COLUMNS: u16 = 3;
 const SPEED_EPSILON: f64 = 1e-6;
 const READOUT_MIN_WIDTH: f32 = 80.0;
@@ -192,17 +192,19 @@ fn speed_presets(
         .gap(theme::ui_rem(spacing::SPACE_2))
         .children(SPEED_PRESETS.into_iter().map(|preset| {
             let id = clip.id.clone();
+            let selected = is_speed(clip.speed, preset);
+            let next_speed = if selected { 1.0 } else { preset };
             m3::Chip::new(
                 format!("track-speed-preset-{preset}"),
                 format_speed(preset),
                 m3::ChipKind::Filter,
             )
-            .selected(is_speed(clip.speed, preset))
+            .selected(selected)
             .enabled(enabled)
             .build(scheme, window, cx)
             .justify_center()
             .on_click(cx.listener(move |root, _, _, cx| {
-                if root.set_project_clip_speed(&id, preset) {
+                if root.set_project_clip_speed(&id, next_speed) {
                     cx.notify();
                 }
             }))
@@ -328,7 +330,7 @@ mod tests {
         assert!(SPEED_STOPS.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(speed_fraction(0.5).abs() < f64::EPSILON);
         assert!((speed_fraction(20.0) - 1.0).abs() < f64::EPSILON);
-        assert!((speed_fraction(1.0) - 2.0 / 15.0).abs() < 1e-9);
+        assert!((speed_fraction(1.0) - 2.0 / 17.0).abs() < 1e-9);
         assert!(
             SPEED_PRESETS
                 .iter()
@@ -348,13 +350,17 @@ mod tests {
     fn dragging_snaps_to_the_nearest_stop() {
         assert!(is_speed(speed_at_fraction(-1.0), 0.5));
         assert!(is_speed(speed_at_fraction(speed_fraction(1.0) + 0.01), 1.0));
+        assert!(is_speed(speed_at_fraction(speed_fraction(1.1)), 1.1));
         assert!(is_speed(speed_at_fraction(2.0), 20.0));
         assert!(is_speed(speed_at_fraction(f64::NAN), 0.5));
     }
 
     #[test]
     fn keys_step_between_stops() {
-        assert!(is_speed(step_speed(1.0, true), 1.25));
+        assert!(is_speed(step_speed(1.0, true), 1.1));
+        assert!(is_speed(step_speed(1.1, true), 1.2));
+        assert!(is_speed(step_speed(1.2, true), 1.25));
+        assert!(is_speed(step_speed(1.25, false), 1.2));
         assert!(is_speed(step_speed(1.0, false), 0.75));
         assert!(is_speed(step_speed(1.1, false), 1.0));
         assert!(is_speed(step_speed(20.0, true), 20.0));
