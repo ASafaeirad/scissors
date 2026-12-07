@@ -381,7 +381,7 @@ fn settings_audio_filter_range_field(
                             if control_disabled || is_volume {
                                 return;
                             }
-                            if root.update_selected_config(|config| {
+                            if root.update_clip_selection_settings(move |config| {
                                 apply_audio_filter_range(
                                     config,
                                     spec.target,
@@ -450,7 +450,7 @@ fn settings_audio_filter_range_slider(
         }
         owner.update(cx, move |root, cx| {
             if let Some(next) = signed_range_value_for_key(value, min, max, "right")
-                && root.update_selected_config(|config| {
+                && root.update_clip_selection_settings(move |config| {
                     apply_audio_filter_range(config, target, true, next)
                 })
             {
@@ -465,7 +465,7 @@ fn settings_audio_filter_range_slider(
         }
         decrement_owner.update(cx, move |root, cx| {
             if let Some(next) = signed_range_value_for_key(value, min, max, "left")
-                && root.update_selected_config(|config| {
+                && root.update_clip_selection_settings(move |config| {
                     apply_audio_filter_range(config, target, true, next)
                 })
             {
@@ -487,7 +487,7 @@ fn settings_audio_filter_range_slider(
             let drag = *event.drag(cx);
             let fraction = timeline_slider_percent_from_bounds(event.event.position, event.bounds);
             let value = signed_range_value_from_fraction(fraction, drag.min, drag.max);
-            if root.update_selected_config(|config| {
+            if root.update_clip_selection_settings(move |config| {
                 apply_audio_filter_range(config, drag.target, true, value)
             }) {
                 root.defer_filter_preview_reconfigure(cx);
@@ -505,7 +505,7 @@ fn settings_audio_filter_range_slider(
             else {
                 return;
             };
-            if root.update_selected_config(|config| {
+            if root.update_clip_selection_settings(move |config| {
                 apply_audio_filter_range(config, target, true, value)
             }) {
                 root.defer_filter_preview_reconfigure(cx);
@@ -535,7 +535,7 @@ fn settings_audio_filter_reset(
         if disabled {
             return;
         }
-        if root.update_selected_config(|config| {
+        if root.update_clip_selection_settings(move |config| {
             apply_audio_filter_range(config, target, false, default_value)
         }) {
             cx.notify();
@@ -563,7 +563,9 @@ fn settings_audio_normalize_control(
             if disabled {
                 return;
             }
-            if root.update_selected_config(|config| apply_audio_normalize(config, !checked)) {
+            if root.update_clip_selection_settings(move |config| {
+                apply_audio_normalize(config, !checked)
+            }) {
                 cx.notify();
             }
         },
@@ -598,7 +600,7 @@ fn settings_audio_compressor_control(
             cx,
             move |root, _, _, cx| {
                 if !disabled
-                    && root.update_selected_config(|config| {
+                    && root.update_clip_selection_settings(move |config| {
                         apply_audio_compressor(config, !enabled, strength)
                     })
                 {
@@ -619,9 +621,10 @@ fn settings_audio_compressor_control(
             )
             .enabled(!disabled)
             .on_select(cx.listener(move |root, index: &usize, _, cx| {
+                let value = strengths[*index];
                 if !disabled
-                    && root.update_selected_config(|config| {
-                        apply_audio_compressor(config, true, strengths[*index])
+                    && root.update_clip_selection_settings(move |config| {
+                        apply_audio_compressor(config, true, value)
                     })
                 {
                     cx.notify();
@@ -649,7 +652,7 @@ fn settings_audio_filters_reset_all(
         if disabled {
             return;
         }
-        if root.update_selected_config(reset_audio_filters) {
+        if root.update_clip_selection_settings(reset_audio_filters) {
             cx.notify();
         }
     }))

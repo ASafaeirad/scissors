@@ -438,6 +438,9 @@ impl ScissorsRoot {
 
     /// True when closing the current project would lose work.
     pub(super) fn project_has_unsaved_changes(&self) -> bool {
+        if !self.project.clip_settings.is_empty() {
+            return true;
+        }
         let current = self.project_snapshot();
         self.project
             .saved
@@ -546,6 +549,7 @@ impl ScissorsRoot {
     fn schedule_project_autosave(&mut self, cx: &mut Context<Self>) {
         let autosave = &self.project.autosave;
         if !self.project.enabled
+            || !self.project.clip_settings.is_empty()
             || autosave.scheduled
             || autosave.transition == ProjectTransition::Flushing
             || autosave.write.is_some()
@@ -572,6 +576,7 @@ impl ScissorsRoot {
                     root.project.autosave.scheduled = false;
                     if root.project.autosave.transition == ProjectTransition::Flushing
                         || root.project.confirm_discard.is_some()
+                        || !root.project.clip_settings.is_empty()
                     {
                         return None;
                     }
@@ -707,6 +712,7 @@ impl ScissorsRoot {
                 if let Some(write) = &root.project.autosave.write {
                     return Ok(Some(write.clone()));
                 }
+                root.flush_clip_settings();
                 let mut snapshot = root.project_snapshot();
                 // Playback can advance during the write. Flush edits against one timestamp.
                 snapshot.playhead_millis = *playhead_millis.get_or_insert(snapshot.playhead_millis);
@@ -780,6 +786,7 @@ impl ScissorsRoot {
         if self.project.autosave.transition != ProjectTransition::Idle {
             return false;
         }
+        self.flush_clip_settings();
         if self.project.autosave.write.is_none() && !self.project_has_unsaved_changes() {
             return true;
         }
@@ -933,6 +940,9 @@ impl ScissorsRoot {
             .map(|file| (file.id.clone(), file.path.clone()))
             .collect();
 
+        self.project.clip_selection.clear();
+        self.preview_ui.timeline_marquee = None;
+        self.project.clip_settings = super::clip_selection::ClipSettingsQueue::default();
         self.source_metadata = SourceMetadataStore::default();
         self.project.clips.replace(
             restored.clips,
@@ -1187,7 +1197,11 @@ mod tests {
         });
         root.update(&mut app, |root, cx| {
             let position_in_gap = 11.25 / root.project_duration();
-            assert!(root.seek_project_percent(position_in_gap, None, Some(cx)));
+            assert!(root.seek_project_percent(
+                position_in_gap,
+                super::super::project_playhead::PlayheadChange::Seek(None),
+                Some(cx)
+            ));
             cx.notify();
         });
         app.run_until_parked();

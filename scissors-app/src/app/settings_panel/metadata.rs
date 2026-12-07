@@ -73,7 +73,9 @@ fn settings_metadata_mode_grid(
                 if !is_enabled {
                     return;
                 }
-                if root.update_selected_config(|config| apply_metadata_mode(config, mode)) {
+                if root
+                    .update_clip_selection_settings(move |config| apply_metadata_mode(config, mode))
+                {
                     cx.notify();
                 }
             })),

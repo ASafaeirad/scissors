@@ -12,6 +12,12 @@ impl ScissorsRoot {
     ) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        let select_all = key == "a"
+            && (modifiers.control || modifiers.secondary())
+            && !modifiers.shift
+            && !modifiers.alt
+            && self.project.enabled
+            && !text_input_has_focus(window);
         // Ctrl+Z undoes, and Ctrl+Shift+Z or Ctrl+Y redoes (Cmd on macOS).
         let history_shortcut = self.project.enabled
             && modifiers.secondary()
@@ -37,13 +43,17 @@ impl ScissorsRoot {
             && self.project.enabled
             && !self.is_processing
             && !text_input_has_focus(window);
-        if (event.is_held || modifiers.modified()) && !history_shortcut && !speed_shortcut
+        if (event.is_held || modifiers.modified())
+            && !history_shortcut
+            && !speed_shortcut
+            && !select_all
             || window.focused(cx).is_some()
                 && !root_focus.is_focused(window)
                 && !timeline_shortcut
                 && !playback_shortcut
                 && !speed_shortcut
                 && !toggle_shortcut
+                && !select_all
             || self.active_view != ActiveView::Workspace
             || self.settings_ui.is_present
             || self.drag_drop_ui.is_present
@@ -54,6 +64,7 @@ impl ScissorsRoot {
         }
 
         let handled = match key {
+            "a" if select_all => self.select_all_project_clips(),
             _ if speed_shortcut => self.cycle_preview_playback_rate(!modifiers.shift, Some(cx)),
             "z" | "y" if history_shortcut => {
                 if key == "y" || modifiers.shift {

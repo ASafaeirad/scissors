@@ -1,5 +1,6 @@
 mod accessibility;
 mod chrome;
+mod clip_selection;
 mod components;
 mod conversion;
 mod crop_detect;
@@ -34,6 +35,7 @@ mod state;
 #[cfg(test)]
 mod tests;
 mod timeline_edit;
+mod timeline_marquee;
 mod track_speed;
 mod waveform;
 mod workspace;
@@ -326,6 +328,7 @@ struct PreviewUiState {
     pending_overlay_dimensions_key: Option<String>,
     overlay_image_dimensions: Option<PreviewOverlayImageDimensions>,
     overlay_opacity_slider_bounds: Option<Bounds<Pixels>>,
+    timeline_marquee: Option<timeline_marquee::Marquee>,
     timeline_track_bounds: Option<Bounds<Pixels>>,
     project_timeline_view: Option<project_timeline::TimelineView>,
     /// The initial layout can fit the timeline without changing the saved zoom.
@@ -375,6 +378,7 @@ impl Default for PreviewUiState {
             pending_overlay_dimensions_key: None,
             overlay_image_dimensions: None,
             overlay_opacity_slider_bounds: None,
+            timeline_marquee: None,
             timeline_track_bounds: None,
             project_timeline_view: None,
             timeline_zoom_set: false,

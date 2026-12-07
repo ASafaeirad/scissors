@@ -1,7 +1,7 @@
 //! One policy for project playhead selection. Time updates cross this seam;
 //!
-//! callers retain transport and pointer geometry. Snapshot updates only follow
-//! selection after time changes, preserving explicit selection on paused frames.
+//! callers retain transport and pointer geometry. Playback fills an empty selection
+//! when media covers the playhead. Paused snapshots preserve an empty selection.
 use super::project_tracks::TrackKind;
 use super::{Duration, PreviewPlaybackState, ScissorsRoot};
 
@@ -10,7 +10,9 @@ pub(super) enum PlayheadChange {
     Seek(Option<usize>),
     Scrub,
     Snapshot,
+    Play,
     Handle,
+    PositionOnly,
 }
 
 impl ScissorsRoot {
@@ -20,35 +22,58 @@ impl ScissorsRoot {
         update: impl FnOnce(&mut PreviewPlaybackState) -> T,
     ) -> (T, bool) {
         let previous = self.preview_ui.playback.current_time();
+        let was_playing = self.preview_ui.playback.is_playing();
         let result = update(&mut self.preview_ui.playback);
+        let empty = self.file_queue.selected_file_id().is_none();
+        let playing = self.preview_ui.playback.is_playing();
         let follow = match trigger {
             PlayheadChange::Seek(_) | PlayheadChange::Scrub => true,
+            PlayheadChange::Play => empty,
             PlayheadChange::Snapshot => {
-                (self.preview_ui.playback.current_time() - previous).abs() > f64::EPSILON
+                (!empty || playing)
+                    && !self.has_multi_clip_selection()
+                    && ((self.preview_ui.playback.current_time() - previous).abs() > f64::EPSILON
+                        || (empty && playing && !was_playing))
             }
-            PlayheadChange::Handle => false,
+            PlayheadChange::Handle | PlayheadChange::PositionOnly => false,
         };
         let lane = if let PlayheadChange::Seek(track) = trigger {
             track
         } else {
             None
         };
-        let selected = follow && self.select_project_clip_at_playhead(lane);
+        let selected = follow
+            && self
+                .clip_at_playhead(lane, empty && playing)
+                .is_some_and(|id| {
+                    self.file_queue.selected_file_id() != Some(id.as_str())
+                        && self.select_project_clip(&id)
+                });
         (result, selected)
     }
 
-    /// Prefers a clip in the clicked lane, then the highest video clip at the playhead.
-    /// Keeps the current selection when no eligible clip covers the playhead.
-    fn select_project_clip_at_playhead(&mut self, track: Option<usize>) -> bool {
+    pub(super) fn select_clip_after_empty_timeline_click(&mut self) -> bool {
+        if let Some(id) = self.clip_at_playhead(None, true) {
+            self.select_project_clip(&id)
+        } else {
+            self.clear_project_clip_selection()
+        }
+    }
+
+    /// Prefers the requested lane, then the highest video clip at the playhead.
+    fn clip_at_playhead(
+        &self,
+        track: Option<usize>,
+        include_visible_audio: bool,
+    ) -> Option<String> {
         if !self.project.enabled
             || self.preview_ui.crop_mode
             || self.preview_ui.overlay.overlay_mode()
         {
-            return false;
+            return None;
         }
         let time = self.preview_ui.playback.current_time();
-        let selected = self
-            .project_timeline_clips()
+        self.project_timeline_clips()
             .into_iter()
             .filter(|(placement, source)| {
                 let start = Duration::from_millis(source.offset_millis).as_secs_f64();
@@ -57,14 +82,21 @@ impl ScissorsRoot {
                 )
                 .as_secs_f64();
                 let eligible = track == Some(placement.track)
-                    || self.project.tracks[placement.track].kind == TrackKind::Video;
+                    || if include_visible_audio {
+                        !source.hidden
+                    } else {
+                        self.project.tracks[placement.track].kind == TrackKind::Video
+                    };
                 eligible && time >= start && time < start + length
             })
-            .max_by_key(|(placement, _)| (track == Some(placement.track), placement.track))
-            .map(|(placement, _)| placement.id);
-        selected.is_some_and(|id| {
-            self.file_queue.selected_file_id() != Some(id.as_str()) && self.select_project_clip(&id)
-        })
+            .max_by_key(|(placement, _)| {
+                (
+                    track == Some(placement.track),
+                    self.project.tracks[placement.track].kind == TrackKind::Video,
+                    placement.track,
+                )
+            })
+            .map(|(placement, _)| placement.id)
     }
 }
 
@@ -72,6 +104,39 @@ impl ScissorsRoot {
 mod tests {
     use super::*;
     use crate::app::{PreviewMediaKind, SettingsTab, preview_playback_state};
+
+    #[test]
+    fn playback_fills_empty_selection_at_start_and_after_a_gap() {
+        let mut root = super::super::project::tests::project();
+        assert!(root.add_library_clip_at("source", 5_000));
+        let clip = root.project.clips[0].id.clone();
+        root.preview_ui.playback =
+            preview_playback_state(PreviewMediaKind::Video, 15.0, None, None);
+        assert!(root.clear_project_clip_selection());
+
+        assert!(
+            !root
+                .update_project_playhead(PlayheadChange::Play, PreviewPlaybackState::handle_play)
+                .1
+        );
+        assert!(root.file_queue.selected_file_id().is_none());
+        assert!(
+            root.update_project_playhead(PlayheadChange::Snapshot, |playback| {
+                let _ = playback.seek_once_to_percent(0.5);
+                playback.handle_play();
+            })
+            .1
+        );
+        assert_eq!(root.file_queue.selected_file_id(), Some(clip.as_str()));
+
+        root.preview_ui.playback.handle_pause();
+        assert!(root.clear_project_clip_selection());
+        assert!(
+            root.update_project_playhead(PlayheadChange::Play, PreviewPlaybackState::handle_play)
+                .1
+        );
+        assert_eq!(root.file_queue.selected_file_id(), Some(clip.as_str()));
+    }
 
     #[test]
     fn every_playhead_trigger_obeys_lane_gaps_snapshot_and_mode_policy() {
@@ -140,5 +205,14 @@ mod tests {
                 .1
         );
         assert_eq!(root.file_queue.selected_file_id(), Some(low.as_str()));
+        root.preview_ui.overlay.set_overlay_mode(false, false);
+        assert!(root.clear_project_clip_selection());
+        assert!(
+            !root
+                .update_project_playhead(PlayheadChange::Snapshot, |playback| playback
+                    .seek_once_to_percent(0.35))
+                .1
+        );
+        assert!(root.file_queue.selected_file_id().is_none());
     }
 }

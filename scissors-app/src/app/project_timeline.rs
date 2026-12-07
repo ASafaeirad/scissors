@@ -4,6 +4,7 @@
 //! ruler and lanes share a width, so a project time maps to the same x in each.
 use super::m3::{self, M3Text};
 use super::project::ClipPlacement;
+use super::project_playhead::PlayheadChange;
 use super::project_tracks::{TrackKind, TrackToggle, Tracks};
 use super::timeline_edit::{EditGesture, GestureTime, TimelineEdit, clip_extent};
 use super::*;
@@ -197,17 +198,21 @@ impl ScissorsRoot {
         let Some(bounds) = self.preview_ui.timeline_track_bounds else {
             return false;
         };
-        position.x >= bounds.left()
-            && position.x <= bounds.right()
-            && position.y >= bounds.bottom()
-            && position.y < bounds.bottom() + gap
-            && self.seek_project_timeline(position, None, cx)
+        if position.x < bounds.left()
+            || position.x > bounds.right()
+            || position.y < bounds.bottom()
+            || position.y >= bounds.bottom() + gap
+        {
+            return false;
+        }
+        let sought = self.seek_project_timeline(position, PlayheadChange::PositionOnly, cx);
+        self.select_clip_after_empty_timeline_click() || sought
     }
 
     fn seek_project_timeline(
         &mut self,
         position: Point<Pixels>,
-        track: Option<usize>,
+        trigger: PlayheadChange,
         cx: &Context<Self>,
     ) -> bool {
         let Some(bounds) = self.preview_ui.timeline_track_bounds else {
@@ -217,7 +222,7 @@ impl ScissorsRoot {
         let time = self.project_timeline_view().time(fraction);
         self.seek_project_percent(
             time / self.preview_ui.playback.duration().max(f64::EPSILON),
-            track,
+            trigger,
             Some(cx),
         )
     }
@@ -541,6 +546,8 @@ pub(super) struct ProjectTimelineState {
     pub(super) tracks: Tracks,
     pub(super) files: Vec<FileItem>,
     pub(super) selected: Option<String>,
+    pub(super) selection: std::collections::HashSet<String>,
+    pub(super) marquee: Option<super::timeline_marquee::Marquee>,
     pub(super) duration: f64,
     pub(super) current: f64,
     pub(super) view: TimelineView,
@@ -1111,7 +1118,7 @@ fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stat
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|root, event: &MouseDownEvent, _, cx| {
-                if root.seek_project_timeline(event.position, None, cx) {
+                if root.seek_project_timeline(event.position, PlayheadChange::Seek(None), cx) {
                     cx.notify();
                 }
             }),
@@ -1119,7 +1126,8 @@ fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stat
         .on_drag(PlayheadDrag, |_, _, _, cx| cx.new(|_| MediaDragPreview))
         .on_drag_move(
             cx.listener(|root, event: &DragMoveEvent<PlayheadDrag>, _, cx| {
-                if root.seek_project_timeline(event.event.position, None, cx) {
+                if root.seek_project_timeline(event.event.position, PlayheadChange::Seek(None), cx)
+                {
                     cx.notify();
                 }
             }),
@@ -1293,8 +1301,10 @@ fn lanes(
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
+    let clip_bounds = super::timeline_marquee::ClipBounds::default();
     div()
         .id("project-lanes")
+        .min_h(relative(1.0))
         .flex_1()
         .min_w_0()
         .relative()
@@ -1316,7 +1326,11 @@ fn lanes(
                 }
             }),
         )
-        .children(order.iter().map(|&index| lane(state, index, window, cx)))
+        .children(
+            order
+                .iter()
+                .map(|&index| lane(state, index, &clip_bounds, window, cx)),
+        )
         .child(
             div()
                 .absolute()
@@ -1328,11 +1342,18 @@ fn lanes(
                 .bg(color(state.scheme.primary)),
         )
         .children(preview_axis_line(state))
+        .child(super::timeline_marquee::element(
+            cx.entity(),
+            clip_bounds,
+            &state.scheme,
+            state.marquee,
+        ))
 }
 
 fn lane(
     state: &ProjectTimelineState,
     index: usize,
+    clip_bounds: &super::timeline_marquee::ClipBounds,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
@@ -1341,7 +1362,30 @@ fn lane(
     let label = state.tracks.label(index);
     let highlight = scheme.surface_container_high;
     let enabled = state.enabled && !track.locked;
+    let clips: Vec<_> = state
+        .clips
+        .iter()
+        .filter(|(placement, _)| placement.track == index)
+        .filter_map(|(placement, source)| {
+            let file = state.files.iter().find(|file| file.id == placement.id)?;
+            Some((placement, source, file))
+        })
+        .collect();
+    let ids: Vec<_> = clips
+        .iter()
+        .map(|(placement, _, _)| placement.id.clone())
+        .collect();
+    let clip_bounds = Rc::clone(clip_bounds);
     div()
+        .on_children_prepainted(move |bounds, window, _| {
+            let mask = window.content_mask().bounds;
+            clip_bounds.borrow_mut().extend(
+                ids.iter()
+                    .zip(bounds)
+                    .filter(|(_, bounds)| bounds.intersects(&mask))
+                    .map(|(id, bounds)| (id.clone(), bounds.intersect(&mask))),
+            );
+        })
         .id(format!("project-lane-{index}"))
         .debug_selector(move || format!("project-lane-{label}"))
         .aria_label(format!("{} lane", state.tracks.name(index)))
@@ -1354,7 +1398,7 @@ fn lane(
         .cursor_pointer()
         .on_click(cx.listener(move |root, event: &gpui::ClickEvent, _, cx| {
             if let gpui::ClickEvent::Mouse(event) = event
-                && root.seek_project_timeline(event.up.position, Some(index), cx)
+                && root.seek_project_timeline(event.up.position, PlayheadChange::PositionOnly, cx)
             {
                 cx.notify();
             }
@@ -1394,14 +1438,9 @@ fn lane(
                 )
         })
         .children(
-            state
-                .clips
-                .iter()
-                .filter(|(placement, _)| placement.track == index)
-                .filter_map(|(placement, source)| {
-                    let file = state.files.iter().find(|file| file.id == placement.id)?;
-                    Some(clip(state, placement, source, file, window, cx))
-                }),
+            clips
+                .into_iter()
+                .map(|(placement, source, file)| clip(state, placement, source, file, window, cx)),
         )
 }
 
@@ -1420,7 +1459,7 @@ fn clip(
     let scheme = &state.scheme;
     let view = state.view;
     let track = state.tracks[placement.track];
-    let selected = state.selected.as_deref() == Some(&placement.id);
+    let selected = state.selection.contains(&placement.id);
     let enabled = state.enabled && !track.locked;
     let id = placement.id.clone();
     let (start, length) = clip_extent(source);
@@ -1520,8 +1559,8 @@ fn clip(
             MouseButton::Left,
             cx.listener({
                 let id = id.clone();
-                move |root, _, _, cx| {
-                    if root.select_project_clip(&id) {
+                move |root, event: &gpui::MouseDownEvent, _, cx| {
+                    if root.select_project_clip_with_modifiers(&id, event.modifiers) {
                         cx.notify();
                     }
                 }
@@ -1529,9 +1568,17 @@ fn clip(
         )
         .on_click(cx.listener({
             let id = id.clone();
-            move |root, _, _, cx| {
-                if root.select_project_clip(&id) {
-                    cx.notify();
+            move |root, event: &gpui::ClickEvent, _, cx| match event {
+                gpui::ClickEvent::Mouse(event) => {
+                    let modifiers = event.down.modifiers;
+                    if modifiers.shift || modifiers.control || modifiers.secondary() {
+                        cx.stop_propagation();
+                    }
+                }
+                gpui::ClickEvent::Keyboard(_) => {
+                    if root.select_project_clip(&id) {
+                        cx.notify();
+                    }
                 }
             }
         }))
@@ -1829,7 +1876,11 @@ fn status_line(state: &ProjectTimelineState) -> gpui::Div {
         .truncate()
         .m3_type(typography::BODY_SMALL)
         .text_color(color(state.scheme.on_surface_variant))
-        .child(text)
+        .child(if state.selection.len() > 1 {
+            format!("{} clips selected", state.selection.len())
+        } else {
+            text
+        })
 }
 
 #[cfg(test)]
@@ -1884,6 +1935,7 @@ mod tests {
                 );
                 let focus = self.focus.clone();
                 div()
+                    .size_full()
                     .track_focus(&focus)
                     .child(project_timeline(&state.timeline, &seek, window, cx))
                     .on_key_down(cx.listener(move |root, event, window, cx| {
@@ -1948,6 +2000,120 @@ mod tests {
         assert!(root.read_with(cx, |root, _| root.preview_ui.preview_axis_time.is_some()));
         cx.simulate_mouse_move(point(px(-10.0), px(-10.0)), None, Modifiers::default());
         assert!(root.read_with(cx, |root, _| root.preview_ui.preview_axis_time.is_none()));
+    }
+
+    #[test]
+    fn modifier_clicks_and_ctrl_a_select_timeline_clips() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            window.activate_window();
+            let root = cx.new(|_| {
+                let mut root = crate::app::project::tests::project();
+                root.active_view = ActiveView::Workspace;
+                for offset in [0, 10_000, 20_000, 30_000] {
+                    assert!(root.add_library_clip_on_track("source", offset, 0));
+                }
+                root.preview_ui.playback =
+                    preview_playback_state(PreviewMediaKind::Video, 40.0, None, None);
+                root.preview_ui.project_timeline_view = Some(TimelineView::fit(40.0));
+                root
+            });
+            TimelineTestView {
+                root,
+                focus: cx.focus_handle(),
+            }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = root.read_with(cx, |root, _| root.preview_ui.timeline_track_bounds.unwrap());
+        let y = lane_center(cx, "project-lane-V1");
+        let at = |fraction| point(bounds.left() + bounds.size.width * fraction, y);
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        let count = |cx: &gpui::VisualTestContext| {
+            root.read_with(cx, |root, _| root.selected_project_clip_ids().len())
+        };
+        cx.simulate_click(at(0.125), Modifiers::default());
+        cx.simulate_click(at(0.625), shift);
+        assert_eq!(count(cx), 3);
+        cx.simulate_click(at(0.375), ctrl);
+        assert_eq!(count(cx), 2);
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(count(cx), 4);
+        cx.simulate_click(at(0.875), Modifiers::default());
+        assert_eq!(count(cx), 1);
+    }
+
+    #[test]
+    fn dragging_from_empty_timeline_space_selects_clips_across_lanes() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let root = cx.new(|_| {
+                let mut root = crate::app::project::tests::project();
+                assert!(root.add_project_track(TrackKind::Video));
+                for (offset, track) in [(0, 0), (0, 2), (20_000, 0)] {
+                    assert!(root.add_library_clip_on_track("source", offset, track));
+                }
+                root.preview_ui.playback =
+                    preview_playback_state(PreviewMediaKind::Video, 30.0, None, None);
+                root.preview_ui.project_timeline_view = Some(TimelineView::fit(30.0));
+                root
+            });
+            TimelineTestView {
+                root,
+                focus: cx.focus_handle(),
+            }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = root.read_with(cx, |root, _| root.preview_ui.timeline_track_bounds.unwrap());
+        let lower = lane_center(cx, "project-lane-V1");
+        let upper = lane_center(cx, "project-lane-V2");
+        // Start in the gap after the first two clips and drag backwards across both lanes.
+        let start = point(bounds.left() + bounds.size.width * 0.5, lower);
+        let end = point(bounds.left() + bounds.size.width * 0.15, upper);
+        drag(cx, start, end);
+        root.read_with(cx, |root, _| {
+            let ids = root.selected_project_clip_ids();
+            assert_eq!(ids.len(), 2);
+            assert!(ids.contains(&root.project.clips[0].id));
+            assert!(ids.contains(&root.project.clips[1].id));
+            assert!(root.preview_ui.timeline_marquee.is_none());
+            assert!(root.preview_ui.playback.current_time().abs() < f64::EPSILON);
+        });
+
+        root.update(cx, |root, _| {
+            let third = root.project.clips[2].id.clone();
+            assert!(root.select_project_clip(&third));
+        });
+        let below_tracks = lane_center(cx, "project-lane-A1") + px(36.0);
+        drag(cx, point(start.x, below_tracks), end);
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.selected_project_clip_ids().len(), 2);
+            assert!(root.preview_ui.timeline_marquee.is_none());
+        });
+
+        cx.simulate_click(point(start.x, below_tracks), Modifiers::default());
+        root.read_with(cx, |root, _| {
+            assert_eq!(
+                root.selected_project_clip_ids(),
+                [root.project.clips[1].id.clone()].into()
+            );
+            assert!(root.preview_ui.playback.current_time().abs() < f64::EPSILON);
+        });
+
+        drag(cx, start, end);
+        cx.simulate_click(start, Modifiers::default());
+        root.read_with(cx, |root, _| {
+            assert!(root.selected_project_clip_ids().is_empty());
+            assert!((root.preview_ui.playback.current_time() - 15.0).abs() < 0.01);
+        });
     }
 
     #[test]
@@ -2650,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn ruler_selects_first_available_video_at_playhead_and_lane_clicks_override_it() {
+    fn clicks_select_the_clip_in_the_lane_or_under_the_playhead() {
         let mut app = TestAppContext::single();
         let (view, cx) = app.add_window_view(|_, cx| {
             let root = cx.new(|_| {
@@ -2680,22 +2846,21 @@ mod tests {
         let lower = lane_center(cx, "project-lane-V1");
         let upper = lane_center(cx, "project-lane-V2");
         let empty = lane_center(cx, "project-lane-V3");
-        // Selecting a different lane is explicit; the next ruler click selects the
-        // top video clip again. At the shared boundary, select the incoming clip.
+        // A lane click chooses the clip under the pointer, falling back to the
+        // highest visible clip at the new playhead position when the lane is empty.
         for (time, y, selected) in [
-            (2.0, bounds.center().y, 1),
-            (2.0, lower, 0),
-            (2.0, bounds.center().y, 1),
-            (10.0, bounds.center().y, 2),
-            (3.0, lower, 0),
-            (3.0, upper, 1),
-            // Gaps and empty lanes fall back to the highest video clip at that time.
-            (12.0, lower, 2),
-            (20.0, upper, 3),
-            (12.0, empty, 2),
-            (20.0, bounds.center().y, 3),
-            (25.0, bounds.center().y, 3),
-            (3.0, bounds.center().y, 1),
+            (2.0, bounds.center().y, Some(1)),
+            (2.0, lower, Some(0)),
+            (2.0, bounds.center().y, Some(1)),
+            (10.0, bounds.center().y, Some(2)),
+            (3.0, lower, Some(0)),
+            (3.0, upper, Some(1)),
+            (12.0, lower, Some(2)),
+            (20.0, upper, Some(3)),
+            (12.0, empty, Some(2)),
+            (20.0, bounds.center().y, Some(3)),
+            (25.0, bounds.center().y, Some(3)),
+            (3.0, bounds.center().y, Some(1)),
         ] {
             cx.simulate_click(
                 point(bounds.left() + bounds.size.width * (time / 30.0), y),
@@ -2704,7 +2869,7 @@ mod tests {
             root.read_with(cx, |root, _| {
                 assert_eq!(
                     root.file_queue.selected_file_id(),
-                    Some(root.project.clips[selected].id.as_str()),
+                    selected.map(|index| root.project.clips[index].id.as_str()),
                     "selection at {time}s"
                 );
                 assert!((root.preview_ui.playback.current_time() - f64::from(time)).abs() < 0.01);

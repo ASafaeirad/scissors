@@ -75,7 +75,12 @@ pub(super) struct TimelineEditor<'a> {
 }
 
 impl ScissorsRoot {
-    pub(super) const fn timeline_editor(&mut self) -> TimelineEditor<'_> {
+    pub(super) fn timeline_editor(&mut self) -> TimelineEditor<'_> {
+        self.flush_clip_settings();
+        self.timeline_editor_for_settings()
+    }
+
+    pub(super) const fn timeline_editor_for_settings(&mut self) -> TimelineEditor<'_> {
         TimelineEditor {
             clips: &mut self.project.clips,
             tracks: &mut self.project.tracks,
@@ -314,19 +319,41 @@ impl TimelineEditor<'_> {
         id: &str,
         update: impl FnOnce(&mut ConversionConfig) -> bool,
     ) -> bool {
-        if self.is_processing || self.project_clip_locked(id) {
+        self.settings_batch([(
+            id,
+            |config: &mut ConversionConfig, _: Option<&SourceMetadata>| update(config),
+        )])
+    }
+
+    pub(super) fn settings_batch(
+        &mut self,
+        updates: impl IntoIterator<
+            Item = (
+                impl AsRef<str>,
+                impl FnOnce(&mut ConversionConfig, Option<&SourceMetadata>) -> bool,
+            ),
+        >,
+    ) -> bool {
+        if self.is_processing {
             return false;
         }
         let before = self.snapshot();
-        let Some(file) = self.file_queue.file_by_id_mut(id) else {
-            return false;
-        };
-        let original = file.config.clone();
-        if !update(&mut file.config) {
-            file.config = original;
-            return false;
+        let mut changed = false;
+        for (id, update) in updates {
+            let id = id.as_ref();
+            if self.project_clip_locked(id) {
+                continue;
+            }
+            let metadata = self.source_metadata.metadata_for(id);
+            if let Some(file) = self.file_queue.file_by_id_mut(id) {
+                let mut config = file.config.clone();
+                if update(&mut config, metadata) && config != file.config {
+                    file.config = config;
+                    changed = true;
+                }
+            }
         }
-        if file.config == original {
+        if !changed {
             return false;
         }
         if self.reconcile() {
