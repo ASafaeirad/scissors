@@ -23,6 +23,84 @@ pub(super) struct GestureTime {
     pub(super) snap_tolerance: f64,
 }
 
+/// The source media available on either side of an adjoining pair.
+#[derive(Clone)]
+pub(super) struct RollBoundary {
+    left: RollSource,
+    right: RollSource,
+    pub(super) seam: f64,
+}
+
+#[derive(Clone)]
+struct RollSource {
+    source: TimelineSource,
+    trim_start: f64,
+    trim_end: f64,
+    available: f64,
+    full: TimelineSource,
+}
+
+impl RollSource {
+    fn new(source: &TimelineSource) -> Self {
+        let duration = Duration::from_millis(source.duration_millis).as_secs_f64();
+        let mut full = source.clone();
+        full.offset_millis = 0;
+        full.config.start_time = None;
+        full.config.end_time = Some(format_time(duration));
+        let ranges = scissors_core::cuts::output_cut_ranges(&full.config);
+        let retained = |time: f64| {
+            let removed: f64 = ranges
+                .iter()
+                .map(|cut| (time - cut.start).clamp(0.0, cut.duration()))
+                .sum();
+            (time - removed) / source.speed
+        };
+        let trim =
+            |bound: Option<&str>, fallback| retained(bound.map_or(fallback, parse_time_to_seconds));
+        Self {
+            source: source.clone(),
+            trim_start: trim(source.config.start_time.as_deref(), 0.0),
+            trim_end: trim(source.config.end_time.as_deref(), duration),
+            available: retained(duration),
+            full,
+        }
+    }
+
+    fn source_bound(&self, retained_time: f64) -> String {
+        format_time(
+            scissors_core::clip_time::source_time(&self.full, retained_time)
+                .min(Duration::from_millis(self.full.duration_millis).as_secs_f64()),
+        )
+    }
+}
+
+impl RollBoundary {
+    pub(super) fn new(left: &TimelineSource, right: &TimelineSource) -> Option<Self> {
+        let left_length = scissors_core::clip_time::duration_millis(left);
+        if left_length == 0 || left.offset_millis.saturating_add(left_length) != right.offset_millis
+        {
+            return None;
+        }
+        let boundary = Self {
+            left: RollSource::new(left),
+            right: RollSource::new(right),
+            seam: Duration::from_millis(right.offset_millis).as_secs_f64(),
+        };
+        let (min, max) = boundary.delta_range();
+        (min <= -0.001 || max >= 0.001).then_some(boundary)
+    }
+
+    fn delta_range(&self) -> (f64, f64) {
+        let left_length = self.left.trim_end - self.left.trim_start;
+        let right_length = self.right.trim_end - self.right.trim_start;
+        let min = -(left_length - 0.05).max(0.0).min(self.right.trim_start);
+        let max = (right_length - 0.05)
+            .max(0.0)
+            .min((self.left.available - self.left.trim_end).max(0.0));
+        (min, max)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum TimelineEdit<'a> {
     Insert {
@@ -45,6 +123,12 @@ pub(super) enum TimelineEdit<'a> {
         time: f64,
         initial_start: f64,
         initial_offset: u64,
+    },
+    Roll {
+        left: &'a str,
+        right: &'a str,
+        boundary: &'a RollBoundary,
+        time: f64,
     },
     Speed {
         id: &'a str,
@@ -118,7 +202,7 @@ impl TimelineEditor<'_> {
     ) -> bool {
         let start = time.seconds;
         let shift =
-            self.gesture_snap_shift(id, &[start, start + initial_length], time.snap_tolerance);
+            self.gesture_snap_shift(&[id], &[start, start + initial_length], time.snap_tolerance);
         let offset = crate::numeric::rounded_f64_to_u64((start + shift).max(0.0) * 1000.0);
         self.gesture(gesture, TimelineEdit::Move { id, offset })
     }
@@ -132,7 +216,7 @@ impl TimelineEditor<'_> {
         initial_start: f64,
         initial_offset: u64,
     ) -> bool {
-        let shift = self.gesture_snap_shift(id, &[time.seconds], time.snap_tolerance);
+        let shift = self.gesture_snap_shift(&[id], &[time.seconds], time.snap_tolerance);
         self.gesture(
             gesture,
             TimelineEdit::Trim {
@@ -145,19 +229,39 @@ impl TimelineEditor<'_> {
         )
     }
 
-    fn gesture_snap_shift(&self, id: &str, edges: &[f64], tolerance: f64) -> f64 {
+    pub(super) fn roll_gesture(
+        &mut self,
+        gesture: &EditGesture,
+        left: &str,
+        right: &str,
+        boundary: &RollBoundary,
+        time: GestureTime,
+    ) -> bool {
+        let shift = self.gesture_snap_shift(&[left, right], &[time.seconds], time.snap_tolerance);
+        self.gesture(
+            gesture,
+            TimelineEdit::Roll {
+                left,
+                right,
+                boundary,
+                time: time.seconds + shift,
+            },
+        )
+    }
+
+    fn gesture_snap_shift(&self, ids: &[&str], edges: &[f64], tolerance: f64) -> f64 {
         let primary = self.tracks.primary();
         if !self.snap
             || !self
                 .clips
                 .iter()
-                .any(|clip| clip.id == id && clip.track == primary)
+                .any(|clip| ids.contains(&clip.id.as_str()) && clip.track == primary)
         {
             return 0.0;
         }
         let mut targets = vec![0.0, self.playhead];
         for (clip, source) in self.project_timeline_clips() {
-            if clip.id != id && clip.track == primary {
+            if !ids.contains(&clip.id.as_str()) && clip.track == primary {
                 let (start, length) = clip_extent(&source);
                 targets.extend([start, start + length]);
             }
@@ -188,6 +292,12 @@ impl TimelineEditor<'_> {
                 initial_start,
                 initial_offset,
             } => self.trim_project_clip(id, leading, time, initial_start, initial_offset),
+            TimelineEdit::Roll {
+                left,
+                right,
+                boundary,
+                time,
+            } => self.roll_project_boundary(left, right, boundary, time),
             TimelineEdit::Speed { id, speed } => self.set_project_clip_speed(id, speed),
             TimelineEdit::MoveToTrack { id, track } => self.move_project_clip_to_track(id, track),
             TimelineEdit::AddTrack(kind) => self.add_project_track(kind),
@@ -638,6 +748,75 @@ impl TimelineEditor<'_> {
         true
     }
 
+    fn roll_project_boundary(
+        &mut self,
+        left: &str,
+        right: &str,
+        boundary: &RollBoundary,
+        time: f64,
+    ) -> bool {
+        if !time.is_finite() || self.project_clip_locked(left) || self.project_clip_locked(right) {
+            return false;
+        }
+        let Some(right_index) = self.clips.iter().position(|clip| clip.id == right) else {
+            return false;
+        };
+        if !self
+            .clips
+            .iter()
+            .any(|clip| clip.id == left && clip.track == self.clips[right_index].track)
+        {
+            return false;
+        }
+        let (Some(left_file), Some(right_file)) = (
+            self.file_queue.file_by_id(left),
+            self.file_queue.file_by_id(right),
+        ) else {
+            return false;
+        };
+        let (min, max) = boundary.delta_range();
+        let delta = (time - boundary.seam).clamp(min, max);
+        let mut left_source = boundary.left.source.clone();
+        let moved = delta.abs() >= 0.0005;
+        if moved {
+            left_source.config.end_time =
+                Some(boundary.left.source_bound(boundary.left.trim_end + delta));
+        }
+        let offset = left_source
+            .offset_millis
+            .saturating_add(scissors_core::clip_time::duration_millis(&left_source));
+        let right_start = if moved {
+            let actual_delta = Duration::from_millis(offset).as_secs_f64() - boundary.seam;
+            Some(
+                boundary
+                    .right
+                    .source_bound(boundary.right.trim_start + actual_delta.clamp(min, max)),
+            )
+        } else {
+            // Recover the original trim, including unset bounds, at the original seam.
+            boundary.right.source.config.start_time.clone()
+        };
+        let left_end = left_source.config.end_time;
+        if left_file.config.end_time == left_end
+            && right_file.config.start_time == right_start
+            && self.clips[right_index].offset_millis == offset
+        {
+            return false;
+        }
+        self.file_queue
+            .file_by_id_mut(left)
+            .unwrap()
+            .config
+            .end_time = left_end;
+        self.file_queue
+            .file_by_id_mut(right)
+            .unwrap()
+            .config
+            .start_time = right_start;
+        self.clips.placement_mut(right_index).offset_millis = offset;
+        true
+    }
+
     fn set_project_clip_speed(&mut self, id: &str, speed: f64) -> bool {
         if self.is_processing
             || self.project_clip_locked(id)
@@ -891,16 +1070,25 @@ mod tests {
         root.preview_ui.timeline_snap = true;
         let editor = root.timeline_editor();
 
-        assert!((editor.gesture_snap_shift(&primary, &[0.25], 0.5) + 0.25).abs() < f64::EPSILON);
-        assert!((editor.gesture_snap_shift(&primary, &[19.75], 0.5) - 0.25).abs() < f64::EPSILON);
-        assert!((editor.gesture_snap_shift(&primary, &[30.25], 0.5) + 0.25).abs() < f64::EPSILON);
+        assert!((editor.gesture_snap_shift(&[&primary], &[0.25], 0.5) + 0.25).abs() < f64::EPSILON);
+        assert!(
+            (editor.gesture_snap_shift(&[&primary], &[19.75], 0.5) - 0.25).abs() < f64::EPSILON
+        );
+        assert!(
+            (editor.gesture_snap_shift(&[&primary], &[30.25], 0.5) + 0.25).abs() < f64::EPSILON
+        );
         assert!(
             editor
-                .gesture_snap_shift(&primary, &[3.25, 50.25], 0.5)
+                .gesture_snap_shift(&[&primary], &[3.25, 50.25], 0.5)
                 .abs()
                 < f64::EPSILON
         );
-        assert!(editor.gesture_snap_shift(&secondary, &[20.25], 0.5).abs() < f64::EPSILON);
+        assert!(
+            editor
+                .gesture_snap_shift(&[&secondary], &[20.25], 0.5)
+                .abs()
+                < f64::EPSILON
+        );
     }
 
     #[test]
