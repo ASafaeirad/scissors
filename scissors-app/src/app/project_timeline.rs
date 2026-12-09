@@ -6,7 +6,7 @@ use super::m3::{self, M3Text};
 use super::project::ClipPlacement;
 use super::project_playhead::PlayheadChange;
 use super::project_tracks::{TrackKind, TrackToggle, Tracks};
-use super::timeline_edit::{EditGesture, GestureTime, TimelineEdit, clip_extent};
+use super::timeline_edit::{EditGesture, GestureTime, RollBoundary, TimelineEdit, clip_extent};
 use super::*;
 use crate::material::{self, Symbol, shape, typography};
 use scissors_core::types::TimelineSource;
@@ -332,24 +332,36 @@ impl ScissorsRoot {
         position: Point<Pixels>,
         bounds: Bounds<Pixels>,
     ) -> bool {
-        let width = f64::from(bounds.size.width.as_f32());
-        if width <= 0.0 {
+        let Some(time) = drag.pointer.time(position, bounds) else {
             return false;
-        }
-        let seconds = drag
-            .view
-            .time(f64::from((position.x - bounds.origin.x).as_f32()) / width);
-        self.preview_ui.project_timeline_view = Some(drag.view);
+        };
+        self.preview_ui.project_timeline_view = Some(drag.pointer.view);
         self.timeline_editor().trim_gesture(
             &drag.gesture,
             &drag.id,
             drag.start,
-            GestureTime {
-                seconds,
-                snap_tolerance: f64::from(SNAP_DISTANCE) * drag.view.span / width,
-            },
+            time,
             drag.initial_start,
             drag.initial_offset,
+        )
+    }
+
+    fn drag_project_roll(
+        &mut self,
+        drag: &ClipRollDrag,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+    ) -> bool {
+        let Some(time) = drag.pointer.time(position, bounds) else {
+            return false;
+        };
+        self.preview_ui.project_timeline_view = Some(drag.pointer.view);
+        self.timeline_editor().roll_gesture(
+            &drag.gesture,
+            &drag.left,
+            &drag.right,
+            &drag.boundary,
+            time,
         )
     }
 
@@ -490,13 +502,52 @@ struct ClipDrag {
     gesture: EditGesture,
 }
 
+/// Keep the initial pointer-to-edge distance throughout the resize.
+#[derive(Clone)]
+struct TrimPointer {
+    down_x: Rc<Cell<Pixels>>,
+    edge: f64,
+    view: TimelineView,
+}
+
+impl TrimPointer {
+    fn new(id: &str, edge: f64, view: TimelineView, window: &mut Window, cx: &mut App) -> Self {
+        let down_x = window.use_keyed_state(format!("{id}-down-x"), cx, |_, _| {
+            Rc::new(Cell::new(px(0.0)))
+        });
+        Self {
+            down_x: Rc::clone(down_x.read(cx)),
+            edge,
+            view,
+        }
+    }
+
+    fn time(&self, position: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<GestureTime> {
+        let width = f64::from(bounds.size.width.as_f32());
+        let delta = f64::from((position.x - self.down_x.get()).as_f32());
+        (width > 0.0).then(|| GestureTime {
+            seconds: (delta / width).mul_add(self.view.span, self.edge),
+            snap_tolerance: f64::from(SNAP_DISTANCE) * self.view.span / width,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct ClipTrimDrag {
     id: String,
     start: bool,
     initial_start: f64,
     initial_offset: u64,
-    view: TimelineView,
+    pointer: TrimPointer,
+    gesture: EditGesture,
+}
+
+#[derive(Clone)]
+struct ClipRollDrag {
+    left: String,
+    right: String,
+    boundary: Rc<RollBoundary>,
+    pointer: TrimPointer,
     gesture: EditGesture,
 }
 
@@ -619,7 +670,10 @@ const VIDEO_CLIP_HEADER_HEIGHT: f32 = 2.0 * CLIP_CORNER_RADIUS;
 const VIDEO_WAVEFORM_HEIGHT: f32 = 32.0;
 /// Audio clips fill the space under their header with the waveform.
 const AUDIO_WAVEFORM_HEIGHT: f32 = AUDIO_LANE_HEIGHT - CLIP_HEADER_HEIGHT - 2.0 * CLIP_INSET;
-const TRIM_HANDLE_WIDTH: f32 = 8.0;
+const TRIM_HANDLE_WIDTH: f32 = 12.0;
+const TRIM_RAIL_WIDTH: f32 = 5.0;
+const ROLL_HANDLE_WIDTH: f32 = 6.0;
+const TRIM_RAIL_INSET: f32 = ROLL_HANDLE_WIDTH / (2.0 * TRIM_HANDLE_WIDTH);
 /// Room beside the scrollbar for each scroll arrow. The ruler and lanes leave the same room
 /// on their right, so all three share their left edge and width.
 const SCROLL_ARROW_WIDTH: f32 = 20.0;
@@ -1326,6 +1380,14 @@ fn lanes(
                 }
             }),
         )
+        .on_drag_move(
+            cx.listener(|root, event: &DragMoveEvent<ClipRollDrag>, _, cx| {
+                let drag = event.drag(cx).clone();
+                if root.drag_project_roll(&drag, event.event.position, event.bounds) {
+                    cx.notify();
+                }
+            }),
+        )
         .children(
             order
                 .iter()
@@ -1350,6 +1412,10 @@ fn lanes(
         ))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "The lane lays out clip hit targets, tracks their bounds, and handles drops."
+)]
 fn lane(
     state: &ProjectTimelineState,
     index: usize,
@@ -1362,7 +1428,7 @@ fn lane(
     let label = state.tracks.label(index);
     let highlight = scheme.surface_container_high;
     let enabled = state.enabled && !track.locked;
-    let clips: Vec<_> = state
+    let mut clips: Vec<_> = state
         .clips
         .iter()
         .filter(|(placement, _)| placement.track == index)
@@ -1371,6 +1437,24 @@ fn lane(
             Some((placement, source, file))
         })
         .collect();
+    clips.sort_by_key(|(placement, _, _)| placement.offset_millis);
+    let seams: Vec<_> = clips
+        .iter()
+        .zip(clips.iter().skip(1))
+        .filter(|_| enabled)
+        .filter_map(|((left, left_source, _), (right, right_source, _))| {
+            let boundary = RollBoundary::new(left_source, right_source)?;
+            Some(roll_handle(state, left, right, boundary, window, cx))
+        })
+        .collect();
+    // GPUI tests later siblings first. An active clip's grip wins even when
+    // the minimum rendered clip width overlaps its neighbor.
+    clips.sort_by_key(|(placement, _, _)| {
+        (
+            state.selected.as_deref() == Some(placement.id.as_str()),
+            state.selection.contains(&placement.id),
+        )
+    });
     let ids: Vec<_> = clips
         .iter()
         .map(|(placement, _, _)| placement.id.clone())
@@ -1442,6 +1526,7 @@ fn lane(
                 .into_iter()
                 .map(|(placement, source, file)| clip(state, placement, source, file, window, cx)),
         )
+        .children(seams)
 }
 
 #[expect(
@@ -1453,7 +1538,7 @@ fn clip(
     placement: &ClipPlacement,
     source: &TimelineSource,
     file: &FileItem,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
     let scheme = &state.scheme;
@@ -1474,6 +1559,16 @@ fn clip(
         SourceKind::Video | SourceKind::Image => {
             (scheme.primary_container, scheme.on_primary_container)
         }
+    };
+    let rail_color = if selected {
+        color(scheme.outline)
+    } else {
+        let lighter = if scheme.is_dark() {
+            on_container
+        } else {
+            scheme.surface_container_lowest
+        };
+        mix_color(container, lighter, 0.30)
     };
     let symbol = match placement.kind {
         SourceKind::Audio => Symbol::MusicNote,
@@ -1698,34 +1793,116 @@ fn clip(
                         .border_color(color(scheme.outline_variant))
                 }),
         )
-        .children([true, false].into_iter().map(|leading| {
-            div()
-                .id(format!("project-trim-{id}-{leading}"))
-                .absolute()
+        .when(enabled, |clip| {
+            clip.children([true, false].into_iter().map(|leading| {
+                let handle_id = format!("project-trim-{id}-{leading}");
+                let edge = if leading { start } else { start + length };
+                let pointer = TrimPointer::new(&handle_id, edge, view, window, cx);
+                trim_handle(
+                    &handle_id,
+                    if leading {
+                        "Trim clip start"
+                    } else {
+                        "Trim clip end"
+                    },
+                    &pointer,
+                )
                 .top_0()
                 .bottom_0()
                 .w(theme::ui_rem(TRIM_HANDLE_WIDTH))
+                .max_w(relative(0.5))
                 .when(leading, gpui::Styled::left_0)
                 .when(!leading, gpui::Styled::right_0)
-                .on_click(|_, _, cx| cx.stop_propagation())
-                .when(enabled, |handle| {
-                    handle.cursor_ew_resize().on_drag(
-                        ClipTrimDrag {
-                            id: id.clone(),
-                            start: leading,
-                            view,
-                            initial_offset: placement.offset_millis,
-                            initial_start: file
-                                .config
-                                .start_time
-                                .as_deref()
-                                .map_or(0.0, parse_time_to_seconds),
-                            gesture: EditGesture::default(),
-                        },
-                        |_, _, _, cx| cx.new(|_| MediaDragPreview),
-                    )
-                })
-        }))
+                .child(
+                    trim_rail(&handle_id, scheme, Some(rail_color))
+                        .max_w(relative(1.0 - TRIM_RAIL_INSET))
+                        .when(leading, |rail| rail.left(relative(TRIM_RAIL_INSET)))
+                        .when(!leading, |rail| rail.right(relative(TRIM_RAIL_INSET))),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener({
+                        let id = id.clone();
+                        move |root, event: &MouseDownEvent, _, cx| {
+                            if root.select_project_clip_with_modifiers(&id, event.modifiers) {
+                                cx.notify();
+                            }
+                        }
+                    }),
+                )
+                .on_drag(
+                    ClipTrimDrag {
+                        id: id.clone(),
+                        start: leading,
+                        pointer,
+                        initial_offset: placement.offset_millis,
+                        initial_start: trim_start,
+                        gesture: EditGesture::default(),
+                    },
+                    |_, _, _, cx| cx.new(|_| MediaDragPreview),
+                )
+            }))
+        })
+}
+
+fn trim_handle(id: &str, label: &'static str, pointer: &TrimPointer) -> gpui::Stateful<gpui::Div> {
+    let down_x = Rc::clone(&pointer.down_x);
+    div()
+        .id(id.to_owned())
+        .group(id.to_owned())
+        .absolute()
+        .aria_label(label)
+        .block_mouse_except_scroll()
+        .cursor_ew_resize()
+        .on_mouse_down(MouseButton::Left, move |event, _, _| {
+            down_x.set(event.position.x);
+        })
+        .on_click(|_, _, cx| cx.stop_propagation())
+}
+
+fn trim_rail(group: &str, scheme: &material::ColorScheme, idle_color: Option<Rgba>) -> gpui::Div {
+    let highlight = color(scheme.primary);
+    div()
+        .absolute()
+        .top(theme::ui_rem(4.0))
+        .bottom(theme::ui_rem(4.0))
+        .w(theme::ui_rem(TRIM_RAIL_WIDTH))
+        .rounded(theme::ui_rem(shape::CORNER_FULL))
+        .when_some(idle_color, gpui::Styled::bg)
+        .group_hover(group.to_owned(), move |style| style.bg(highlight))
+}
+
+fn roll_handle(
+    state: &ProjectTimelineState,
+    left: &ClipPlacement,
+    right: &ClipPlacement,
+    boundary: RollBoundary,
+    window: &mut Window,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = format!("project-roll-{}-{}", left.id, right.id);
+    let pointer = TrimPointer::new(&id, boundary.seam, state.view, window, cx);
+    let scheme = &state.scheme;
+    trim_handle(&id, "Resize both adjacent clips", &pointer)
+        .left(relative(state.view.fraction(boundary.seam)))
+        .ml(theme::ui_rem(-ROLL_HANDLE_WIDTH / 2.0))
+        .top(theme::ui_rem(CLIP_INSET))
+        .bottom(theme::ui_rem(CLIP_INSET))
+        .w(theme::ui_rem(ROLL_HANDLE_WIDTH))
+        .role(gpui::Role::Splitter)
+        // The highlight sits on the clip rails, outside the seam's hit target.
+        .child(trim_rail(&id, scheme, None).left(theme::ui_rem(-TRIM_RAIL_WIDTH)))
+        .child(trim_rail(&id, scheme, None).right(theme::ui_rem(-TRIM_RAIL_WIDTH)))
+        .on_drag(
+            ClipRollDrag {
+                left: left.id.clone(),
+                right: right.id.clone(),
+                boundary: Rc::new(boundary),
+                pointer,
+                gesture: EditGesture::default(),
+            },
+            |_, _, _, cx| cx.new(|_| MediaDragPreview),
+        )
 }
 
 /// A horizontal scrollbar over the project plus some room after it. The track lines up with
@@ -2929,7 +3106,7 @@ mod tests {
         });
         cx.update(|window, cx| window.draw(cx).clear());
         let start = point(bounds.left() + bounds.size.width * 0.375 - px(3.0), y);
-        let end = point(bounds.left() + bounds.size.width * 0.25, y);
+        let end = point(start.x - bounds.size.width * 0.125, y);
         drag(cx, start, end);
         root.read_with(cx, |root, _| {
             assert_eq!(root.file_queue.selected_file_id(), Some(id.as_str()));
@@ -2956,6 +3133,113 @@ mod tests {
             assert!(root.undo_timeline_edit());
             assert!(root.undo_timeline_edit());
             assert_eq!(root.project.clips[0].offset_millis, 0);
+        });
+    }
+
+    #[test]
+    fn active_clip_wins_when_minimum_width_trim_handles_overlap() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let root = cx.new(|_| {
+                let mut root = crate::app::project::tests::project();
+                assert!(root.add_library_clip_on_track("source", 0, 0));
+                let left = root.project.clips[0].id.clone();
+                assert!(root.timeline_editor().settings(&left, |config| {
+                    config.end_time = Some(format_time(0.06));
+                    true
+                }));
+                assert!(root.add_library_clip_on_track("source", 60, 0));
+                assert!(root.select_project_clip(&left));
+                root.preview_ui.project_timeline_view = Some(TimelineView::fit(60.0));
+                root
+            });
+            TimelineTestView {
+                root,
+                focus: cx.focus_handle(),
+            }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = root.read_with(cx, |root, _| root.preview_ui.timeline_track_bounds.unwrap());
+        let y = lane_center(cx, "project-lane-V1");
+        let start = point(bounds.left() + px(6.0), y);
+        drag(cx, start, point(start.x + bounds.size.width / 60.0, y));
+        root.read_with(cx, |root, _| {
+            let left = &root.project.clips[0].id;
+            let right = &root.project.clips[1].id;
+            assert_eq!(root.file_queue.selected_file_id(), Some(left.as_str()));
+            let end = root
+                .file_queue
+                .file_by_id(left)
+                .unwrap()
+                .config
+                .end_time
+                .as_deref();
+            assert!((end.map_or(0.0, parse_time_to_seconds) - 1.06).abs() < 0.002);
+            assert!(
+                root.file_queue
+                    .file_by_id(right)
+                    .unwrap()
+                    .config
+                    .start_time
+                    .is_none()
+            );
+        });
+    }
+
+    #[test]
+    fn dragging_the_shared_handle_rolls_both_clips_in_one_undo_step() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let root = cx.new(|_| {
+                let mut root = crate::app::project::tests::project();
+                assert!(root.add_library_clip_on_track("source", 0, 0));
+                let left = root.project.clips[0].id.clone();
+                assert!(root.timeline_editor().settings(&left, |config| {
+                    config.end_time = Some(format_time(5.0));
+                    true
+                }));
+                assert!(root.add_library_clip_on_track("source", 5_000, 0));
+                let right = root.project.clips[1].id.clone();
+                assert!(root.timeline_editor().settings(&right, |config| {
+                    config.start_time = Some(format_time(2.0));
+                    true
+                }));
+                root.preview_ui.project_timeline_view = Some(TimelineView::fit(20.0));
+                root
+            });
+            TimelineTestView {
+                root,
+                focus: cx.focus_handle(),
+            }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = root.read_with(cx, |root, _| root.preview_ui.timeline_track_bounds.unwrap());
+        let lane = cx.debug_bounds("project-lane-V1").unwrap();
+        let start = point(bounds.left() + bounds.size.width * 0.25, lane.center().y);
+        drag(
+            cx,
+            start,
+            point(start.x + bounds.size.width * 0.05, start.y),
+        );
+        root.update(cx, |root, _| {
+            let sources = root.project_sources();
+            assert_eq!(sources[1].offset_millis, 6_000);
+            assert_eq!(sources[0].config.end_time.as_deref(), Some("00:00:06.000"));
+            assert_eq!(
+                sources[1].config.start_time.as_deref(),
+                Some("00:00:03.000")
+            );
+            assert!((root.project_duration() - 13.0).abs() < f64::EPSILON);
+            assert!(root.undo_timeline_edit());
+            let sources = root.project_sources();
+            assert_eq!(sources[1].offset_millis, 5_000);
+            assert_eq!(sources[0].config.end_time.as_deref(), Some("00:00:05.000"));
+            assert_eq!(
+                sources[1].config.start_time.as_deref(),
+                Some("00:00:02.000")
+            );
         });
     }
 
