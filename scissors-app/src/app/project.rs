@@ -229,6 +229,13 @@ impl ScissorsRoot {
                 current: self.preview_ui.playback.current_time(),
                 enabled: !self.is_processing,
                 snap: self.preview_ui.timeline_snap,
+                smart_guides: self.preview_ui.timeline_smart_guides,
+                // A drag can end outside the timeline, so only an active one shows guides.
+                guides: if cx.has_active_drag() {
+                    self.preview_ui.timeline_guides.clone()
+                } else {
+                    Vec::new()
+                },
                 preview_axis_enabled: self.preview_ui.preview_axis_enabled,
                 preview_axis_time: self.preview_ui.preview_axis_time,
                 can_undo: self.project.history.can_undo(),
@@ -497,8 +504,9 @@ pub(in crate::app) mod tests {
     pub(in crate::app) fn project() -> ScissorsRoot {
         let mut root = ScissorsRoot::new();
         root.project.enabled = true;
-        // Most edit tests exercise free placement; primary snapping tests opt in.
+        // Most edit tests exercise free placement; gap closing and smart guide tests opt in.
         root.preview_ui.timeline_snap = false;
+        root.preview_ui.timeline_smart_guides = false;
         root.project
             .library
             .add_file(FileItem::from_path("source", "/tmp/example.mp4", 1));
