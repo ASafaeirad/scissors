@@ -39,7 +39,7 @@ impl ScissorsRoot {
             && !modifiers.platform
             && !modifiers.function
             && !text_input_has_focus(window);
-        let toggle_shortcut = matches!(key, "s" | "p")
+        let toggle_shortcut = matches!(key, "s" | "g" | "p")
             && self.project.enabled
             && !self.is_processing
             && !text_input_has_focus(window);
@@ -83,6 +83,10 @@ impl ScissorsRoot {
             }
             "s" if toggle_shortcut => {
                 self.toggle_timeline_snap();
+                true
+            }
+            "g" if toggle_shortcut => {
+                self.toggle_timeline_smart_guides();
                 true
             }
             "p" if toggle_shortcut => {
@@ -301,18 +305,24 @@ mod tests {
         let (root, cx) = preview_window(&mut app);
         root.update(cx, |root, _| root.project.enabled = true);
         focus(&root, PREVIEW_SEEK_FOCUS_ID, cx);
-        cx.simulate_keystrokes("s p");
-        assert!(root.read_with(cx, |root, _| !root.preview_ui.timeline_snap
-            && root.preview_ui.preview_axis_enabled));
+        let toggles = |root: &Entity<ScissorsRoot>, cx: &mut gpui::VisualTestContext| {
+            root.read_with(cx, |root, _| {
+                (
+                    root.preview_ui.timeline_snap,
+                    root.preview_ui.timeline_smart_guides,
+                    root.preview_ui.preview_axis_enabled,
+                )
+            })
+        };
+        cx.simulate_keystrokes("s g p");
+        assert_eq!(toggles(&root, cx), (false, false, true));
         focus(&root, "text-field", cx);
-        cx.simulate_keystrokes("s p");
+        cx.simulate_keystrokes("s g p");
         focus(&root, "other-control", cx);
-        cx.simulate_keystrokes("ctrl-s ctrl-p");
-        assert!(root.read_with(cx, |root, _| !root.preview_ui.timeline_snap
-            && root.preview_ui.preview_axis_enabled));
-        cx.simulate_keystrokes("s p");
-        assert!(root.read_with(cx, |root, _| root.preview_ui.timeline_snap
-            && !root.preview_ui.preview_axis_enabled));
+        cx.simulate_keystrokes("ctrl-s ctrl-g ctrl-p");
+        assert_eq!(toggles(&root, cx), (false, false, true));
+        cx.simulate_keystrokes("s g p");
+        assert_eq!(toggles(&root, cx), (true, true, false));
     }
 
     #[test]

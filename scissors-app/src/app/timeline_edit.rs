@@ -144,6 +144,10 @@ pub(super) enum TimelineEdit<'a> {
     Reconcile,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Edits read independent processing, gap closing, smart guide, and export flags."
+)]
 pub(super) struct TimelineEditor<'a> {
     clips: &'a mut ProjectClips,
     tracks: &'a mut Tracks,
@@ -153,7 +157,9 @@ pub(super) struct TimelineEditor<'a> {
     sequence: &'a mut u64,
     library: &'a FileQueue,
     is_processing: bool,
+    /// The main track closes its gaps.
     snap: bool,
+    smart_guides: bool,
     playhead: f64,
     export_open: bool,
 }
@@ -175,6 +181,7 @@ impl ScissorsRoot {
             library: &self.project.library,
             is_processing: self.is_processing,
             snap: self.preview_ui.timeline_snap,
+            smart_guides: self.preview_ui.timeline_smart_guides,
             playhead: match self.preview_ui.preview_axis_time {
                 Some(time) => time,
                 None => self.preview_ui.playback.current_time(),
@@ -249,19 +256,15 @@ impl TimelineEditor<'_> {
         )
     }
 
+    /// With smart guides on, edges snap to the project start, the playhead, and the edges of
+    /// every other clip, on any track.
     fn gesture_snap_shift(&self, ids: &[&str], edges: &[f64], tolerance: f64) -> f64 {
-        let primary = self.tracks.primary();
-        if !self.snap
-            || !self
-                .clips
-                .iter()
-                .any(|clip| ids.contains(&clip.id.as_str()) && clip.track == primary)
-        {
+        if !self.smart_guides {
             return 0.0;
         }
         let mut targets = vec![0.0, self.playhead];
         for (clip, source) in self.project_timeline_clips() {
-            if !ids.contains(&clip.id.as_str()) && clip.track == primary {
+            if !ids.contains(&clip.id.as_str()) {
                 let (start, length) = clip_extent(&source);
                 targets.extend([start, start + length]);
             }
@@ -1019,6 +1022,48 @@ fn snap_shift(edges: &[f64], targets: &[f64], threshold: f64) -> f64 {
     best.unwrap_or(0.0)
 }
 
+/// Edges this close, in milliseconds, count as aligned. Trims round through source time, so
+/// a snapped retimed edge can land a millisecond off its target.
+const GUIDE_TOLERANCE_MILLIS: u64 = 1;
+
+/// Smart guides: the project times, in seconds and ascending, where a start or end edge of a
+/// clip in `ids` lines up with a start or end edge of a clip on another track.
+pub(super) fn smart_guides(clips: &[(ClipPlacement, TimelineSource)], ids: &[&str]) -> Vec<f64> {
+    let edges = |source: &TimelineSource| {
+        let start = source.offset_millis;
+        [
+            start,
+            start.saturating_add(scissors_core::project_timeline::clip_duration_millis(
+                source,
+            )),
+        ]
+    };
+    let mut guides: Vec<u64> = Vec::new();
+    for (edited, edited_source) in clips
+        .iter()
+        .filter(|(clip, _)| ids.contains(&clip.id.as_str()))
+    {
+        for (_, other_source) in clips
+            .iter()
+            .filter(|(clip, _)| clip.track != edited.track && !ids.contains(&clip.id.as_str()))
+        {
+            for edge in edges(edited_source) {
+                guides.extend(
+                    edges(other_source)
+                        .into_iter()
+                        .filter(|target| target.abs_diff(edge) <= GUIDE_TOLERANCE_MILLIS),
+                );
+            }
+        }
+    }
+    guides.sort_unstable();
+    guides.dedup_by(|next, kept| next.abs_diff(*kept) <= GUIDE_TOLERANCE_MILLIS);
+    guides
+        .into_iter()
+        .map(|millis| Duration::from_millis(millis).as_secs_f64())
+        .collect()
+}
+
 /// A clip's start and length in project seconds.
 pub(super) fn clip_extent(source: &TimelineSource) -> (f64, f64) {
     (
@@ -1060,35 +1105,180 @@ mod tests {
     }
 
     #[test]
-    fn gesture_snapping_uses_other_primary_clip_edges() {
+    fn gesture_snapping_uses_other_clip_edges_on_every_track() {
         let mut root = super::super::project::tests::project();
+        // Primary clips span 3–13 s and 20–30 s; the overlay clip spans 50–60 s.
         let primary = insert(&mut root, 3_000);
         insert(&mut root, 20_000);
         assert!(root.add_project_track(TrackKind::Video));
         assert!(root.add_library_clip_on_track("source", 50_000, 2));
         let secondary = root.project.clips.last().unwrap().id.clone();
-        root.preview_ui.timeline_snap = true;
-        let editor = root.timeline_editor();
+        root.preview_ui.timeline_smart_guides = true;
+        let shift = |root: &mut ScissorsRoot, id: &str, edges: &[f64]| {
+            root.timeline_editor().gesture_snap_shift(&[id], edges, 0.5)
+        };
+        let close = |actual: f64, expected: f64| (actual - expected).abs() < 1e-9;
 
-        assert!((editor.gesture_snap_shift(&[&primary], &[0.25], 0.5) + 0.25).abs() < f64::EPSILON);
+        assert!(close(shift(&mut root, &primary, &[0.25]), -0.25));
+        assert!(close(shift(&mut root, &primary, &[19.75]), 0.25));
+        assert!(close(shift(&mut root, &primary, &[30.25]), -0.25));
+        // A clip never snaps to its own edges, but does snap to other tracks.
+        assert!(close(shift(&mut root, &primary, &[3.25, 50.25]), -0.25));
+        assert!(close(shift(&mut root, &secondary, &[20.25]), -0.25));
+        assert!(close(shift(&mut root, &secondary, &[13.4]), -0.4));
+        assert!(close(shift(&mut root, &secondary, &[16.5]), 0.0));
+
+        root.preview_ui.timeline_smart_guides = false;
+        assert!(close(shift(&mut root, &secondary, &[20.25]), 0.0));
+    }
+
+    #[test]
+    fn overlay_moves_and_trims_snap_both_edges_to_other_tracks() {
+        let mut root = super::super::project::tests::project();
+        // Primary clips span 0–10 s and 10–20 s; overlays span 5–15 s and 15–25 s.
+        insert(&mut root, 0);
+        insert(&mut root, 10_000);
+        assert!(root.add_project_track(TrackKind::Video));
+        assert!(root.add_library_clip_on_track("source", 5_000, 2));
+        let early = root.project.clips.last().unwrap().id.clone();
+        assert!(root.add_library_clip_on_track("source", 15_000, 2));
+        let late = root.project.clips.last().unwrap().id.clone();
+        root.preview_ui.timeline_smart_guides = true;
+        let time = |seconds| GestureTime {
+            seconds,
+            snap_tolerance: 0.3,
+        };
+        let offset = |root: &ScissorsRoot, id: &str| {
+            root.project
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)
+                .unwrap()
+                .offset_millis
+        };
+        let guides =
+            |root: &ScissorsRoot, id: &str| smart_guides(&root.project_timeline_clips(), &[id]);
+
+        // Resizing an end edge snaps it to the primary seam at 10 s.
+        assert!(root.timeline_editor().trim_gesture(
+            &EditGesture::default(),
+            &early,
+            false,
+            time(10.2),
+            0.0,
+            5_000
+        ));
+        let config = &root.file_queue.file_by_id(&early).unwrap().config;
+        assert_eq!(config.end_time.as_deref(), Some(format_time(5.0).as_str()));
+        assert_eq!(guides(&root, &early), [10.0]);
+
+        // Resizing a start edge snaps it to the primary end at 20 s.
+        assert!(root.timeline_editor().trim_gesture(
+            &EditGesture::default(),
+            &late,
+            true,
+            time(19.8),
+            0.0,
+            15_000
+        ));
+        assert_eq!(offset(&root, &late), 20_000);
+        assert_eq!(guides(&root, &late), [20.0]);
+
+        // Moving the 5 s clip snaps whichever edge is closest.
+        assert!(root.timeline_editor().apply(TimelineEdit::Remove(&early)));
+        let gesture = EditGesture::default();
         assert!(
-            (editor.gesture_snap_shift(&[&primary], &[19.75], 0.5) - 0.25).abs() < f64::EPSILON
+            root.timeline_editor()
+                .move_gesture(&gesture, &late, time(4.8), 5.0)
         );
+        assert_eq!(offset(&root, &late), 5_000, "the end edge snaps to 10 s");
+        assert_eq!(guides(&root, &late), [10.0]);
         assert!(
-            (editor.gesture_snap_shift(&[&primary], &[30.25], 0.5) + 0.25).abs() < f64::EPSILON
+            root.timeline_editor()
+                .move_gesture(&gesture, &late, time(10.1), 5.0)
         );
+        assert_eq!(offset(&root, &late), 10_000, "the start edge snaps to 10 s");
+        assert_eq!(guides(&root, &late), [10.0]);
         assert!(
-            editor
-                .gesture_snap_shift(&[&primary], &[3.25, 50.25], 0.5)
-                .abs()
-                < f64::EPSILON
+            root.timeline_editor()
+                .move_gesture(&gesture, &late, time(30.0), 5.0)
         );
+        assert_eq!(offset(&root, &late), 30_000);
+        assert!(guides(&root, &late).is_empty());
+    }
+
+    #[test]
+    fn main_track_clips_snap_to_overlays_unless_snap_closes_their_gaps() {
+        let mut root = super::super::project::tests::project();
+        // The primary clip spans 0–10 s and the overlay 13–23 s.
+        let primary = insert(&mut root, 0);
+        assert!(root.add_project_track(TrackKind::Video));
+        assert!(root.add_library_clip_on_track("source", 13_000, 2));
+        root.preview_ui.timeline_smart_guides = true;
+        let time = |seconds| GestureTime {
+            seconds,
+            snap_tolerance: 0.3,
+        };
+        let gesture = EditGesture::default();
+
+        // With gaps kept, the main clip's start edge lands on the overlay's start.
         assert!(
-            editor
-                .gesture_snap_shift(&[&secondary], &[20.25], 0.5)
-                .abs()
-                < f64::EPSILON
+            root.timeline_editor()
+                .move_gesture(&gesture, &primary, time(12.8), 10.0)
         );
+        assert_eq!(root.project.clips[0].offset_millis, 13_000);
+        assert_eq!(
+            smart_guides(&root.project_timeline_clips(), &[&primary]),
+            [13.0, 23.0]
+        );
+        // Its start trim snaps to the overlay's start as well.
+        assert!(root.timeline_editor().gesture(
+            &gesture,
+            TimelineEdit::Move {
+                id: &primary,
+                offset: 10_000
+            }
+        ));
+        assert!(root.timeline_editor().trim_gesture(
+            &EditGesture::default(),
+            &primary,
+            true,
+            time(12.9),
+            0.0,
+            10_000
+        ));
+        assert_eq!(root.project.clips[0].offset_millis, 13_000);
+
+        // Snap closes the main track's gaps, so its only clip returns to the start.
+        root.toggle_timeline_snap();
+        assert_eq!(root.project.clips[0].offset_millis, 0);
+        assert!(
+            !root
+                .timeline_editor()
+                .move_gesture(&gesture, &primary, time(12.8), 7.0)
+        );
+        assert_eq!(root.project.clips[0].offset_millis, 0);
+    }
+
+    #[test]
+    fn smart_guides_only_mark_edges_shared_with_other_tracks() {
+        let mut root = super::super::project::tests::project();
+        // Primary clips span 0–10 s and 10–20 s; overlays span 10–20 s and 30–40 s.
+        let first = insert(&mut root, 0);
+        let second = insert(&mut root, 10_000);
+        assert!(root.add_project_track(TrackKind::Video));
+        assert!(root.add_library_clip_on_track("source", 10_000, 2));
+        let overlay = root.project.clips.last().unwrap().id.clone();
+        assert!(root.add_library_clip_on_track("source", 30_000, 2));
+        let clips = root.project_timeline_clips();
+
+        // The shared 10 s seam on the primary track is not a guide by itself.
+        assert_eq!(smart_guides(&clips, &[&first]), [10.0]);
+        assert_eq!(smart_guides(&clips, &[&second]), [10.0, 20.0]);
+        assert_eq!(smart_guides(&clips, &[&overlay]), [10.0, 20.0]);
+        // Clips edited together are not each other's targets.
+        assert_eq!(smart_guides(&clips, &[&second, &overlay]), [10.0]);
+        assert!(smart_guides(&clips, &["missing"]).is_empty());
     }
 
     #[test]
@@ -1097,6 +1287,7 @@ mod tests {
         let first = insert(&mut root, 0);
         insert(&mut root, 10_000);
         root.preview_ui.timeline_snap = true;
+        root.preview_ui.timeline_smart_guides = true;
         root.preview_ui.playback =
             preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
         let before = root.timeline_editor().snapshot();

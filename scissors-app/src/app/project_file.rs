@@ -47,6 +47,7 @@ pub(super) struct ProjectFile {
 #[serde(default, rename_all = "camelCase")]
 struct SavedTimelineControls {
     snap: bool,
+    smart_guides: bool,
     preview_axis: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     zoom_span_seconds: Option<f64>,
@@ -56,6 +57,7 @@ impl Default for SavedTimelineControls {
     fn default() -> Self {
         Self {
             snap: true,
+            smart_guides: true,
             preview_axis: false,
             zoom_span_seconds: None,
         }
@@ -420,6 +422,7 @@ impl ScissorsRoot {
             crate::numeric::rounded_f64_to_u64(self.project_playhead_seconds() * 1000.0);
         file.timeline_controls = SavedTimelineControls {
             snap: self.preview_ui.timeline_snap,
+            smart_guides: self.preview_ui.timeline_smart_guides,
             preview_axis: self.preview_ui.preview_axis_enabled,
             zoom_span_seconds: self
                 .preview_ui
@@ -1033,6 +1036,7 @@ impl ScissorsRoot {
         let playhead = Duration::from_millis(file.playhead_millis).as_secs_f64();
         let restored = file.restore(|| self.next_file_id());
         self.preview_ui.timeline_snap = controls.snap;
+        self.preview_ui.timeline_smart_guides = controls.smart_guides;
         self.preview_ui.preview_axis_enabled = controls.preview_axis;
         self.preview_ui.preview_axis_time = None;
         self.preview_ui.project_timeline_view = controls
@@ -1782,6 +1786,7 @@ mod tests {
     fn timeline_controls_round_trip_and_old_files_use_defaults() {
         let mut root = ScissorsRoot::new();
         root.preview_ui.timeline_snap = false;
+        root.preview_ui.timeline_smart_guides = false;
         root.preview_ui.preview_axis_enabled = true;
         root.zoom_project_timeline(2.0, None);
         let zoomed_view = root.project_timeline_view();
@@ -1792,12 +1797,16 @@ mod tests {
             .replace_project(PathBuf::from("/tmp/controls.scissors"), file)
             .unwrap();
         assert!(!loaded.preview_ui.timeline_snap);
+        assert!(!loaded.preview_ui.timeline_smart_guides);
         assert!(loaded.preview_ui.preview_axis_enabled);
         assert_eq!(loaded.project_timeline_view(), zoomed_view);
         assert!(!loaded.project_has_unsaved_changes());
         loaded.preview_ui.timeline_snap = true;
         assert!(loaded.project_has_unsaved_changes());
         loaded.preview_ui.timeline_snap = false;
+        loaded.preview_ui.timeline_smart_guides = true;
+        assert!(loaded.project_has_unsaved_changes());
+        loaded.preview_ui.timeline_smart_guides = false;
         loaded.zoom_project_timeline(2.0, None);
         assert!(loaded.project_has_unsaved_changes());
 
@@ -1807,6 +1816,7 @@ mod tests {
             .replace_project(PathBuf::from("/tmp/old.scissors"), old)
             .unwrap();
         assert!(loaded.preview_ui.timeline_snap);
+        assert!(loaded.preview_ui.timeline_smart_guides);
         assert!(!loaded.preview_ui.preview_axis_enabled);
         assert!(loaded.preview_ui.playback.current_time().abs() < f64::EPSILON);
         assert_eq!(

@@ -335,8 +335,13 @@ struct PreviewUiState {
     /// The initial layout can fit the timeline without changing the saved zoom.
     timeline_zoom_set: bool,
     first_clip_zoomed: bool,
-    /// Clip moves and trims snap to clip edges and the playhead.
+    /// The main video track closes every gap between its clips.
     timeline_snap: bool,
+    /// Smart guides: dragged and resized clip edges snap to other clips' edges and the
+    /// playhead, and lines mark edges that meet clips on other tracks.
+    timeline_smart_guides: bool,
+    /// Smart guide times, in project seconds, for the clip drag in progress.
+    timeline_guides: Vec<f64>,
     preview_axis_enabled: bool,
     preview_axis_time: Option<f64>,
     timeline_menu: Option<project_timeline::TimelineMenu>,
@@ -385,6 +390,8 @@ impl Default for PreviewUiState {
             timeline_zoom_set: false,
             first_clip_zoomed: false,
             timeline_snap: true,
+            timeline_smart_guides: true,
+            timeline_guides: Vec::new(),
             preview_axis_enabled: false,
             preview_axis_time: None,
             timeline_menu: None,

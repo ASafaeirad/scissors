@@ -6,7 +6,9 @@ use super::m3::{self, M3Text};
 use super::project::ClipPlacement;
 use super::project_playhead::PlayheadChange;
 use super::project_tracks::{TrackKind, TrackToggle, Tracks};
-use super::timeline_edit::{EditGesture, GestureTime, RollBoundary, TimelineEdit, clip_extent};
+use super::timeline_edit::{
+    EditGesture, GestureTime, RollBoundary, TimelineEdit, clip_extent, smart_guides,
+};
 use super::*;
 use crate::material::{self, Symbol, shape, typography};
 use scissors_core::types::TimelineSource;
@@ -302,6 +304,14 @@ impl ScissorsRoot {
         }
     }
 
+    pub(super) fn toggle_timeline_smart_guides(&mut self) {
+        if self.is_processing {
+            return;
+        }
+        self.preview_ui.timeline_smart_guides = !self.preview_ui.timeline_smart_guides;
+        self.clear_timeline_guides();
+    }
+
     fn drag_project_clip(
         &mut self,
         drag: &ClipDrag,
@@ -315,7 +325,7 @@ impl ScissorsRoot {
         let x = position.x - bounds.origin.x - drag.grab_x.get();
         let seconds = drag.view.time(f64::from(x.as_f32()) / width);
         self.preview_ui.project_timeline_view = Some(drag.view);
-        self.timeline_editor().move_gesture(
+        let moved = self.timeline_editor().move_gesture(
             &drag.gesture,
             &drag.id,
             GestureTime {
@@ -323,7 +333,8 @@ impl ScissorsRoot {
                 snap_tolerance: f64::from(SNAP_DISTANCE) * drag.view.span / width,
             },
             drag.length,
-        )
+        );
+        self.update_timeline_guides(&[&drag.id]) | moved
     }
 
     fn drag_project_trim(
@@ -336,14 +347,15 @@ impl ScissorsRoot {
             return false;
         };
         self.preview_ui.project_timeline_view = Some(drag.pointer.view);
-        self.timeline_editor().trim_gesture(
+        let trimmed = self.timeline_editor().trim_gesture(
             &drag.gesture,
             &drag.id,
             drag.start,
             time,
             drag.initial_start,
             drag.initial_offset,
-        )
+        );
+        self.update_timeline_guides(&[&drag.id]) | trimmed
     }
 
     fn drag_project_roll(
@@ -356,13 +368,33 @@ impl ScissorsRoot {
             return false;
         };
         self.preview_ui.project_timeline_view = Some(drag.pointer.view);
-        self.timeline_editor().roll_gesture(
+        let rolled = self.timeline_editor().roll_gesture(
             &drag.gesture,
             &drag.left,
             &drag.right,
             &drag.boundary,
             time,
-        )
+        );
+        self.update_timeline_guides(&[&drag.left, &drag.right]) | rolled
+    }
+
+    /// Shows smart guides where the dragged clips' edges meet clip edges on other tracks.
+    /// Returns whether they changed.
+    fn update_timeline_guides(&mut self, ids: &[&str]) -> bool {
+        let guides = if self.preview_ui.timeline_smart_guides {
+            smart_guides(&self.project_timeline_clips(), ids)
+        } else {
+            Vec::new()
+        };
+        if guides == self.preview_ui.timeline_guides {
+            return false;
+        }
+        self.preview_ui.timeline_guides = guides;
+        true
+    }
+
+    fn clear_timeline_guides(&mut self) -> bool {
+        !std::mem::take(&mut self.preview_ui.timeline_guides).is_empty()
     }
 
     fn toggle_timeline_menu(
@@ -604,6 +636,9 @@ pub(super) struct ProjectTimelineState {
     pub(super) view: TimelineView,
     pub(super) enabled: bool,
     pub(super) snap: bool,
+    pub(super) smart_guides: bool,
+    /// Smart guide times while a clip edge is dragged.
+    pub(super) guides: Vec<f64>,
     pub(super) preview_axis_enabled: bool,
     pub(super) preview_axis_time: Option<f64>,
     pub(super) can_undo: bool,
@@ -743,6 +778,7 @@ pub(super) fn project_timeline(
                 }
             }),
         )
+        .child(guide_release_listener(cx.entity()))
         // Drops outside a lane land on the default track.
         .on_drop(cx.listener(|root, source: &LibrarySourceDrag, window, cx| {
             cx.stop_propagation();
@@ -904,6 +940,20 @@ fn toolbar(
                     root.toggle_timeline_snap();
                     cx.notify();
                 })),
+        )
+        .child(
+            m3::Chip::new(
+                "timeline-smart-guides",
+                "Smart guides",
+                m3::ChipKind::Filter,
+            )
+            .selected(state.smart_guides)
+            .enabled(state.enabled)
+            .build(scheme, window, cx)
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.toggle_timeline_smart_guides();
+                cx.notify();
+            })),
         )
         // Zoom controls keep to the right, and wrap below on narrow panels.
         .child(
@@ -1127,6 +1177,26 @@ fn preview_axis_pointer_listener(owner: Entity<ScissorsRoot>) -> impl IntoElemen
     .size_full()
 }
 
+/// Clip drags can end anywhere in the window, so any release clears the smart guides.
+fn guide_release_listener(owner: Entity<ScissorsRoot>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |_, (), window, _| {
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Capture {
+                    owner.update(cx, |root, cx| {
+                        if root.clear_timeline_guides() {
+                            cx.notify();
+                        }
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 fn preview_axis_line(state: &ProjectTimelineState) -> Option<gpui::Div> {
     state.preview_axis_time.map(|time| {
         div()
@@ -1136,6 +1206,20 @@ fn preview_axis_line(state: &ProjectTimelineState) -> Option<gpui::Div> {
             .left(relative(state.view.fraction(time)))
             .w(theme::ui_rem(1.0))
             .bg(color(state.scheme.preview_axis))
+    })
+}
+
+/// Smart guides span every lane, so an edge lines up visibly with the clip it snapped to.
+fn guide_lines(state: &ProjectTimelineState) -> impl Iterator<Item = gpui::Div> + '_ {
+    state.guides.iter().map(|&time| {
+        div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(relative(state.view.fraction(time)))
+            .w(theme::ui_rem(2.0))
+            .ml(theme::ui_rem(-1.0))
+            .bg(color(state.scheme.tertiary))
     })
 }
 
@@ -1404,6 +1488,7 @@ fn lanes(
                 .bg(color(state.scheme.primary)),
         )
         .children(preview_axis_line(state))
+        .children(guide_lines(state))
         .child(super::timeline_marquee::element(
             cx.entity(),
             clip_bounds,
@@ -1516,6 +1601,7 @@ fn lane(
                                 track: index,
                             },
                         ) {
+                            root.update_timeline_guides(&[&drag.id]);
                             cx.notify();
                         }
                     }),
@@ -3252,6 +3338,154 @@ mod tests {
         );
         cx.update(|window, cx| window.draw(cx).clear());
         cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    }
+
+    #[test]
+    fn dragging_a_clip_shows_smart_guides_at_snapped_edges_until_release() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let root = cx.new(|_| {
+                let mut root = ScissorsRoot::new();
+                root.apply_visual_fixture(Some(VisualFixture::ProjectTimeline));
+                root
+            });
+            TimelineTestView {
+                root,
+                focus: cx.focus_handle(),
+            }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = root.read_with(cx, |root, _| root.preview_ui.timeline_track_bounds.unwrap());
+        let view = root.read_with(cx, |root, _| root.project_timeline_view());
+        // The V2 clip spans 4–6 s and the A2 clip starts at 1 s.
+        let (id, track) = root.read_with(cx, |root, _| {
+            let clip = &root.project.clips[1];
+            (clip.id.clone(), clip.track)
+        });
+        assert_eq!(track, 2);
+        let x = |time: f64| {
+            bounds.left()
+                + bounds.size.width * crate::numeric::f64_to_f32((time - view.start) / view.span)
+        };
+        let y = lane_center(cx, "project-lane-V2");
+        let start = point(x(5.0), y);
+        let grabbed = point(start.x + px(8.0), y);
+        // Three pixels short of moving the start edge onto 1 s, inside the snap distance.
+        let end = point(grabbed.x + x(1.0) - x(4.0) + px(3.0), y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(grabbed, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        root.update(cx, |root, cx| {
+            let clip = root
+                .project
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)
+                .unwrap();
+            assert_eq!(clip.offset_millis, 1_000);
+            assert_eq!(
+                root.project_render_state(cx).unwrap().timeline.guides,
+                [1.0]
+            );
+        });
+
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        root.update(cx, |root, cx| {
+            assert!(root.preview_ui.timeline_guides.is_empty());
+            assert!(
+                root.project_render_state(cx)
+                    .unwrap()
+                    .timeline
+                    .guides
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn main_track_clips_snap_to_overlay_edges_when_snap_keeps_gaps() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|_, cx| {
+            let root = cx.new(|_| {
+                let mut root = ScissorsRoot::new();
+                root.apply_visual_fixture(Some(VisualFixture::ProjectTimeline));
+                root.toggle_timeline_snap();
+                root
+            });
+            TimelineTestView {
+                root,
+                focus: cx.focus_handle(),
+            }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = root.read_with(cx, |root, _| root.preview_ui.timeline_track_bounds.unwrap());
+        let view = root.read_with(cx, |root, _| root.project_timeline_view());
+        // The V1 clip spans 0–4 s and the V2 clip 4–6 s.
+        let id = root.read_with(cx, |root, _| {
+            assert!(root.preview_ui.timeline_smart_guides && !root.preview_ui.timeline_snap);
+            root.project.clips[0].id.clone()
+        });
+        let x = |time: f64| {
+            bounds.left()
+                + bounds.size.width * crate::numeric::f64_to_f32((time - view.start) / view.span)
+        };
+        let y = lane_center(cx, "project-lane-V1");
+        let start = point(x(2.0), y);
+        let grabbed = point(start.x + px(8.0), y);
+        // Three pixels short of moving the start edge onto the V2 clip's end at 6 s.
+        let end = point(grabbed.x + x(6.0) - x(0.0) - px(3.0), y);
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(grabbed, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        root.update(cx, |root, cx| {
+            let clip = root
+                .project
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)
+                .unwrap();
+            assert_eq!((clip.track, clip.offset_millis), (0, 6_000));
+            assert_eq!(
+                root.project_render_state(cx).unwrap().timeline.guides,
+                [6.0]
+            );
+        });
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+
+        // Without smart guides the same drag neither snaps nor shows guides.
+        root.update(cx, |root, _| {
+            assert!(root.undo_timeline_edit());
+            root.toggle_timeline_smart_guides();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(grabbed, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+        cx.update(|window, cx| window.draw(cx).clear());
+        root.update(cx, |root, cx| {
+            let clip = root
+                .project
+                .clips
+                .iter()
+                .find(|clip| clip.id == id)
+                .unwrap();
+            assert!(clip.offset_millis < 6_000, "offset {}", clip.offset_millis);
+            assert!(
+                root.project_render_state(cx)
+                    .unwrap()
+                    .timeline
+                    .guides
+                    .is_empty()
+            );
+        });
         cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
     }
 
