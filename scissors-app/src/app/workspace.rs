@@ -861,6 +861,13 @@ fn project_header(
                 )),
         )
         .child(
+            m3::IconButton::new("workspace-new-project", Symbol::NoteAdd, "New project")
+                .build(scheme, window, cx)
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.request_new_project(cx);
+                })),
+        )
+        .child(
             m3::IconButton::new("workspace-open-project", Symbol::FolderOpen, "Open project")
                 .build(scheme, window, cx)
                 .on_click(cx.listener(|root, _, window, cx| {

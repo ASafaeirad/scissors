@@ -312,6 +312,7 @@ impl Render for ScissorsRoot {
             .on_action(cx.listener(Self::toggle_fps_meter))
             .on_action(cx.listener(Self::save_project_action))
             .on_action(cx.listener(Self::save_project_as_action))
+            .on_action(cx.listener(Self::new_project_action))
             .on_action(cx.listener(Self::open_project_action))
             .on_action(cx.listener(Self::open_settings_action))
             .on_key_down(
