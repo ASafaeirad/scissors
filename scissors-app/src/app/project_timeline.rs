@@ -149,7 +149,7 @@ impl ScissorsRoot {
         self.zoom_project_timeline(factor, Some(anchor));
     }
 
-    /// Keep the current zoom; pan only when playback starts outside the view.
+    /// Keep the current zoom and pan only when the playhead is outside the view.
     pub(super) fn reveal_project_playhead(&mut self) {
         let time = self.preview_ui.playback.current_time();
         let mut view = self.project_timeline_view();
@@ -2518,6 +2518,29 @@ mod tests {
         root.preview_ui.project_timeline_view = Some(visible);
         root.reveal_project_playhead();
         assert_eq!(root.project_timeline_view(), visible);
+    }
+
+    #[test]
+    fn cutting_reveals_the_final_playhead_at_the_current_zoom() {
+        for (leading, start, expected_time) in [(true, 11.5, 10.0), (false, 0.0, 12.0)] {
+            let mut root = crate::app::project::tests::project();
+            root.preview_ui.timeline_snap = true;
+            assert!(root.add_library_clip("source"));
+            assert!(root.add_library_clip("source"));
+            root.preview_ui.playback =
+                preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
+            let _ = root.preview_ui.playback.seek_once_to_percent(0.6);
+            let view = TimelineView { start, span: 1.0 };
+            root.preview_ui.project_timeline_view = Some(view);
+
+            assert!(root.cut_project_track_at_playhead(leading));
+
+            let time = root.preview_ui.playback.current_time();
+            assert!((time - expected_time).abs() < 0.001);
+            let revealed = root.project_timeline_view();
+            assert!((revealed.span - view.span).abs() < f64::EPSILON);
+            assert!(time >= revealed.start && time < revealed.start + revealed.span);
+        }
     }
 
     #[test]
