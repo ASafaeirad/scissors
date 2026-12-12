@@ -432,6 +432,7 @@ impl ScissorsRoot {
                 self.apply_preview_media_command(command, true, None);
             }
         }
+        self.reveal_project_playhead();
         true
     }
 
