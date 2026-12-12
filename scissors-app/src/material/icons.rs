@@ -106,6 +106,7 @@ symbols! {
     MoreVert => "more_vert",
     Movie => "movie",
     MusicNote => "music_note",
+    NoteAdd => "note_add",
     Pause => "pause",
     PlayArrow => "play_arrow",
     Public => "public",

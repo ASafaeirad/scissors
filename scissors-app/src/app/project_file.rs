@@ -369,6 +369,12 @@ struct ProjectWrite {
     named_path: Option<PathBuf>,
 }
 
+/// What replaces the current project once the user agrees to discard its changes.
+pub(super) enum ProjectReplacement {
+    Open(PathBuf, Box<ProjectFile>),
+    New,
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum ProjectTransition {
     #[default]
@@ -864,7 +870,8 @@ impl ScissorsRoot {
                     if flushed {
                         root.open_named_project(path, file, cx);
                     } else {
-                        root.project.confirm_discard = Some((path, file));
+                        root.project.confirm_discard =
+                            Some(ProjectReplacement::Open(path, Box::new(file)));
                     }
                 }
                 root.end_project_transition(cx);
@@ -874,10 +881,103 @@ impl ScissorsRoot {
         .detach();
     }
 
-    fn confirm_discard_and_open(&mut self, cx: &mut Context<Self>) {
-        if let Some((path, file)) = self.project.confirm_discard.take() {
-            self.open_named_project(path, file, cx);
+    /// Starts an empty, untitled project after saving the current one.
+    ///
+    /// A named project is flushed to its file first. An untitled project only lives in the
+    /// recovery draft, which the new project reuses, so it asks before discarding that work.
+    pub(super) fn request_new_project(&mut self, cx: &mut Context<Self>) {
+        if self.project.autosave.transition != ProjectTransition::Idle {
+            return;
+        }
+        if !self.can_replace_project() {
+            self.project.error =
+                Some("Finish or cancel the export before starting a new project.".to_string());
             cx.notify();
+            return;
+        }
+        self.flush_clip_settings();
+        if self.project.path.is_none() && !self.project_snapshot().is_empty() {
+            self.project.confirm_discard = Some(ProjectReplacement::New);
+            cx.notify();
+            return;
+        }
+        let flush = self.project.path.is_some();
+        self.replace_with_new_project(flush, cx);
+    }
+
+    /// Settles pending writes, then swaps in an empty project. When `flush` is set and the
+    /// current project can't be saved, asks before discarding it instead.
+    fn replace_with_new_project(&mut self, flush: bool, cx: &Context<Self>) {
+        self.project.autosave.transition = ProjectTransition::Flushing;
+        cx.spawn(async move |this, cx| {
+            let ready = if flush {
+                Self::flush_project(&this, cx, None).await
+            } else {
+                Self::drain_project_write(&this, cx).await;
+                true
+            };
+            this.update(cx, |root, cx| {
+                if ready {
+                    root.start_new_project(cx);
+                } else {
+                    root.project.confirm_discard = Some(ProjectReplacement::New);
+                }
+                root.end_project_transition(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Waits for an in-flight write so it can't land after the project is replaced.
+    #[expect(
+        clippy::future_not_send,
+        reason = "GPUI entities are updated on the foreground thread"
+    )]
+    async fn drain_project_write(this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncApp) {
+        while let Ok(Some(write)) = this.update(cx, |root, _| root.project.autosave.write.clone()) {
+            Self::finish_project_write(this, cx, write).await;
+        }
+    }
+
+    fn start_new_project(&mut self, cx: &mut Context<Self>) {
+        if self.load_project(None, ProjectFile::default()).is_none() {
+            self.project.error =
+                Some("Finish or cancel the export before starting a new project.".to_string());
+            return;
+        }
+        if let Err(error) = self.clear_preview_runtime(cx) {
+            eprintln!("Failed to stop the FFmpeg preview runtime: {error}");
+        }
+        self.forget_project();
+    }
+
+    /// Clears the startup records so the next launch opens the new project, not the old one.
+    fn forget_project(&mut self) {
+        for name in [LAST_PROJECT_FILE, LEGACY_LAST_PROJECT_FILE, RECOVERY_FILE] {
+            let Some((path, legacy)) = self.project_state_paths(name) else {
+                return;
+            };
+            for path in std::iter::once(path).chain(legacy) {
+                if let Err(error) = std::fs::remove_file(path)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.project.error.get_or_insert_with(|| {
+                        format!("Couldn't clear the previous project's startup record: {error}")
+                    });
+                }
+            }
+        }
+    }
+
+    fn confirm_discard_and_replace(&mut self, cx: &mut Context<Self>) {
+        match self.project.confirm_discard.take() {
+            Some(ProjectReplacement::Open(path, file)) => {
+                self.open_named_project(path, *file, cx);
+                cx.notify();
+            }
+            Some(ProjectReplacement::New) => self.replace_with_new_project(false, cx),
+            None => {}
         }
     }
 
@@ -915,6 +1015,15 @@ impl ScissorsRoot {
     pub(super) fn replace_project(
         &mut self,
         path: PathBuf,
+        file: ProjectFile,
+    ) -> Option<Vec<(String, String)>> {
+        self.load_project(Some(path), file)
+    }
+
+    /// Swaps in a project, untitled when `path` is `None`.
+    fn load_project(
+        &mut self,
+        path: Option<PathBuf>,
         file: ProjectFile,
     ) -> Option<Vec<(String, String)>> {
         if !self.can_replace_project() {
@@ -955,7 +1064,7 @@ impl ScissorsRoot {
         self.project.output = restored.output;
         self.project.output_name = restored.output_name;
         self.project.enabled = true;
-        self.project.path = Some(path);
+        self.project.path = path;
         self.project.error = None;
         self.project.confirm_discard = None;
         self.export_ui.open = false;
@@ -976,6 +1085,27 @@ impl ScissorsRoot {
         // Compare later edits against what was loaded, not against the file's exact bytes.
         self.project.saved = Some(Arc::new(self.project_snapshot()));
         Some(probe_targets)
+    }
+
+    /// Headline, supporting text, and confirm label for the discard dialog.
+    const fn discard_project_copy(&self) -> (&'static str, &'static str, &'static str) {
+        match self.project.confirm_discard {
+            Some(ProjectReplacement::New) if self.project.path.is_none() => (
+                "Discard untitled project?",
+                "This project hasn't been saved to a file. Starting a new project discards it.",
+                "Discard and start new",
+            ),
+            Some(ProjectReplacement::New) => (
+                "Discard unsaved changes?",
+                "Starting a new project closes this one. Changes you haven't saved will be lost.",
+                "Discard and start new",
+            ),
+            _ => (
+                "Discard unsaved changes?",
+                "Opening another project closes this one. Changes you haven't saved will be lost.",
+                "Discard and open",
+            ),
+        }
     }
 
     pub(super) fn render_discard_project_dialog(
@@ -999,7 +1129,7 @@ impl ScissorsRoot {
         {
             cancel_focus.focus(window, cx);
         }
-        let headline = "Discard unsaved changes?";
+        let (headline, body, confirm) = self.discard_project_copy();
         let dialog = m3::Dialog::new("discard-project-dialog", headline)
             .build(scheme)
             .w(theme::ui_rem(360.0))
@@ -1012,9 +1142,7 @@ impl ScissorsRoot {
                     .text_color(color(colors.headline))
                     .child(headline),
             )
-            .child(div().m3_type(typography::BODY_MEDIUM).child(
-                "Opening another project closes this one. Changes you haven't saved will be lost.",
-            ))
+            .child(div().m3_type(typography::BODY_MEDIUM).child(body))
             .child(
                 div()
                     .flex()
@@ -1039,14 +1167,14 @@ impl ScissorsRoot {
                     .child(
                         m3::Button::new(
                             "discard-project-confirm",
-                            "Discard and open",
+                            confirm,
                             m3::ButtonVariant::Text,
                         )
                         .focus(&confirm_focus)
                         .build(scheme, window, cx)
                         .on_click(cx.listener(
                             |root, _: &ClickEvent, _window, cx| {
-                                root.confirm_discard_and_open(cx);
+                                root.confirm_discard_and_replace(cx);
                             },
                         )),
                     ),
@@ -1094,6 +1222,15 @@ impl ScissorsRoot {
         cx: &mut Context<Self>,
     ) {
         self.save_project(true, window, cx);
+    }
+
+    pub(super) fn new_project_action(
+        &mut self,
+        _: &NewProject,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_new_project(cx);
     }
 
     pub(super) fn open_project_action(
@@ -1464,6 +1601,124 @@ mod tests {
         let id = root.project.clips[0].id.clone();
         root.move_project_clip(&id, 3_000);
         assert!(root.project_has_unsaved_changes());
+    }
+
+    #[test]
+    fn new_project_saves_a_named_project_and_starts_empty() {
+        let mut app = gpui::TestAppContext::single();
+        let dir = temp_project_path();
+        let state_dir = dir.join("state");
+        let persistence =
+            crate::app_persistence::AppPersistence::from_settings_path(dir.join("settings.json"))
+                .with_state_dir(&state_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("named.scissors");
+        let root = app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = edited_project();
+                root.persistence = Some(persistence.clone());
+                root.init_project_autosave(cx);
+                assert!(root.save_project_to(path.clone()));
+                root.remember_project();
+                root
+            })
+        });
+        root.update(&mut app, |root, cx| {
+            root.project.output_name = "Edited before new".into();
+            root.request_new_project(cx);
+        });
+        app.run_until_parked();
+
+        assert_eq!(
+            ProjectFile::read(&path).unwrap().output_name,
+            "Edited before new"
+        );
+        app.read(|cx| {
+            let root = root.read(cx);
+            assert!(root.project.path.is_none());
+            assert!(root.project.confirm_discard.is_none());
+            assert!(root.project_snapshot().is_empty());
+            assert!(root.project.output_name.is_empty());
+            assert!(!root.project_has_unsaved_changes());
+            assert!(root.project.error.is_none());
+        });
+        assert!(!state_dir.join(LAST_PROJECT_FILE).exists());
+
+        app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = ScissorsRoot::new_with_persistence(persistence);
+                root.init_project_autosave(cx);
+                assert!(root.project.path.is_none());
+                assert!(root.project_snapshot().is_empty());
+                root
+            })
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_project_asks_before_discarding_an_untitled_project() {
+        let mut app = gpui::TestAppContext::single();
+        let dir = temp_project_path();
+        let state_dir = dir.join("state");
+        let persistence =
+            crate::app_persistence::AppPersistence::from_settings_path(dir.join("settings.json"))
+                .with_state_dir(&state_dir);
+        let root = app.update(|cx| {
+            cx.new(|cx| {
+                let mut root = edited_project();
+                root.persistence = Some(persistence.clone());
+                root.init_project_autosave(cx);
+                root
+            })
+        });
+        root.update(&mut app, |root, cx| {
+            root.project.output_name = "Untitled edit".into();
+            cx.notify();
+        });
+        app.run_until_parked();
+        app.executor().advance_clock(AUTOSAVE_INTERVAL);
+        app.run_until_parked();
+        assert!(state_dir.join(RECOVERY_FILE).exists());
+
+        root.update(&mut app, ScissorsRoot::request_new_project);
+        app.run_until_parked();
+        assert!(app.read(|cx| {
+            let root = root.read(cx);
+            matches!(root.project.confirm_discard, Some(ProjectReplacement::New))
+                && !root.project_snapshot().is_empty()
+        }));
+
+        root.update(&mut app, ScissorsRoot::confirm_discard_and_replace);
+        app.run_until_parked();
+        app.read(|cx| {
+            let root = root.read(cx);
+            assert!(root.project.confirm_discard.is_none());
+            assert!(root.project.path.is_none());
+            assert!(root.project_snapshot().is_empty());
+        });
+        assert!(!state_dir.join(RECOVERY_FILE).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_project_is_blocked_while_exporting() {
+        let mut app = gpui::TestAppContext::single();
+        let root = app.update(|cx| {
+            cx.new(|_| {
+                let mut root = edited_project();
+                root.is_processing = true;
+                root
+            })
+        });
+        root.update(&mut app, ScissorsRoot::request_new_project);
+        app.run_until_parked();
+        app.read(|cx| {
+            let root = root.read(cx);
+            assert!(!root.project_snapshot().is_empty());
+            assert!(root.project.confirm_discard.is_none());
+            assert!(root.project.error.is_some());
+        });
     }
 
     #[test]

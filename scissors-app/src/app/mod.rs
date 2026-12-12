@@ -186,6 +186,7 @@ actions!(
         ToggleFpsMeter,
         SaveProject,
         SaveProjectAs,
+        NewProject,
         OpenProject,
         OpenSettings,
     ]

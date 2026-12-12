@@ -66,6 +66,7 @@ pub fn init_app(cx: &mut App, name: impl Into<SharedString>) {
         KeyBinding::new("f12", ToggleFpsMeter, None),
         KeyBinding::new("secondary-s", SaveProject, None),
         KeyBinding::new("secondary-shift-s", SaveProjectAs, None),
+        KeyBinding::new("secondary-n", NewProject, None),
         KeyBinding::new("secondary-o", OpenProject, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         #[cfg(target_os = "macos")]
@@ -74,6 +75,7 @@ pub fn init_app(cx: &mut App, name: impl Into<SharedString>) {
     cx.set_menus(vec![Menu {
         name: name.into(),
         items: vec![
+            MenuItem::action("New project", NewProject),
             MenuItem::action("Open project…", OpenProject),
             MenuItem::action("Save project", SaveProject),
             MenuItem::action("Save project as…", SaveProjectAs),

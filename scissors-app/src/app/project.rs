@@ -24,8 +24,8 @@ pub(super) struct Project {
     pub(super) autosave: super::project_file::ProjectAutosave,
     /// The last save or open failure, shown in the project header.
     pub(super) error: Option<String>,
-    /// Asking whether to discard unsaved changes before opening another project.
-    pub(super) confirm_discard: Option<(PathBuf, super::project_file::ProjectFile)>,
+    /// Asking whether to discard unsaved changes before replacing the project.
+    pub(super) confirm_discard: Option<super::project_file::ProjectReplacement>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
