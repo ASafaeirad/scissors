@@ -537,6 +537,16 @@ const fn preview_waiting_for_visual_render(state: &PreviewShellState) -> bool {
         )
 }
 
+/// The current preview frame filling its parent, with the frame's width over height.
+pub(in crate::app) fn preview_still(
+    render_image: Arc<RenderImage>,
+    presentation: PreviewRenderPresentation,
+) -> Option<(gpui::Div, f32)> {
+    let frame = preview_presented_frame(&render_image, presentation)?;
+    let aspect = u32_to_f32(frame.visible_width) / u32_to_f32(frame.visible_height);
+    Some((preview_media_image(render_image, presentation), aspect))
+}
+
 fn preview_media_image(
     render_image: Arc<RenderImage>,
     presentation: PreviewRenderPresentation,

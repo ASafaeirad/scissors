@@ -96,6 +96,13 @@ impl ScissorsRoot {
     }
 
     pub(in crate::app) fn text_input_disabled(&self, kind: ScissorsTextInputKind) -> bool {
+        if kind == ScissorsTextInputKind::PersianFillers {
+            let cleanup = &self.project.cleanup;
+            return self.is_processing
+                || !cleanup.open
+                || !cleanup.editing_words
+                || matches!(cleanup.stage, cleanup::Stage::Scanning(_));
+        }
         self.text_input_target(kind)
             .is_none_or(|target| self.edit_target_locked(&target))
     }
@@ -170,6 +177,7 @@ impl ScissorsRoot {
                         .and_then(|field| metadata_field_value(config, field).map(str::to_string))
                 })
                 .unwrap_or_default(),
+            ScissorsTextInputKind::PersianFillers => self.persian_fillers.clone(),
             ScissorsTextInputKind::PresetName => self.settings_ui.preset_name_draft.clone(),
             ScissorsTextInputKind::ExportAudioBitrate
             | ScissorsTextInputKind::ExportVideoCustomWidth
@@ -273,6 +281,10 @@ impl ScissorsRoot {
                     apply_metadata_field(config, field, &value)
                 })?;
                 Some(next)
+            }
+            ScissorsTextInputKind::PersianFillers => {
+                candidate.clone_into(&mut self.persian_fillers);
+                Some(self.persian_fillers.clone())
             }
             ScissorsTextInputKind::PresetName => {
                 let next: String = candidate.chars().filter(|ch| !ch.is_control()).collect();

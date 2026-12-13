@@ -54,3 +54,33 @@ pub fn duration_millis(clip: &TimelineSource) -> u64 {
         .try_into()
         .unwrap_or(u64::MAX)
 }
+
+/// Source intervals still visible after trimming and cutting, in playback order.
+#[must_use]
+pub fn retained_ranges(source: &TimelineSource) -> Vec<(f64, f64)> {
+    let source_duration = std::time::Duration::from_millis(source.duration_millis).as_secs_f64();
+    let trim_start = source
+        .config
+        .start_time
+        .as_deref()
+        .and_then(parse_time)
+        .unwrap_or(0.0);
+    let trim_end = source
+        .config
+        .end_time
+        .as_deref()
+        .and_then(parse_time)
+        .unwrap_or(source_duration);
+    let mut ranges = Vec::new();
+    let mut cursor = trim_start;
+    for cut in output_cut_ranges(&source.config) {
+        if trim_start + cut.start > cursor {
+            ranges.push((cursor, trim_start + cut.start));
+        }
+        cursor = trim_start + cut.end;
+    }
+    if cursor < trim_end {
+        ranges.push((cursor, trim_end));
+    }
+    ranges
+}

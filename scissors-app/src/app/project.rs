@@ -14,6 +14,8 @@ pub(super) struct Project {
     pub(super) tracks: super::project_tracks::Tracks,
     pub(super) clip_selection: super::clip_selection::ClipSelection,
     pub(super) clip_settings: super::clip_selection::ClipSettingsQueue,
+    pub(super) cleanup: super::cleanup::Cleanup,
+    pub(super) cleanup_gpu: bool,
     pub(super) history: super::project_history::TimelineHistory,
     pub(super) output: ConversionConfig,
     pub(super) output_name: String,
@@ -206,6 +208,7 @@ impl ScissorsRoot {
         if !self.project.enabled {
             return None;
         }
+        let clips = self.project_timeline_clips();
         Some(ProjectRenderState {
             library: self.project.library.clone(),
             ready_sources: self
@@ -218,7 +221,8 @@ impl ScissorsRoot {
                 .collect(),
             timeline: super::project_timeline::ProjectTimelineState {
                 scheme: super::m3::scheme(self.appearance.color_theme, cx),
-                clips: self.project_timeline_clips(),
+                cleanup: self.cleanup_view(&clips),
+                clips,
                 tracks: self.project.tracks.clone(),
                 files: self.file_queue.files().to_vec(),
                 selected: self.file_queue.selected_file_id().map(str::to_string),

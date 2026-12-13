@@ -16,6 +16,8 @@ use crate::{
     settings::PresetDefinition,
 };
 
+pub(crate) const DEFAULT_PERSIAN_FILLERS: &str = "مثلا، درواقع، اِ، عه، اوکی";
+
 const APP_SETTINGS_VERSION: u32 = 5;
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const LEGACY_APP_SETTINGS_FILE_NAME: &str = "app-settings.dat";
@@ -26,6 +28,7 @@ pub struct AppSettings {
     pub appearance: AppearanceSettings,
     pub max_concurrency: usize,
     pub default_output_directory: Option<PathBuf>,
+    pub persian_fillers: String,
     pub custom_presets: Vec<PresetDefinition>,
 }
 
@@ -41,6 +44,7 @@ impl AppSettings {
             appearance,
             max_concurrency: valid_max_concurrency(max_concurrency),
             default_output_directory,
+            persian_fillers: DEFAULT_PERSIAN_FILLERS.into(),
             custom_presets: normalize_custom_presets(
                 presets
                     .iter()
@@ -58,6 +62,7 @@ impl Default for AppSettings {
             appearance: AppearanceSettings::default(),
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             default_output_directory: None,
+            persian_fillers: DEFAULT_PERSIAN_FILLERS.into(),
             custom_presets: Vec::new(),
         }
     }
@@ -291,6 +296,7 @@ struct PersistedAppSettings {
     accent_color: Option<String>,
     max_concurrency: usize,
     default_output_directory: Option<PathBuf>,
+    persian_fillers: String,
     custom_presets: Vec<PresetDefinition>,
 }
 
@@ -316,6 +322,7 @@ impl PersistedAppSettings {
             accent_color: Some(settings.appearance.accent_color.hex()),
             max_concurrency: valid_max_concurrency(settings.max_concurrency),
             default_output_directory: settings.default_output_directory.clone(),
+            persian_fillers: settings.persian_fillers.clone(),
             custom_presets: normalize_custom_presets(settings.custom_presets.clone()),
         }
     }
@@ -334,6 +341,7 @@ impl PersistedAppSettings {
             },
             max_concurrency: valid_max_concurrency(self.max_concurrency),
             default_output_directory: self.default_output_directory,
+            persian_fillers: self.persian_fillers,
             custom_presets: normalize_custom_presets(self.custom_presets),
         }
     }
@@ -349,6 +357,7 @@ impl Default for PersistedAppSettings {
             accent_color: None,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             default_output_directory: None,
+            persian_fillers: DEFAULT_PERSIAN_FILLERS.into(),
             custom_presets: Vec::new(),
         }
     }
@@ -681,6 +690,7 @@ mod tests {
             },
             max_concurrency: 4,
             default_output_directory: Some(PathBuf::from("/tmp/scissors-output")),
+            persian_fillers: "راستش، به قول معروف".into(),
             custom_presets: vec![PresetDefinition::custom(
                 "custom-preset-1".to_string(),
                 "Review MP4".to_string(),

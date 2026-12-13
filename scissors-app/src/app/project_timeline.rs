@@ -636,6 +636,7 @@ pub(super) struct TimelineMenu {
 )]
 pub(super) struct ProjectTimelineState {
     pub(super) scheme: material::ColorScheme,
+    pub(super) cleanup: cleanup::View,
     /// Every placed clip with its rendered source, in clip order.
     pub(super) clips: Vec<(ClipPlacement, TimelineSource)>,
     pub(super) tracks: Tracks,
@@ -748,7 +749,10 @@ pub(super) fn project_timeline(
         .tab_stop(false)
         .role(gpui::Role::Group)
         .aria_label("Project timeline")
-        .on_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, _, cx| {
+        .on_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, window, cx| {
+            if root.focused_text_input_kind(window).is_some() {
+                return;
+            }
             if root.adjust_preview_timeline_from_keyboard_with_context(
                 TimelineDragTarget::Scrub,
                 &event.keystroke.key,
@@ -850,6 +854,9 @@ fn toolbar(
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
     let scheme = &state.scheme;
+    if !matches!(state.cleanup, cleanup::View::Closed) {
+        return cleanup::toolbar(state, window, cx);
+    }
     let fit_span = state.duration.max(1.0);
     div()
         .w_full()
@@ -932,6 +939,28 @@ fn toolbar(
                         cx.notify();
                     }
                 })),
+        )
+        .child(
+            m3::Button::new(
+                "timeline-cleanup",
+                "Clean up speech",
+                m3::ButtonVariant::Tonal,
+            )
+            .icon(Symbol::GraphicEq)
+            .size(m3::ButtonSize::ExtraSmall)
+            .enabled(
+                state.enabled
+                    && state
+                        .clips
+                        .iter()
+                        .any(|(clip, _)| clip.track == state.tracks.primary()),
+            )
+            .build(scheme, window, cx)
+            .debug_selector(|| "timeline-cleanup".to_string())
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.open_cleanup(cx);
+                cx.notify();
+            })),
         )
         .child(
             m3::Chip::new("preview-axis-toggle", "Preview axis", m3::ChipKind::Filter)
@@ -1699,23 +1728,7 @@ fn clip(
         .as_deref()
         .and_then(scissors_core::utils::parse_time)
         .unwrap_or(0.0);
-    let trim_end = source
-        .config
-        .end_time
-        .as_deref()
-        .and_then(scissors_core::utils::parse_time)
-        .unwrap_or(source_duration);
-    let mut ranges = Vec::new();
-    let mut cursor = trim_start;
-    for cut in scissors_core::cuts::output_cut_ranges(&source.config) {
-        if trim_start + cut.start > cursor {
-            ranges.push((cursor, trim_start + cut.start));
-        }
-        cursor = trim_start + cut.end;
-    }
-    if cursor < trim_end {
-        ranges.push((cursor, trim_end));
-    }
+    let ranges = scissors_core::clip_time::retained_ranges(source);
     let waveform_height = if video {
         VIDEO_WAVEFORM_HEIGHT
     } else {
@@ -2210,15 +2223,96 @@ mod tests {
                     cx,
                 );
                 let focus = self.focus.clone();
+                let content = if root.project.cleanup.open {
+                    root.render_cleanup(window, cx).into_any_element()
+                } else {
+                    project_timeline(&state.timeline, &seek, window, cx).into_any_element()
+                };
                 div()
                     .size_full()
                     .track_focus(&focus)
-                    .child(project_timeline(&state.timeline, &seek, window, cx))
+                    .child(content)
                     .on_key_down(cx.listener(move |root, event, window, cx| {
                         root.handle_preview_shortcut(event, &focus, window, cx);
                     }))
             })
         }
+    }
+
+    #[test]
+    fn review_toolbar_edits_personal_words_and_applies_only_the_approved_gap() {
+        let mut app = TestAppContext::single();
+        let (view, cx) = app.add_window_view(|window, cx| {
+            window.activate_window();
+            let root = cx.new(|_| {
+                let mut root = crate::app::project::tests::project();
+                root.add_library_clip_at("source", 1_000);
+                root.add_library_clip_at("source", 14_000);
+                root.project.tracks[0].muted = true;
+                root.init_project_playback(0.0);
+                root
+            });
+            TimelineTestView {
+                root,
+                focus: cx.focus_handle(),
+            }
+        });
+        let root = view.read_with(cx, |view, _| view.root.clone());
+        let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.update(|window, cx| window.draw(cx).clear());
+            let bounds = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("Missing {selector}"));
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+        };
+        click(cx, "timeline-cleanup");
+        root.read_with(cx, |root, _| assert!(root.project.cleanup.open));
+        click(cx, "cleanup-gpu");
+        root.read_with(cx, |root, _| assert!(root.project.cleanup_gpu));
+        click(cx, "cleanup-add-word");
+        click(cx, "cleanup-words-input");
+        cx.simulate_keystrokes("d space right");
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.project.clips.len(), 2);
+            assert!(!root.preview_ui.playback.is_playing());
+            assert!(root.preview_ui.playback.current_time().abs() < 0.001);
+        });
+        root.update(cx, |root, _| {
+            let kind = ScissorsTextInputKind::PersianFillers;
+            root.text_input_runtime_mut(kind).selected_range = 0..root.persian_fillers.len();
+            assert!(root.replace_text_input_range(kind, None, "راستش\nبه قول معروف", None, false));
+            assert_eq!(root.persian_fillers, "راستش، به قول معروف");
+        });
+        // Without filler words the scan only measures silence and gaps.
+        click(cx, "cleanup-fillers");
+        click(cx, "cleanup-start");
+        let history = root.read_with(cx, |root, _| root.project.history.revision);
+        click(cx, "cleanup-listen");
+        root.read_with(cx, |root, _| assert!(root.preview_ui.playback.is_playing()));
+        root.update(cx, |root, cx| {
+            root.preview_ui.playback.sync_media(MediaSnapshot {
+                current_time: 3.01,
+                duration: 24.0,
+                paused: false,
+            });
+            root.check_cleanup_preview(cx);
+            assert!(!root.preview_ui.playback.is_playing());
+        });
+        click(cx, "cleanup-keep");
+        root.read_with(cx, |root, _| {
+            assert!(!root.preview_ui.playback.is_playing());
+            assert!((root.preview_ui.playback.current_time() - 11.0).abs() < 0.001);
+            assert_eq!(root.project.history.revision, history);
+        });
+        click(cx, "cleanup-apply");
+        root.update(cx, |root, _| {
+            assert!(!root.project.cleanup.open);
+            assert_eq!(root.project.clips[0].offset_millis, 1_000);
+            assert_eq!(root.project.clips[1].offset_millis, 11_000);
+            assert!(root.undo_timeline_edit());
+            assert_eq!(root.project.clips[1].offset_millis, 14_000);
+        });
     }
 
     #[test]

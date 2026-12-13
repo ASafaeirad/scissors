@@ -6,6 +6,13 @@ pub(super) fn sanitize_number_input(value: &str) -> String {
 
 pub(super) fn sanitize_replacement_text(kind: ScissorsTextInputKind, value: &str) -> String {
     match kind {
+        ScissorsTextInputKind::PersianFillers => value
+            .lines()
+            .collect::<Vec<_>>()
+            .join("، ")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect(),
         ScissorsTextInputKind::ExportAudioBitrate
         | ScissorsTextInputKind::AudioBitrate
         | ScissorsTextInputKind::ExportVideoCustomWidth
