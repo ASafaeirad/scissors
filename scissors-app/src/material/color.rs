@@ -290,7 +290,7 @@ pub fn scheme_from_accent(
     accent: crate::appearance::AccentColor,
 ) -> ColorScheme {
     use material_colors::{
-        color::Argb,
+        color::Rgb,
         hct::Hct,
         scheme::{Scheme, variant::SchemeTonalSpot},
     };
@@ -299,13 +299,13 @@ pub fn scheme_from_accent(
     }
     let generated = Scheme::from(
         SchemeTonalSpot::new(
-            Hct::new(Argb::from_u32(accent.argb())),
+            Hct::new(Rgb::from_u32(accent.argb())),
             color_theme == ColorTheme::Dark,
             Some(0.0),
         )
         .scheme,
     );
-    let token = |value: Argb| RgbaToken::from_rgb(value.red, value.green, value.blue);
+    let token = |value: Rgb| RgbaToken::from_rgb(value.red, value.green, value.blue);
     ColorScheme {
         preview_axis: scheme(color_theme).preview_axis,
         color_theme,

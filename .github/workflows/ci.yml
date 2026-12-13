@@ -21,9 +21,9 @@ jobs:
     - name: steps::setup_rust
       shell: bash
       run: |
-        rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
-        rustup default 1.95.0
-        test "$(rustc --version | awk '{print $2}')" = "1.95.0"
+        rustup toolchain install 1.97.0 --profile minimal --component clippy,rustfmt
+        rustup default 1.97.0
+        test "$(rustc --version | awk '{print $2}')" = "1.97.0"
     - name: steps::setup_linux
       run: |
         sudo apt-get update
