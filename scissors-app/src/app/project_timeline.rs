@@ -347,6 +347,9 @@ impl ScissorsRoot {
             return false;
         };
         self.preview_ui.project_timeline_view = Some(drag.pointer.view);
+        if drag.start {
+            self.preview_ui.timeline_open_gap = Some((drag.id.clone(), drag.gesture.clone()));
+        }
         let trimmed = self.timeline_editor().trim_gesture(
             &drag.gesture,
             &drag.id,
@@ -395,6 +398,15 @@ impl ScissorsRoot {
 
     fn clear_timeline_guides(&mut self) -> bool {
         !std::mem::take(&mut self.preview_ui.timeline_guides).is_empty()
+    }
+
+    /// Ends a leading trim: snap closes the gap it left open, in the trim's undo step.
+    fn close_open_timeline_gap(&mut self) -> bool {
+        let Some((_, gesture)) = self.preview_ui.timeline_open_gap.take() else {
+            return false;
+        };
+        self.timeline_editor()
+            .gesture(&gesture, super::timeline_edit::TimelineEdit::Reconcile)
     }
 
     fn toggle_timeline_menu(
@@ -1177,7 +1189,8 @@ fn preview_axis_pointer_listener(owner: Entity<ScissorsRoot>) -> impl IntoElemen
     .size_full()
 }
 
-/// Clip drags can end anywhere in the window, so any release clears the smart guides.
+/// Clip drags can end anywhere in the window, so any release clears the smart guides and
+/// closes the gap a leading trim held open.
 fn guide_release_listener(owner: Entity<ScissorsRoot>) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| (),
@@ -1185,7 +1198,7 @@ fn guide_release_listener(owner: Entity<ScissorsRoot>) -> impl IntoElement {
             window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                 if phase == gpui::DispatchPhase::Capture {
                     owner.update(cx, |root, cx| {
-                        if root.clear_timeline_guides() {
+                        if root.clear_timeline_guides() | root.close_open_timeline_gap() {
                             cx.notify();
                         }
                     });
@@ -2764,6 +2777,53 @@ mod tests {
         root.preview_ui.timeline_snap = false;
         assert!(root.move_project_clip(&first, 2_000));
         assert_eq!(root.project.clips[0].offset_millis, 2_000);
+    }
+
+    #[test]
+    fn snapped_leading_trim_shows_its_gap_until_release_and_undoes_as_one_step() {
+        let mut root = crate::app::project::tests::project();
+        root.preview_ui.timeline_snap = true;
+        root.preview_ui.timeline_smart_guides = false;
+        for _ in 0..3 {
+            assert!(root.add_library_clip("source"));
+        }
+        let second = root.project.clips[1].id.clone();
+        let offsets = |root: &ScissorsRoot| {
+            root.project
+                .clips
+                .iter()
+                .map(|clip| clip.offset_millis)
+                .collect::<Vec<_>>()
+        };
+        let gesture = EditGesture::default();
+        root.preview_ui.timeline_open_gap = Some((second.clone(), gesture.clone()));
+        assert!(root.timeline_editor().trim_gesture(
+            &gesture,
+            &second,
+            true,
+            GestureTime {
+                seconds: 13.0,
+                snap_tolerance: 0.0,
+            },
+            0.0,
+            10_000,
+        ));
+        // The gap stays open while the pointer is down; later clips keep their places.
+        assert_eq!(offsets(&root), [0, 13_000, 20_000]);
+        assert!(root.close_open_timeline_gap());
+        assert!(root.preview_ui.timeline_open_gap.is_none());
+        assert_eq!(offsets(&root), [0, 10_000, 17_000]);
+        assert!(!root.close_open_timeline_gap());
+        assert!(root.undo_timeline_edit());
+        assert_eq!(offsets(&root), [0, 10_000, 20_000]);
+        assert!(
+            root.file_queue
+                .file_by_id(&second)
+                .unwrap()
+                .config
+                .start_time
+                .is_none()
+        );
     }
 
     #[test]

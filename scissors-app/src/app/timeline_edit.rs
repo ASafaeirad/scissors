@@ -159,6 +159,8 @@ pub(super) struct TimelineEditor<'a> {
     is_processing: bool,
     /// The main track closes its gaps.
     snap: bool,
+    /// A clip whose preceding gap stays open while its leading trim is dragged.
+    open_gap: Option<&'a str>,
     smart_guides: bool,
     playhead: f64,
     export_open: bool,
@@ -170,7 +172,7 @@ impl ScissorsRoot {
         self.timeline_editor_for_settings()
     }
 
-    pub(super) const fn timeline_editor_for_settings(&mut self) -> TimelineEditor<'_> {
+    pub(super) fn timeline_editor_for_settings(&mut self) -> TimelineEditor<'_> {
         TimelineEditor {
             clips: &mut self.project.clips,
             tracks: &mut self.project.tracks,
@@ -181,6 +183,11 @@ impl ScissorsRoot {
             library: &self.project.library,
             is_processing: self.is_processing,
             snap: self.preview_ui.timeline_snap,
+            open_gap: self
+                .preview_ui
+                .timeline_open_gap
+                .as_ref()
+                .map(|(id, _)| id.as_str()),
             smart_guides: self.preview_ui.timeline_smart_guides,
             playhead: match self.preview_ui.preview_axis_time {
                 Some(time) => time,
@@ -373,7 +380,11 @@ impl TimelineEditor<'_> {
             let requested = moved
                 .filter(|(id, _)| *id == clip.id)
                 .map_or(clip.offset_millis, |(_, offset)| offset);
-            let offset = if close_gaps { end } else { requested.max(end) };
+            let offset = if close_gaps && self.open_gap != Some(clip.id.as_str()) {
+                end
+            } else {
+                requested.max(end)
+            };
             let placement = self
                 .clips
                 .iter_mut()

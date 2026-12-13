@@ -342,6 +342,9 @@ struct PreviewUiState {
     timeline_smart_guides: bool,
     /// Smart guide times, in project seconds, for the clip drag in progress.
     timeline_guides: Vec<f64>,
+    /// The clip whose leading trim is in progress, with its gesture. Snap leaves the gap
+    /// before it open until the pointer is released, so the trim stays visible.
+    timeline_open_gap: Option<(String, timeline_edit::EditGesture)>,
     preview_axis_enabled: bool,
     preview_axis_time: Option<f64>,
     timeline_menu: Option<project_timeline::TimelineMenu>,
@@ -392,6 +395,7 @@ impl Default for PreviewUiState {
             timeline_snap: true,
             timeline_smart_guides: true,
             timeline_guides: Vec::new(),
+            timeline_open_gap: None,
             preview_axis_enabled: false,
             preview_axis_time: None,
             timeline_menu: None,
