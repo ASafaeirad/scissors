@@ -282,6 +282,14 @@ impl Render for ScissorsRoot {
                 ))
             }
         };
+        let content = if self.project.enabled && self.project.cleanup.open {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_cleanup(window, cx))
+        } else {
+            content
+        };
         let content = self.m3_gallery.clone().map_or(content, |gallery| {
             div()
                 .flex_1()

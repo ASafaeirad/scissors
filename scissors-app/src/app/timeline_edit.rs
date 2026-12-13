@@ -335,6 +335,23 @@ impl TimelineEditor<'_> {
         true
     }
 
+    /// Cuts reviewed ranges from V1 in order, as one undo step, and returns how many applied.
+    /// Each removal closes exactly its own interval, even with Snap enabled.
+    pub(super) fn remove_suggestions(&mut self, items: &[cleanup::model::Suggestion]) -> usize {
+        if self.is_processing {
+            return 0;
+        }
+        let before = self.snapshot();
+        let applied = items
+            .iter()
+            .filter(|item| self.remove_suggestion(item))
+            .count();
+        if self.snapshot() != before {
+            self.history.push(before);
+        }
+        applied
+    }
+
     fn next_file_id(&mut self) -> String {
         *self.sequence += 1;
         format!("file-{}", self.sequence)
@@ -563,6 +580,73 @@ impl TimelineEditor<'_> {
             self.source_metadata,
         );
         self.file_queue.select_existing_file(&id);
+        true
+    }
+
+    fn remove_suggestion(&mut self, item: &cleanup::model::Suggestion) -> bool {
+        use cleanup::model::{Finding, gap_start, main_track};
+
+        let primary = self.tracks.primary();
+        if self.export_open || self.tracks[primary].locked {
+            return false;
+        }
+        let sources = self.project_timeline_clips();
+        let track = main_track(&sources, primary);
+        if track.len()
+            != self
+                .clips
+                .iter()
+                .filter(|clip| clip.track == primary)
+                .count()
+            || item.position(&track).is_none()
+        {
+            return false;
+        }
+        let Some(index) = track.iter().position(|clip| clip.id == item.clip) else {
+            return false;
+        };
+        let clip = &track[index];
+        let (shift_from, amount) = match item.finding {
+            Finding::Gap => (clip.offset, clip.offset - gap_start(&track, index)),
+            Finding::Audio { start, end, .. } => {
+                let Some(file) = self.file_queue.file_by_id_mut(&clip.id) else {
+                    return false;
+                };
+                let Some((_, mut source)) = sources.into_iter().find(|(p, _)| p.id == clip.id)
+                else {
+                    return false;
+                };
+                let mut config = file.config.clone();
+                config.end_time.get_or_insert_with(|| {
+                    format_time(Duration::from_millis(source.duration_millis).as_secs_f64())
+                });
+                config.cut_segments.push(crate::settings::CutSegment {
+                    start_time: format_time(start),
+                    end_time: format_time(end),
+                });
+                *source.config = core_config_from_gpui(&config);
+                let length = scissors_core::clip_time::duration_millis(&source);
+                if clip.stream.is_none()
+                    || length < 50
+                    || length >= clip.length
+                    || scissors_core::cuts::validate_cut_segments(&source.config).is_err()
+                {
+                    return false;
+                }
+                file.config = config;
+                (
+                    clip.offset.saturating_add(clip.length),
+                    clip.length - length,
+                )
+            }
+        };
+        for later in self
+            .clips
+            .iter_mut()
+            .filter(|p| p.track == primary && p.offset_millis >= shift_from)
+        {
+            later.offset_millis -= amount;
+        }
         true
     }
 

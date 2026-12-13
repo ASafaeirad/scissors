@@ -5344,7 +5344,9 @@ dependencies = [
  "smallvec",
  "smol",
  "sysinfo 0.40.5",
+ "tempfile",
  "thiserror 2.0.21",
+ "unicode-bidi",
  "windows 0.62.2",
 ]
 

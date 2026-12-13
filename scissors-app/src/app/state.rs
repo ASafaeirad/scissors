@@ -98,6 +98,7 @@ impl ScissorsRoot {
             tooltip_ui: TooltipUiState::default(),
             drag_drop_ui: DragDropUiState::default(),
             default_output_directory: persisted_settings.default_output_directory,
+            persian_fillers: persisted_settings.persian_fillers,
             text_input_ui: ScissorsTextInputUiState::default(),
             source_metadata: SourceMetadataStore::default(),
             conversion_processes,
@@ -164,12 +165,15 @@ impl ScissorsRoot {
             return Ok(());
         };
 
-        persistence.save(&AppSettings::from_runtime(
-            self.appearance,
-            1,
-            self.default_output_directory.clone(),
-            &self.presets,
-        ))
+        persistence.save(&AppSettings {
+            persian_fillers: self.persian_fillers.clone(),
+            ..AppSettings::from_runtime(
+                self.appearance,
+                1,
+                self.default_output_directory.clone(),
+                &self.presets,
+            )
+        })
     }
 }
 

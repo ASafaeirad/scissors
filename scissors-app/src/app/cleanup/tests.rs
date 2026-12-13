@@ -1,0 +1,601 @@
+use super::*;
+use crate::app::project::tests::project;
+use model::{Audio, AudioKind, Finding, Word, phrases, suggestions};
+use review::{Kind, Rules, Token};
+
+fn word(start: f64, end: f64, text: &str) -> Word {
+    Word {
+        start,
+        end,
+        text: text.into(),
+    }
+}
+
+fn main(root: &ScissorsRoot) -> Vec<MainClip> {
+    root.cleanup_track(&root.project_timeline_clips()).unwrap()
+}
+
+#[test]
+fn personal_list_replaces_defaults_and_prefers_whole_phrases() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let track = main(&root);
+    let list = phrases("یعنی، یعنی که, مثلاً\nامم؛ در واقع");
+    let audio = Audio {
+        pauses: vec![(1.0, 2.0)],
+        words: vec![
+            word(0.0, 0.3, "خب"),
+            word(0.4, 0.8, "مثال"),
+            word(1.5, 2.4, " يَعني،"),
+            word(2.4, 2.6, "كه"),
+            word(3.0, 3.2, "مثلا"),
+            word(3.4, 3.8, "اِمممم"),
+            word(4.0, 4.5, "در‌واقع"),
+            word(5.0, 5.2, "یعنی"),
+            word(6.0, 6.5, "که"),
+        ],
+    };
+    let items = suggestions(&track, &[audio], &list);
+    assert_eq!(items.len(), 6);
+    let labels: Vec<_> = items
+        .iter()
+        .filter_map(|item| match &item.finding {
+            Finding::Audio {
+                kind: AudioKind::Filler(word),
+                ..
+            } => Some(word.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels, ["یعنی که", "مثلاً", "امم", "در واقع", "یعنی"]);
+    assert_eq!(items[0].position(&track), Some((1.08, 1.92)));
+    assert_eq!(items[1].position(&track), Some((2.0, 2.6)));
+}
+
+#[test]
+fn cuts_respect_trims_retiming_existing_cuts_and_other_tracks() {
+    let mut root = project();
+    root.add_library_clip_at("source", 1_000);
+    let id = root.project.clips[0].id.clone();
+    root.set_project_clip_speed(&id, 2.0);
+    root.update_selected_config(|config| {
+        config.start_time = Some(format_time(2.0));
+        config.cut_segments.push(crate::settings::CutSegment {
+            start_time: format_time(4.0),
+            end_time: format_time(6.0),
+        });
+        true
+    });
+    root.add_library_clip_at("source", 6_000);
+    root.add_project_track(project_tracks::TrackKind::Video);
+    root.add_library_clip_on_track("source", 8_000, 2);
+    let track = main(&root);
+    assert_eq!(track.len(), 2);
+    assert_eq!(track[0].stream, Some(1));
+    let items = suggestions(
+        &track,
+        &[
+            Audio {
+                pauses: vec![(0.0, 0.9), (2.0, 4.0)],
+                words: vec![
+                    word(1.0, 1.5, "خب"),
+                    word(1.8, 2.2, "خب"),
+                    word(3.0, 3.3, "خب"),
+                    word(5.0, 5.5, "خب"),
+                ],
+            },
+            Audio::default(),
+        ],
+        &phrases("خب"),
+    );
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[0].position(&track), Some((0.0, 1.0)));
+    assert_eq!(items[1].position(&track), Some((1.5, 1.75)));
+    assert_eq!(items[2].position(&track), Some((2.5, 2.75)));
+    assert_eq!(items[3].position(&track), Some((4.0, 6.0)));
+    let before = root.project_snapshot();
+    assert_eq!(
+        root.timeline_editor()
+            .remove_suggestions(std::slice::from_ref(&items[1])),
+        1
+    );
+    let after = main(&root);
+    assert_eq!(after[0].length, 2_750);
+    assert_eq!(after[1].offset, 5_750);
+    assert_eq!(items[2].position(&after), Some((2.25, 2.5)));
+    assert_eq!(items[3].position(&after), Some((3.75, 5.75)));
+    assert_eq!(root.project.clips[2].offset_millis, 8_000);
+    assert_eq!(root.project_sources()[0].config.cut_segments.len(), 2);
+    assert_eq!(
+        root.timeline_editor()
+            .remove_suggestions(std::slice::from_ref(&items[1])),
+        0
+    );
+    assert!(root.undo_timeline_edit());
+    assert_eq!(root.project_snapshot(), before);
+    assert!(root.redo_timeline_edit());
+    assert_eq!(main(&root), after);
+}
+
+fn session(root: &ScissorsRoot, audio: Vec<Audio>, words: &str) -> review::Session {
+    review::Session::new(main(root), audio, true, words)
+}
+
+fn reviewing(root: &mut ScissorsRoot, session: review::Session) {
+    let list = gpui::ListState::new(session.paragraphs.len(), gpui::ListAlignment::Top, px(0.0));
+    let shown = session.shown(Show::All, &root.project.cleanup.rules);
+    root.project.cleanup.open = true;
+    root.project.cleanup.stage = Stage::Reviewing(Box::new(Review {
+        session,
+        notice: None,
+        current: shown.first().copied(),
+        show: Show::All,
+        auto: true,
+        preview: None,
+        list,
+        lane: std::rc::Rc::default(),
+        width: std::rc::Rc::default(),
+    }));
+}
+
+#[test]
+fn decisions_stay_staged_until_apply_and_locked_or_stale_tracks_are_safe() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 2_000);
+        root.add_library_clip_at("source", 13_000);
+        let session = session(root, vec![Audio::default(), Audio::default()], "");
+        assert_eq!(session.entries.len(), 2);
+        reviewing(root, session);
+        let before = root.project.history.revision;
+        root.decide_entry(Fate::Keep, cx);
+        root.decide_entry(Fate::Remove, cx);
+        assert_eq!(before, root.project.history.revision);
+        assert!(matches!(
+            root.cleanup_view(&root.project_timeline_clips()),
+            View::Closed
+        ));
+        root.project.tracks[0].locked = true;
+        root.apply_cleanup(cx);
+        assert_eq!(before, root.project.history.revision);
+        assert!(
+            root.project
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("Applied 0 of 1")
+        );
+        assert!(!root.project.cleanup.open);
+
+        root.project.tracks[0].locked = false;
+        root.project.error = None;
+        let session = self::session(root, vec![Audio::default(), Audio::default()], "");
+        reviewing(root, session);
+        root.project.cleanup.open = false;
+        let id = root.project.clips[1].id.clone();
+        assert!(root.move_project_clip(&id, 15_000));
+        assert!(matches!(
+            root.cleanup_view(&root.project_timeline_clips()),
+            View::Changed
+        ));
+        root.open_cleanup(cx);
+        assert!(matches!(root.project.cleanup.stage, Stage::Setup));
+        assert_eq!(root.project.cleanup.notice, Some(CHANGED));
+    });
+}
+
+#[test]
+fn apply_cuts_every_staged_removal_as_one_undo_step() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 1_000);
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0), (5.0, 6.0)],
+            words: vec![word(3.0, 3.4, "مثلا")],
+        };
+        let session = session(root, vec![audio], "مثلا");
+        assert_eq!(session.entries.len(), 4);
+        reviewing(root, session);
+        // Keep the leading gap, then let the rest stand.
+        root.decide_entry(Fate::Keep, cx);
+        let before = root.project.history.revision;
+        root.apply_cleanup(cx);
+        assert_eq!(root.project.error, None);
+        assert_eq!(root.project.clips[0].offset_millis, 1_000);
+        let sources = root.project_sources();
+        assert_eq!(sources[0].config.cut_segments.len(), 3);
+        assert_ne!(before, root.project.history.revision);
+        assert!(root.undo_timeline_edit());
+        assert!(root.project_sources()[0].config.cut_segments.is_empty());
+    });
+}
+
+#[test]
+fn rules_select_suggestions_and_decisions_override_them() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let audio = Audio {
+        pauses: vec![(1.0, 1.8), (4.0, 6.0), (7.5, 8.3), (8.53, 9.5)],
+        words: vec![word(2.0, 2.4, "مثلا"), word(3.0, 3.3, "اوکی")],
+    };
+    let mut session = session(&root, vec![audio], "مثلا، اوکی، عه");
+    let kinds: Vec<_> = session.entries.iter().map(|entry| entry.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            Kind::Pause,
+            Kind::Filler,
+            Kind::Filler,
+            Kind::Pause,
+            Kind::Pause,
+            Kind::Unsure,
+            Kind::Pause
+        ]
+    );
+    let mut rules = Rules::default();
+    assert_eq!(session.count(&rules, Fate::Remove), 7);
+    assert_eq!(session.pause_count(&rules), 4);
+    rules.threshold = 1;
+    assert_eq!(session.pause_count(&rules), 1);
+    assert_eq!(session.fate(0, &rules), Fate::Off);
+    rules.off_words.insert("مثلا".into());
+    assert_eq!(session.fate(1, &rules), Fate::Off);
+    assert_eq!(session.filler_count(&rules), 2);
+    assert_eq!(session.word_count("مثلا"), 1);
+    rules.fillers = false;
+    assert_eq!(session.shown(Show::All, &rules), [3]);
+    assert_eq!(session.unsure_count(&rules), 0);
+    session.decide(5, Fate::Remove);
+    session.decide(3, Fate::Keep);
+    assert_eq!(session.shown(Show::Unsure, &rules), [5]);
+    assert_eq!(session.shown(Show::Kept, &rules), [3]);
+    assert_eq!(session.cuts(&rules).len(), 1);
+    assert_eq!(session.undo(), Some(3));
+    assert_eq!(session.undo(), Some(5));
+    assert_eq!(session.undo(), None);
+    assert_eq!(session.cuts(&rules).len(), 1);
+    let shown = session.shown(Show::All, &Rules::default());
+    assert_eq!(session.step(&shown, Some(2), true), Some(3));
+    assert_eq!(session.step(&shown, Some(2), false), Some(1));
+    assert_eq!(session.step(&[0, 6], Some(2), true), Some(6));
+    assert_eq!(session.step(&[0, 6], None, true), Some(0));
+}
+
+#[test]
+fn shortened_pauses_leave_a_fifth_of_a_second_at_any_speed() {
+    let mut root = project();
+    root.add_library_clip_at("source", 1_000);
+    let id = root.project.clips[0].id.clone();
+    root.set_project_clip_speed(&id, 2.0);
+    let audio = Audio {
+        pauses: vec![(2.0, 4.0)],
+        words: Vec::new(),
+    };
+    let session = session(&root, vec![audio], "");
+    let index = session
+        .entries
+        .iter()
+        .position(|entry| matches!(entry.item.finding, Finding::Audio { .. }))
+        .unwrap();
+    let silence = (2.0, 3.0);
+    let mut rules = Rules::default();
+    let (start, end) = session.cut_range(index, &rules);
+    assert!((start - silence.0 - 0.1).abs() < 1e-9 && (silence.1 - end - 0.1).abs() < 1e-9);
+    let Finding::Audio { start, end, .. } = session.cut(index, &rules).finding else {
+        unreachable!()
+    };
+    assert!((start - 2.2).abs() < 1e-9 && (end - 3.8).abs() < 1e-9);
+    rules.shorten = false;
+    let (start, end) = session.cut_range(index, &rules);
+    assert!((start - silence.0 - 0.04).abs() < 1e-9 && (silence.1 - end - 0.04).abs() < 1e-9);
+    assert!((session.saved(&rules) - 0.92 - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn transcript_keeps_persian_text_marks_fillers_and_skips_cut_words() {
+    let mut root = project();
+    root.add_library_clip("source");
+    root.update_selected_config(|config| {
+        config.cut_segments.push(crate::settings::CutSegment {
+            start_time: format_time(6.0),
+            end_time: format_time(7.0),
+        });
+        true
+    });
+    let audio = Audio {
+        pauses: vec![(1.2, 2.0)],
+        words: vec![
+            word(0.2, 0.5, " سلام،"),
+            word(0.6, 1.1, " Docker"),
+            word(2.0, 2.4, " مثلاً"),
+            word(2.5, 2.9, " ۱۲۳"),
+            word(5.8, 6.3, " بریده"),
+            word(6.4, 6.8, " حذف"),
+            word(7.2, 7.6, " بعد."),
+        ],
+    };
+    let session = session(&root, vec![audio], "مثلا");
+    assert_eq!(session.paragraphs.len(), 1);
+    let paragraph = &session.paragraphs[0];
+    assert!(paragraph.rtl);
+    let texts: Vec<_> = paragraph
+        .tokens
+        .iter()
+        .map(|token| match token {
+            Token::Word { text, .. } => text.clone(),
+            Token::Mark { text, .. } => format!("[{text}]"),
+        })
+        .collect();
+    assert_eq!(texts, ["سلام،", "Docker", "[0.8 s]", "[مثلاً]", "۱۲۳", "بعد."]);
+    let Token::Word { time, .. } = paragraph.tokens[5] else {
+        unreachable!()
+    };
+    assert!((time - 6.2).abs() < 1e-9);
+    assert!(session.entry_paragraph.iter().all(Option::is_some));
+    let (rtl, context) = session.context(1).unwrap();
+    assert!(rtl && context.len() == 6);
+}
+
+#[test]
+fn a_changed_word_list_rematches_without_losing_decisions() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let audio = Audio {
+        pauses: Vec::new(),
+        words: vec![word(1.0, 1.3, "خب"), word(2.0, 2.4, "مثلا")],
+    };
+    let mut session = session(&root, vec![audio], "مثلا");
+    assert_eq!(session.entries.len(), 1);
+    session.decide(0, Fate::Keep);
+    session.rematch("خب، مثلا");
+    assert_eq!(session.entries.len(), 2);
+    let rules = Rules::default();
+    assert_eq!(session.fate(0, &rules), Fate::Remove);
+    assert_eq!(session.fate(1, &rules), Fate::Keep);
+    assert!(matches!(
+        &session.entries[0].item.finding,
+        Finding::Audio { kind: AudioKind::Filler(word), .. } if word == "خب"
+    ));
+}
+
+#[test]
+fn review_keys_step_decide_and_undo() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 1_000);
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0), (5.0, 6.0)],
+            words: Vec::new(),
+        };
+        let session = session(root, vec![audio], "");
+        reviewing(root, session);
+        let key = |key: &str| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse(key).unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        };
+        let current = |root: &ScissorsRoot| root.review().unwrap().current;
+        assert_eq!(current(root), Some(0));
+        assert!(root.handle_cleanup_key(&key("right"), cx));
+        assert_eq!(current(root), Some(1));
+        assert!(root.handle_cleanup_key(&key("k"), cx));
+        assert_eq!(current(root), Some(2));
+        assert!(root.handle_cleanup_key(&key("x"), cx));
+        assert!(root.handle_cleanup_key(&key("ctrl-z"), cx));
+        assert_eq!(current(root), Some(2));
+        assert!(root.handle_cleanup_key(&key("ctrl-z"), cx));
+        assert_eq!(current(root), Some(1));
+        assert!(!root.review().unwrap().session.can_undo());
+        assert!(!root.handle_cleanup_key(&key("q"), cx));
+    });
+}
+
+#[test]
+#[ignore = "requires FFmpeg"]
+fn ffmpeg_finds_silence_relative_to_a_trimmed_audio_stream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speech.wav");
+    let status = std::process::Command::new(crate::runtime_binaries::ffmpeg_executable())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=if(between(t\\,2\\,3)\\,0\\,0.75*sin(2*PI*440*t)):s=16000:d=4",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let mut root = project();
+    root.add_library_clip("source");
+    let mut track = main(&root);
+    track[0].path = path.to_string_lossy().into_owned();
+    track[0].ranges = vec![(1.0, 4.0)];
+    track[0].length = 3000;
+    track[0].stream = Some(0);
+    let active = Arc::new(scan::Progress::new(scan::Status::new(false)));
+    let report = scan::scan(&track, &[], false, &Arc::downgrade(&active)).unwrap();
+    assert_eq!(report.notice, None);
+    let items = suggestions(&track, &report.audio, &[]);
+    assert_eq!(items.len(), 1);
+    let (from, to) = items[0].position(&track).unwrap();
+    assert!((from - 1.08).abs() < 0.002 && (to - 1.92).abs() < 0.002);
+}
+
+#[test]
+#[ignore = "requires local Whisper and SCISSORS_PERSIAN_SAMPLE with Farsi speech and pauses"]
+fn persian_sample_detects_words_and_pauses() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let mut track = main(&root);
+    track[0].path = std::env::var("SCISSORS_PERSIAN_SAMPLE").unwrap();
+    track[0].ranges = vec![(0.0, 60.0)];
+    track[0].length = 60_000;
+    track[0].stream = Some(0);
+    let active = Arc::new(scan::Progress::new(scan::Status::new(false)));
+    let list = phrases(&root.persian_fillers);
+    let report = scan::scan(
+        &track,
+        &list,
+        std::env::var_os("SCISSORS_TEST_GPU").is_some(),
+        &Arc::downgrade(&active),
+    )
+    .unwrap();
+    assert_eq!(report.notice, None);
+    assert!(report.transcribed);
+    let items = suggestions(&track, &report.audio, &list);
+    for item in &items {
+        println!("{:?}", item.finding);
+    }
+    assert!(items.iter().any(|item| matches!(
+        item.finding,
+        Finding::Audio {
+            kind: AudioKind::Filler(_),
+            ..
+        }
+    )));
+    assert!(items.iter().any(|item| matches!(
+        item.finding,
+        Finding::Audio {
+            kind: AudioKind::Pause,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn persian_variants_and_restarts_keep_the_completed_word() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let track = main(&root);
+    let list = phrases(&root.persian_fillers);
+    let audio = Audio {
+        pauses: vec![(3.0, 3.42)],
+        words: vec![
+            word(0.1, 0.3, "عههه"),
+            word(0.4, 0.7, "OK"),
+            word(1.0, 1.3, "اِ"),
+            word(1.5, 1.8, "مثلاً"),
+            word(3.0, 3.6, "در"),
+            word(3.6, 3.9, "واقع،"),
+            word(4.0, 4.2, "ای"),
+            word(4.25, 4.5, "این"),
+            word(5.0, 5.2, "از"),
+            word(5.2, 5.4, "دِو،"),
+            word(5.4, 5.6, "از"),
+            word(5.6, 6.0, "دِولاپر"),
+            word(6.5, 6.6, "و"),
+            word(6.6, 6.8, "ولی"),
+            word(7.0, 7.3, "ای"),
+            word(8.0, 8.3, "این"),
+            word(8.6, 8.8, "من"),
+            word(8.8, 9.0, "منطقی"),
+        ],
+    };
+    let items = suggestions(&track, &[audio], &list);
+    assert_eq!(items.len(), 7);
+    assert_eq!(items[4].position(&track), Some((3.42, 3.9)));
+    assert_eq!(items[5].position(&track), Some((4.0, 4.2)));
+    assert_eq!(items[6].position(&track), Some((5.0, 5.4)));
+    assert!(matches!(
+        items[6].finding,
+        Finding::Audio {
+            kind: AudioKind::Restart(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn isolated_sounds_need_a_hesitation_entry_and_yield_to_word_matches() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let track = main(&root);
+    let audio = [Audio {
+        pauses: vec![(0.0, 0.7), (0.87, 1.5), (1.8, 2.1), (2.4, 3.0), (3.8, 4.2)],
+        words: vec![word(1.6, 1.8, "اوكي")],
+    }];
+    assert_eq!(suggestions(&track, &audio, &[]).len(), 3);
+    assert_eq!(suggestions(&track, &audio, &phrases("اوکی")).len(), 4);
+    let items = suggestions(&track, &audio, &phrases("عهه، اوکی"));
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[1].position(&track), Some((0.7, 0.87)));
+    assert!(matches!(
+        items[1].finding,
+        Finding::Audio {
+            kind: AudioKind::Hesitation,
+            ..
+        }
+    ));
+    assert!(matches!(
+        items[3].finding,
+        Finding::Audio {
+            kind: AudioKind::Filler(_),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn paired_hesitations_are_independently_reviewable() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let track = main(&root);
+    let audio = Audio {
+        pauses: vec![(0.0, 1.5), (1.9, 2.2), (2.4, 2.56), (2.7, 2.9)],
+        words: vec![word(1.5, 1.9, "و")],
+    };
+    let items = suggestions(&track, &[audio], &phrases("اِ"));
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[1].position(&track), Some((1.5, 1.9)));
+    assert_eq!(items[2].position(&track), Some((2.2, 2.4)));
+}
+
+#[test]
+fn transcript_timestamps_share_the_reading_edge_during_scan_and_review() {
+    struct CleanupScreen(Entity<ScissorsRoot>);
+    impl Render for CleanupScreen {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0
+                .update(cx, |root, cx| root.render_cleanup(window, cx))
+        }
+    }
+
+    let mut app = gpui::TestAppContext::single();
+    let (screen, cx) = app.add_window_view(|_, cx| {
+        CleanupScreen(cx.new(|_| {
+            let mut root = ScissorsRoot::new();
+            root.apply_cleanup_fixture(2);
+            root
+        }))
+    });
+    let root = screen.read_with(cx, |view, _| view.0.clone());
+    cx.simulate_resize(gpui::size(px(2100.0), px(1000.0)));
+    cx.update(|window, cx| window.draw(cx).clear());
+    cx.update(|window, cx| window.draw(cx).clear());
+    let first = cx.debug_bounds("cleanup-timestamp-0").unwrap();
+    for selector in ["cleanup-timestamp-1", "cleanup-timestamp-2"] {
+        let timestamp = cx.debug_bounds(selector).unwrap();
+        assert_eq!(timestamp.right(), first.right());
+    }
+    for transcribes in [true, false] {
+        root.update(cx, |root, cx| {
+            root.project.cleanup.stage = Stage::Scanning(Arc::new(scan::Progress::new(
+                scan::Status::new(transcribes),
+            )));
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        let loading = cx.debug_bounds("cleanup-timestamp-0").unwrap();
+        if transcribes {
+            assert_eq!(loading.right(), first.right());
+        } else {
+            assert!(loading.right() < first.left());
+        }
+    }
+}

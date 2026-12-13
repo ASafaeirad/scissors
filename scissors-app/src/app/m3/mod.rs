@@ -272,11 +272,17 @@ fn m3_transition(
     cx: &mut App,
 ) -> f32 {
     let target = motion_target(on);
-    let transition = window
-        .use_keyed_transition(key, cx, duration, move |_window, _cx| target)
-        .with_easing(move |progress| easing.ease(progress));
+    // GPUI asserts that eased progress stays within 0..=1, which spring curves overshoot. Run
+    // the transition linearly and apply the curve here, recovering where it started from.
+    let transition = window.use_keyed_transition(key, cx, duration, move |_window, _cx| target);
     set_motion_target(&transition, target, cx);
-    *transition.evaluate(window, cx)
+    let linear = *transition.evaluate(window, cx);
+    let elapsed = transition.evaluate_delta(cx);
+    if elapsed >= 0.999 {
+        return linear;
+    }
+    let start = target.mul_add(-elapsed, linear) / (1.0 - elapsed);
+    lerp_unclamped(start, target, easing.ease(elapsed))
 }
 
 /// Linear interpolation that, unlike `mix_scalar`, keeps spring overshoot.

@@ -1,5 +1,6 @@
 mod accessibility;
 mod chrome;
+mod cleanup;
 mod clip_selection;
 mod components;
 mod conversion;
@@ -243,6 +244,7 @@ pub struct ScissorsRoot {
     tooltip_ui: TooltipUiState,
     drag_drop_ui: DragDropUiState,
     default_output_directory: Option<std::path::PathBuf>,
+    persian_fillers: String,
     text_input_ui: ScissorsTextInputUiState,
     source_metadata: SourceMetadataStore,
     conversion_processes: ConversionProcessController,

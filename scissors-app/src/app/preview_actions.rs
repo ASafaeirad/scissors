@@ -549,6 +549,9 @@ impl ScissorsRoot {
                 {
                     cx.notify();
                 }
+                if !self.preview_media_snapshot_sync_blocked() {
+                    self.check_cleanup_preview(cx);
+                }
             } else if (self.preview_ui.playback.duration() - duration).abs() > f64::EPSILON {
                 let previous_duration = self.preview_ui.playback.duration();
                 let time = self.preview_ui.playback.current_time();
@@ -2054,6 +2057,7 @@ impl ScissorsRoot {
         precise_seek: bool,
         cx: Option<&Context<Self>>,
     ) -> bool {
+        self.clear_cleanup_preview();
         if command.seek_to.is_some() || command.play {
             self.preview_ui.preview_axis_time = None;
         }

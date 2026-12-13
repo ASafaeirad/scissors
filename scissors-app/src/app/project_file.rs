@@ -1065,6 +1065,7 @@ impl ScissorsRoot {
         self.project.library = restored.library;
         self.project.tracks = restored.tracks;
         self.project.history.clear();
+        self.project.cleanup = super::cleanup::Cleanup::default();
         self.project.output = restored.output;
         self.project.output_name = restored.output_name;
         self.project.enabled = true;

@@ -1,0 +1,680 @@
+//! Rules, staged decisions and the transcript for the full-screen review.
+//!
+//! Nothing here touches the timeline. Suggestions keep their source times; `Entry::range` is
+//! their project position on the V1 layout the scan saw, which stays fixed while reviewing.
+use super::model::{Audio, AudioKind, Finding, MainClip, Suggestion, Word, suggestions};
+use std::collections::{BTreeSet, HashMap};
+
+/// Pause lengths a user can require, in project seconds.
+pub(super) const THRESHOLDS: [f64; 3] = [0.5, 1.0, 2.0];
+pub(super) const THRESHOLD_LABELS: [&str; 3] = ["0.5 s", "1 s", "2 s"];
+/// Silence left in place of a shortened pause, and of a removed one.
+const SHORTENED: f64 = 0.2;
+const REMOVED: f64 = 0.08;
+/// Scans pad each pause by this much on either side.
+const PAUSE_PADDING: f64 = 0.08;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::app) struct Rules {
+    pub pauses: bool,
+    pub threshold: usize,
+    pub shorten: bool,
+    pub fillers: bool,
+    /// Phrases from the user's list that should not count as filler.
+    pub off_words: BTreeSet<String>,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            pauses: true,
+            threshold: 0,
+            shorten: true,
+            fillers: true,
+            off_words: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Fate {
+    Remove,
+    Keep,
+    /// Not selected by the rules and never decided.
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Kind {
+    /// A pause or an empty gap between clips.
+    Pause,
+    Filler,
+    /// A heuristic that may be a real word: an isolated sound or a restart.
+    Unsure,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Show {
+    #[default]
+    All,
+    Unsure,
+    Kept,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Entry {
+    pub item: Suggestion,
+    /// Project seconds.
+    pub range: (f64, f64),
+    pub kind: Kind,
+    /// The phrase from the user's list, for filler words.
+    pub word: Option<String>,
+    speed: f64,
+}
+
+impl Entry {
+    /// Length of the silence a pause stands for, in project seconds.
+    fn silence(&self) -> f64 {
+        let length = self.range.1 - self.range.0;
+        match self.item.finding {
+            Finding::Audio {
+                kind: AudioKind::Pause,
+                ..
+            } => 2.0f64.mul_add(PAUSE_PADDING, length),
+            _ => length,
+        }
+    }
+
+    /// Project seconds a removal leaves on either side of a pause, beyond the scan's padding.
+    fn inset(&self, shorten: bool) -> Option<f64> {
+        matches!(
+            self.item.finding,
+            Finding::Audio {
+                kind: AudioKind::Pause,
+                ..
+            }
+        )
+        .then(|| (if shorten { SHORTENED } else { REMOVED }) / 2.0 - PAUSE_PADDING)
+    }
+
+    pub(super) fn title(&self) -> String {
+        match &self.item.finding {
+            Finding::Gap => "Empty gap".into(),
+            Finding::Audio { kind, .. } => match kind {
+                AudioKind::Pause => "Pause".into(),
+                AudioKind::Filler(word) => format!("Filler word «{word}»"),
+                AudioKind::Hesitation => "Short sound".into(),
+                AudioKind::Restart(first) => format!("Restart «{first}»"),
+            },
+        }
+    }
+
+    /// The text shown on the transcript mark before any words are attached to it.
+    pub(super) fn label(&self) -> String {
+        match &self.item.finding {
+            Finding::Gap
+            | Finding::Audio {
+                kind: AudioKind::Pause,
+                ..
+            } => format!("{:.1} s", self.silence()),
+            Finding::Audio { kind, .. } => match kind {
+                AudioKind::Filler(word) | AudioKind::Restart(word) => word.clone(),
+                _ => "…".into(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Token {
+    Word { text: String, time: f64 },
+    Mark { entry: usize, text: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Paragraph {
+    /// Project seconds of the first token.
+    pub time: f64,
+    pub rtl: bool,
+    pub tokens: Vec<Token>,
+}
+
+/// One scan's results with the user's staged decisions.
+pub(super) struct Session {
+    pub track: Vec<MainClip>,
+    pub audio: Vec<Audio>,
+    /// Whether the speech was transcribed.
+    pub transcribed: bool,
+    /// The filler list the entries were matched against.
+    pub vocabulary: String,
+    pub entries: Vec<Entry>,
+    pub paragraphs: Vec<Paragraph>,
+    /// The paragraph holding each entry's mark.
+    pub entry_paragraph: Vec<Option<usize>>,
+    decisions: HashMap<(String, u64, u64), Fate>,
+    history: Vec<((String, u64, u64), Option<Fate>)>,
+}
+
+fn key(item: &Suggestion) -> (String, u64, u64) {
+    let (start, end) = match item.finding {
+        Finding::Gap => (-1.0f64, -1.0f64),
+        Finding::Audio { start, end, .. } => (start, end),
+    };
+    (item.clip.clone(), start.to_bits(), end.to_bits())
+}
+
+impl Session {
+    pub(super) fn new(
+        track: Vec<MainClip>,
+        audio: Vec<Audio>,
+        transcribed: bool,
+        vocabulary: &str,
+    ) -> Self {
+        let mut session = Self {
+            track,
+            audio,
+            transcribed,
+            vocabulary: String::new(),
+            entries: Vec::new(),
+            paragraphs: Vec::new(),
+            entry_paragraph: Vec::new(),
+            decisions: HashMap::new(),
+            history: Vec::new(),
+        };
+        session.rematch(vocabulary);
+        session
+    }
+
+    /// Matches the transcript against a new filler list. Decisions stay with their ranges.
+    pub(super) fn rematch(&mut self, vocabulary: &str) {
+        vocabulary.clone_into(&mut self.vocabulary);
+        let phrases = if self.transcribed {
+            super::model::phrases(vocabulary)
+        } else {
+            Vec::new()
+        };
+        self.entries = suggestions(&self.track, &self.audio, &phrases)
+            .into_iter()
+            .filter_map(|item| entry(item, &self.track))
+            .collect();
+        (self.paragraphs, self.entry_paragraph) = paragraphs(
+            &self.track,
+            &self.audio,
+            &self.entries,
+            super::scan::transcript_rtl(self.transcribed),
+        );
+    }
+
+    fn ruled(&self, index: usize, rules: &Rules) -> bool {
+        let entry = &self.entries[index];
+        match entry.kind {
+            Kind::Pause => rules.pauses && entry.silence() >= THRESHOLDS[rules.threshold] - 1e-6,
+            Kind::Filler => {
+                rules.fillers
+                    && entry
+                        .word
+                        .as_ref()
+                        .is_none_or(|word| !rules.off_words.contains(word))
+            }
+            Kind::Unsure => rules.fillers,
+        }
+    }
+
+    pub(super) fn fate(&self, index: usize, rules: &Rules) -> Fate {
+        if let Some(fate) = self.decisions.get(&key(&self.entries[index].item)) {
+            return *fate;
+        }
+        if self.ruled(index, rules) {
+            Fate::Remove
+        } else {
+            Fate::Off
+        }
+    }
+
+    pub(super) fn decide(&mut self, index: usize, fate: Fate) {
+        let key = key(&self.entries[index].item);
+        let previous = self.decisions.insert(key.clone(), fate);
+        self.history.push((key, previous));
+    }
+
+    pub(super) const fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// Reverts the last decision and returns the entry it was about.
+    pub(super) fn undo(&mut self) -> Option<usize> {
+        let (key, previous) = self.history.pop()?;
+        match previous {
+            Some(fate) => self.decisions.insert(key.clone(), fate),
+            None => self.decisions.remove(&key),
+        };
+        self.entries
+            .iter()
+            .position(|entry| self::key(&entry.item) == key)
+    }
+
+    /// Entries the current view steps through, in timeline order.
+    pub(super) fn shown(&self, show: Show, rules: &Rules) -> Vec<usize> {
+        (0..self.entries.len())
+            .filter(|&index| {
+                let fate = self.fate(index, rules);
+                fate != Fate::Off
+                    && match show {
+                        Show::All => true,
+                        Show::Unsure => self.entries[index].kind == Kind::Unsure,
+                        Show::Kept => fate == Fate::Keep,
+                    }
+            })
+            .collect()
+    }
+
+    /// The neighbour of `current` in `shown`, or the nearest shown entry past it.
+    pub(super) fn step(
+        &self,
+        shown: &[usize],
+        current: Option<usize>,
+        forward: bool,
+    ) -> Option<usize> {
+        let Some(current) = current else {
+            return shown.first().copied();
+        };
+        let start = |index: usize| self.entries[index].range.0;
+        let here = self
+            .entries
+            .get(current)
+            .map_or(f64::NEG_INFINITY, |e| e.range.0);
+        if forward {
+            shown
+                .iter()
+                .copied()
+                .find(|&index| {
+                    start(index)
+                        .total_cmp(&here)
+                        .then(index.cmp(&current))
+                        .is_gt()
+                })
+                .or_else(|| shown.last().copied())
+        } else {
+            shown
+                .iter()
+                .rev()
+                .copied()
+                .find(|&index| {
+                    start(index)
+                        .total_cmp(&here)
+                        .then(index.cmp(&current))
+                        .is_lt()
+                })
+                .or_else(|| shown.first().copied())
+        }
+    }
+
+    /// Source ranges to cut, in timeline order, with pauses narrowed to the rules' silence.
+    pub(super) fn cuts(&self, rules: &Rules) -> Vec<Suggestion> {
+        (0..self.entries.len())
+            .filter(|&index| self.fate(index, rules) == Fate::Remove)
+            .map(|index| self.cut(index, rules))
+            .collect()
+    }
+
+    pub(super) fn cut(&self, index: usize, rules: &Rules) -> Suggestion {
+        let entry = &self.entries[index];
+        let mut item = entry.item.clone();
+        if let (Some(inset), Finding::Audio { start, end, .. }) =
+            (entry.inset(rules.shorten), &mut item.finding)
+        {
+            let inset = (inset * entry.speed * 1000.0).round() / 1000.0;
+            if 2.0f64.mul_add(-inset, *end - *start) > 0.05 {
+                *start += inset;
+                *end -= inset;
+            }
+        }
+        item
+    }
+
+    /// Project range a removal would cut.
+    pub(super) fn cut_range(&self, index: usize, rules: &Rules) -> (f64, f64) {
+        let entry = &self.entries[index];
+        let (start, end) = entry.range;
+        match entry.inset(rules.shorten) {
+            Some(inset) if 2.0f64.mul_add(-inset, end - start) > 0.05 / entry.speed => {
+                (start + inset, end - inset)
+            }
+            _ => (start, end),
+        }
+    }
+
+    /// Project seconds the staged removals save.
+    pub(super) fn saved(&self, rules: &Rules) -> f64 {
+        (0..self.entries.len())
+            .filter(|&index| self.fate(index, rules) == Fate::Remove)
+            .map(|index| {
+                let (start, end) = self.cut_range(index, rules);
+                end - start
+            })
+            .sum()
+    }
+
+    pub(super) fn count(&self, rules: &Rules, fate: Fate) -> usize {
+        (0..self.entries.len())
+            .filter(|&index| self.fate(index, rules) == fate)
+            .count()
+    }
+
+    /// Pauses at least as long as the threshold, whether or not pauses are on.
+    pub(super) fn pause_count(&self, rules: &Rules) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                entry.kind == Kind::Pause && entry.silence() >= THRESHOLDS[rules.threshold] - 1e-6
+            })
+            .count()
+    }
+
+    /// Filler words from enabled phrases, plus unsure sounds.
+    pub(super) fn filler_count(&self, rules: &Rules) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| match entry.kind {
+                Kind::Pause => false,
+                Kind::Unsure => true,
+                Kind::Filler => entry
+                    .word
+                    .as_ref()
+                    .is_none_or(|word| !rules.off_words.contains(word)),
+            })
+            .count()
+    }
+
+    pub(super) fn word_count(&self, word: &str) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.word.as_deref() == Some(word))
+            .count()
+    }
+
+    /// Unsure entries the rules or the user selected.
+    pub(super) fn unsure_count(&self, rules: &Rules) -> usize {
+        (0..self.entries.len())
+            .filter(|&index| {
+                self.entries[index].kind == Kind::Unsure && self.fate(index, rules) != Fate::Off
+            })
+            .count()
+    }
+
+    /// A few words around an entry, for the frame caption.
+    pub(super) fn context(&self, index: usize) -> Option<(bool, Vec<Token>)> {
+        let paragraph = &self.paragraphs[self.entry_paragraph[index]?];
+        let at = paragraph
+            .tokens
+            .iter()
+            .position(|token| matches!(token, Token::Mark { entry, .. } if *entry == index))?;
+        let from = at.saturating_sub(5);
+        let to = (at + 6).min(paragraph.tokens.len());
+        Some((paragraph.rtl, paragraph.tokens[from..to].to_vec()))
+    }
+}
+
+fn entry(item: Suggestion, track: &[MainClip]) -> Option<Entry> {
+    let range = item.position(track)?;
+    let speed = track
+        .iter()
+        .find(|clip| clip.id == item.clip)
+        .map_or(1.0, |clip| clip.speed);
+    let (kind, word) = match &item.finding {
+        Finding::Gap
+        | Finding::Audio {
+            kind: AudioKind::Pause,
+            ..
+        } => (Kind::Pause, None),
+        Finding::Audio {
+            kind: AudioKind::Filler(word),
+            ..
+        } => (Kind::Filler, Some(word.clone())),
+        Finding::Audio { .. } => (Kind::Unsure, None),
+    };
+    Some(Entry {
+        item,
+        range,
+        kind,
+        word,
+        speed,
+    })
+}
+
+/// Project seconds for a source range wholly inside one retained range of a clip.
+pub(super) fn project_range(clip: &MainClip, start: f64, end: f64) -> Option<(f64, f64)> {
+    let offset = Duration::from_millis(clip.offset).as_secs_f64();
+    let mut elapsed = 0.0;
+    for &(from, to) in &clip.ranges {
+        if start >= from && end <= to {
+            return Some((
+                offset + (elapsed + start - from) / clip.speed,
+                offset + (elapsed + end - from) / clip.speed,
+            ));
+        }
+        elapsed += to - from;
+    }
+    None
+}
+
+use std::time::Duration;
+
+fn ends_sentence(text: &str) -> bool {
+    text.ends_with(['.', '?', '!', '؟', '…'])
+}
+
+/// Groups each clip's visible words into paragraphs and places every entry's mark among them.
+/// Words in removed material, or straddling a cut, are left out.
+#[expect(
+    clippy::too_many_lines,
+    reason = "One pass interleaves words, marks and paragraph breaks per clip."
+)]
+fn paragraphs(
+    track: &[MainClip],
+    audio: &[Audio],
+    entries: &[Entry],
+    rtl: bool,
+) -> (Vec<Paragraph>, Vec<Option<usize>>) {
+    struct Builder {
+        rtl: bool,
+        paragraphs: Vec<Paragraph>,
+        placed: Vec<Option<usize>>,
+        tokens: Vec<Token>,
+        time: Option<f64>,
+        words: usize,
+    }
+    impl Builder {
+        fn push(&mut self, token: Token, time: f64) {
+            self.time.get_or_insert(time);
+            if let Token::Mark { entry, .. } = token {
+                self.placed[entry] = Some(self.paragraphs.len());
+            } else {
+                self.words += 1;
+            }
+            self.tokens.push(token);
+        }
+        fn finish(&mut self) {
+            if let Some(time) = self.time.take() {
+                let tokens = std::mem::take(&mut self.tokens);
+                self.paragraphs.push(Paragraph {
+                    time,
+                    rtl: self.rtl,
+                    tokens,
+                });
+            }
+            self.words = 0;
+        }
+    }
+    let mut out = Builder {
+        rtl,
+        paragraphs: Vec::new(),
+        placed: vec![None; entries.len()],
+        tokens: Vec::new(),
+        time: None,
+        words: 0,
+    };
+    for (clip, audio) in track.iter().zip(audio) {
+        let base = clip.ranges.first().map_or(0.0, |range| range.0);
+        let mut marks: Vec<usize> = (0..entries.len())
+            .filter(|&index| entries[index].item.clip == clip.id)
+            .collect();
+        marks.sort_by(|&a, &b| entries[a].range.0.total_cmp(&entries[b].range.0));
+        let mut next = 0;
+        // Marks that can absorb the words spoken inside them, with their word count so far.
+        let mut absorbing: Option<(usize, usize)> = None;
+        let mut last_end: Option<f64> = None;
+        let words = audio.words.iter().filter_map(|word: &Word| {
+            let text = word.text.trim();
+            let (start, end) = project_range(clip, base + word.start, base + word.end)?;
+            (!text.is_empty()).then(|| (text.to_owned(), start, end))
+        });
+        for (text, start, end) in words {
+            let middle = f64::midpoint(start, end);
+            if let Some(previous) = last_end {
+                let gap = start - previous;
+                if out.words >= 80
+                    || (out.words >= 12 && gap >= 1.5)
+                    || (out.words >= 30
+                        && out.tokens.last().is_some_and(|token| match token {
+                            Token::Word { text, .. } | Token::Mark { text, .. } => {
+                                ends_sentence(text)
+                            }
+                        }))
+                {
+                    // Keep a pause that starts the break with the text it follows.
+                    while next < marks.len() && entries[marks[next]].range.1 <= start {
+                        let entry = &entries[marks[next]];
+                        out.push(
+                            Token::Mark {
+                                entry: marks[next],
+                                text: entry.label(),
+                            },
+                            entry.range.0,
+                        );
+                        next += 1;
+                    }
+                    out.finish();
+                    absorbing = None;
+                }
+            }
+            last_end = Some(end);
+            while next < marks.len() && entries[marks[next]].range.0 <= middle {
+                let index = marks[next];
+                let entry = &entries[index];
+                out.push(
+                    Token::Mark {
+                        entry: index,
+                        text: entry.label(),
+                    },
+                    entry.range.0,
+                );
+                absorbing = matches!(entry.kind, Kind::Filler | Kind::Unsure)
+                    .then_some((out.tokens.len() - 1, 0));
+                next += 1;
+            }
+            if let Some((at, count)) = absorbing
+                && let Token::Mark { entry, text: label } = &mut out.tokens[at]
+                && entries[*entry].range.0 <= middle
+                && middle <= entries[*entry].range.1
+                && !matches!(
+                    entries[*entry].item.finding,
+                    Finding::Audio {
+                        kind: AudioKind::Hesitation,
+                        ..
+                    }
+                )
+            {
+                if count == 0 {
+                    label.clone_from(&text);
+                } else {
+                    label.push(' ');
+                    label.push_str(&text);
+                }
+                absorbing = Some((at, count + 1));
+                continue;
+            }
+            absorbing = None;
+            out.push(Token::Word { text, time: start }, start);
+        }
+        for &index in &marks[next..] {
+            let entry = &entries[index];
+            out.push(
+                Token::Mark {
+                    entry: index,
+                    text: entry.label(),
+                },
+                entry.range.0,
+            );
+        }
+        out.finish();
+    }
+    (out.paragraphs, out.placed)
+}
+
+/// `1:02:05` or, with tenths, `1:02:05.3`.
+pub(super) fn clock(seconds: f64, tenths: bool) -> String {
+    let seconds = seconds.max(0.0);
+    let total = if tenths {
+        (seconds * 10.0).floor() / 10.0
+    } else {
+        seconds.floor()
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Clamped to zero and far below u64::MAX for any recording."
+    )]
+    let whole = total.floor() as u64;
+    let base = format!("{}:{:02}:{:02}", whole / 3600, whole / 60 % 60, whole % 60);
+    if tenths {
+        format!(
+            "{base}.{:.0}",
+            ((total - total.floor()) * 10.0).round().min(9.0)
+        )
+    } else {
+        base
+    }
+}
+
+/// `25:12` for minutes and seconds saved.
+pub(super) fn minutes(seconds: f64) -> String {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Clamped to zero and far below u64::MAX for any recording."
+    )]
+    let whole = seconds.max(0.0).round() as u64;
+    format!("{}:{:02}", whole / 60, whole % 60)
+}
+
+/// Thousands separators for counts.
+pub(super) fn count(value: usize) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// Evenly spaced ruler times for `duration`, at most six.
+pub(super) fn ruler(duration: f64) -> Vec<f64> {
+    const STEPS: [f64; 10] = [
+        5.0, 10.0, 30.0, 60.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0,
+    ];
+    let step = STEPS
+        .into_iter()
+        .find(|step| duration / step <= 5.0)
+        .unwrap_or_else(|| duration.max(1.0));
+    let mut times = Vec::new();
+    let mut time = 0.0;
+    while time < duration - step * 0.25 || times.is_empty() {
+        times.push(time);
+        time += step;
+    }
+    times
+}

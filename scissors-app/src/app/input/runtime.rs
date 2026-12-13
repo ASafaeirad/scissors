@@ -22,6 +22,7 @@ impl ScissorsTextInputMetrics {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::app) enum ScissorsTextInputKind {
+    PersianFillers,
     AudioBitrate,
     ExportAudioBitrate,
     VideoCustomWidth,
@@ -71,7 +72,8 @@ impl ScissorsTextInputKind {
         )
     }
 
-    pub(in crate::app) const ALL: [Self; 22] = [
+    pub(in crate::app) const ALL: [Self; 23] = [
+        Self::PersianFillers,
         Self::AudioBitrate,
         Self::ExportAudioBitrate,
         Self::VideoCustomWidth,
@@ -98,6 +100,7 @@ impl ScissorsTextInputKind {
 
     pub(in crate::app) const fn accessibility_label(self) -> &'static str {
         match self {
+            Self::PersianFillers => "Persian filler words and phrases",
             Self::AudioBitrate | Self::ExportAudioBitrate => "Audio bitrate",
             Self::VideoCustomWidth | Self::ExportVideoCustomWidth => "Video width",
             Self::VideoCustomHeight | Self::ExportVideoCustomHeight => "Video height",
@@ -232,6 +235,7 @@ pub(in crate::app) struct ScissorsTextInputStore {
     metadata_comment: ScissorsTextInputRuntime,
     metadata_service_name: ScissorsTextInputRuntime,
     metadata_service_provider: ScissorsTextInputRuntime,
+    persian_fillers: ScissorsTextInputRuntime,
     preset_name: ScissorsTextInputRuntime,
     export_preset_name: ScissorsTextInputRuntime,
 }
@@ -262,6 +266,7 @@ impl ScissorsTextInputStore {
             ScissorsTextInputKind::MetadataComment => &self.metadata_comment,
             ScissorsTextInputKind::MetadataServiceName => &self.metadata_service_name,
             ScissorsTextInputKind::MetadataServiceProvider => &self.metadata_service_provider,
+            ScissorsTextInputKind::PersianFillers => &self.persian_fillers,
             ScissorsTextInputKind::PresetName => &self.preset_name,
             ScissorsTextInputKind::ExportPresetName => &self.export_preset_name,
         }
@@ -292,6 +297,7 @@ impl ScissorsTextInputStore {
             ScissorsTextInputKind::MetadataComment => &mut self.metadata_comment,
             ScissorsTextInputKind::MetadataServiceName => &mut self.metadata_service_name,
             ScissorsTextInputKind::MetadataServiceProvider => &mut self.metadata_service_provider,
+            ScissorsTextInputKind::PersianFillers => &mut self.persian_fillers,
             ScissorsTextInputKind::PresetName => &mut self.preset_name,
             ScissorsTextInputKind::ExportPresetName => &mut self.export_preset_name,
         }
@@ -320,6 +326,7 @@ pub(in crate::app) struct ScissorsTextInputFocusStore {
     metadata_comment: Option<FocusHandle>,
     metadata_service_name: Option<FocusHandle>,
     metadata_service_provider: Option<FocusHandle>,
+    persian_fillers: Option<FocusHandle>,
     preset_name: Option<FocusHandle>,
     export_preset_name: Option<FocusHandle>,
 }
@@ -349,6 +356,7 @@ impl ScissorsTextInputFocusStore {
             ScissorsTextInputKind::MetadataServiceProvider => {
                 self.metadata_service_provider.as_ref()
             }
+            ScissorsTextInputKind::PersianFillers => self.persian_fillers.as_ref(),
             ScissorsTextInputKind::PresetName => self.preset_name.as_ref(),
             ScissorsTextInputKind::ExportPresetName => self.export_preset_name.as_ref(),
         }
@@ -379,6 +387,7 @@ impl ScissorsTextInputFocusStore {
             ScissorsTextInputKind::MetadataComment => &mut self.metadata_comment,
             ScissorsTextInputKind::MetadataServiceName => &mut self.metadata_service_name,
             ScissorsTextInputKind::MetadataServiceProvider => &mut self.metadata_service_provider,
+            ScissorsTextInputKind::PersianFillers => &mut self.persian_fillers,
             ScissorsTextInputKind::PresetName => &mut self.preset_name,
             ScissorsTextInputKind::ExportPresetName => &mut self.export_preset_name,
         }

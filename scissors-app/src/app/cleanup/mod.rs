@@ -1,0 +1,539 @@
+//! Clean up speech: a full-screen setup, scan and review of pauses and filler words on V1.
+//! Decisions are staged. Only Apply writes to the timeline, as one undoable edit.
+mod fixture;
+pub(super) mod model;
+mod review;
+mod scan;
+mod screen;
+mod view;
+
+use super::{project::ClipPlacement, *};
+use model::{MainClip, main_track};
+use review::{Fate, Session, Show};
+use scissors_core::types::TimelineSource;
+
+pub(super) use view::toolbar;
+
+#[derive(Default)]
+pub(super) struct Cleanup {
+    pub(super) stage: Stage,
+    /// Shown full screen instead of the editor. A scan or review continues while it's hidden.
+    pub(super) open: bool,
+    pub(super) rules: review::Rules,
+    /// The filler list field is showing.
+    pub(super) editing_words: bool,
+    pub(super) notice: Option<&'static str>,
+}
+
+#[derive(Default)]
+pub(super) enum Stage {
+    #[default]
+    Setup,
+    Scanning(Arc<scan::Progress>),
+    Reviewing(Box<Review>),
+}
+
+pub(super) struct Review {
+    session: Session,
+    notice: Option<&'static str>,
+    current: Option<usize>,
+    show: Show,
+    /// Jump to the next suggestion after a decision.
+    auto: bool,
+    preview: Option<Preview>,
+    list: gpui::ListState,
+    /// The overview lane's bounds from the last paint, to map clicks to times.
+    lane: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    /// The transcript list's width from the last paint, for breaking paragraphs into lines.
+    width: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Preview {
+    stop_at: f64,
+    /// Jump over this project range, to hear a suggestion as if it were cut.
+    skip: Option<(f64, f64)>,
+    cut: bool,
+}
+
+/// Seconds of context Listen plays on either side.
+const CONTEXT: f64 = 2.0;
+
+/// What the editor's timeline toolbar shows while the full screen is hidden.
+pub(super) enum View {
+    Closed,
+    Scanning(f32),
+    Ready(usize),
+    Changed,
+}
+
+const CHANGED: &str = "V1 changed since the scan. Scan again to update the suggestions.";
+
+impl ScissorsRoot {
+    fn cleanup_track(&self, clips: &[(ClipPlacement, TimelineSource)]) -> Option<Vec<MainClip>> {
+        let primary = self.project.tracks.primary();
+        let track = main_track(clips, primary);
+        (!track.is_empty()
+            && track.len()
+                == self
+                    .project
+                    .clips
+                    .iter()
+                    .filter(|clip| clip.track == primary)
+                    .count())
+        .then_some(track)
+    }
+
+    fn cleanup_stale(&self) -> bool {
+        match &self.project.cleanup.stage {
+            Stage::Reviewing(review) => {
+                self.cleanup_track(&self.project_timeline_clips()).as_ref()
+                    != Some(&review.session.track)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn cleanup_view(&self, clips: &[(ClipPlacement, TimelineSource)]) -> View {
+        let cleanup = &self.project.cleanup;
+        if cleanup.open {
+            return View::Closed;
+        }
+        match &cleanup.stage {
+            Stage::Setup => View::Closed,
+            Stage::Scanning(progress) => View::Scanning(progress.lock().unwrap().overall()),
+            Stage::Reviewing(review) => {
+                if self.cleanup_track(clips).as_ref() == Some(&review.session.track) {
+                    View::Ready(review.session.count(&cleanup.rules, Fate::Remove))
+                } else {
+                    View::Changed
+                }
+            }
+        }
+    }
+
+    pub(super) fn open_cleanup(&mut self, cx: &Context<Self>) {
+        self.stop_cleanup_preview(cx);
+        let cleanup = &mut self.project.cleanup;
+        cleanup.open = true;
+        cleanup.notice = None;
+        if self.cleanup_stale() {
+            self.project.cleanup.stage = Stage::Setup;
+            self.project.cleanup.notice = Some(CHANGED);
+        }
+        if let Stage::Reviewing(review) = &self.project.cleanup.stage
+            && review.current.is_some()
+        {
+            self.show_entry(None, cx);
+        }
+    }
+
+    /// Back to the editor. `discard` also cancels a scan or drops a review.
+    pub(super) fn close_cleanup(&mut self, discard: bool, cx: &Context<Self>) {
+        self.stop_cleanup_preview(cx);
+        self.save_fillers();
+        let cleanup = &mut self.project.cleanup;
+        cleanup.open = false;
+        cleanup.editing_words = false;
+        if discard || matches!(cleanup.stage, Stage::Setup) {
+            cleanup.stage = Stage::Setup;
+            cleanup.notice = None;
+        }
+    }
+
+    fn save_fillers(&mut self) {
+        if std::mem::take(&mut self.project.cleanup.editing_words) {
+            self.stop_text_input_cursor();
+            if let Err(error) = self.persist_app_settings() {
+                self.project.error = Some(format!("Could not save filler words. {error}"));
+            }
+        }
+    }
+
+    fn toggle_filler_editor(&mut self) {
+        if self.project.cleanup.editing_words {
+            self.save_fillers();
+        } else {
+            self.project.cleanup.editing_words = true;
+        }
+    }
+
+    fn start_cleanup(&mut self, cx: &Context<Self>) {
+        self.save_fillers();
+        let rules = &self.project.cleanup.rules;
+        let phrases = if rules.fillers {
+            model::phrases(&self.persian_fillers)
+        } else {
+            Vec::new()
+        };
+        if !rules.pauses && phrases.is_empty() {
+            return;
+        }
+        self.flush_clip_settings();
+        let Some(track) = self.cleanup_track(&self.project_timeline_clips()) else {
+            self.project.cleanup.notice = Some("Wait for all V1 clips to load before scanning.");
+            return;
+        };
+        let token = Arc::new(scan::Progress::new(scan::Status::new(!phrases.is_empty())));
+        let active = Arc::downgrade(&token);
+        self.project.cleanup.stage = Stage::Scanning(token);
+        self.project.cleanup.notice = None;
+        let progress = active.clone();
+        let gpu = self.project.cleanup_gpu;
+        cx.spawn(async move |this, cx| {
+            while progress.strong_count() > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let worker = active.clone();
+            let (track, result) = cx
+                .background_spawn(async move {
+                    let report = scan::scan(&track, &phrases, gpu, &worker);
+                    (track, report)
+                })
+                .await;
+            this.update(cx, |root, cx| {
+                let Stage::Scanning(token) = &root.project.cleanup.stage else {
+                    return;
+                };
+                if !active.ptr_eq(&Arc::downgrade(token)) {
+                    return;
+                }
+                if let Ok(report) = result {
+                    {
+                        let session = Session::new(
+                            track,
+                            report.audio,
+                            report.transcribed,
+                            &root.persian_fillers,
+                        );
+                        let list = gpui::ListState::new(
+                            session.paragraphs.len(),
+                            gpui::ListAlignment::Top,
+                            px(600.0),
+                        );
+                        let mut review = Review {
+                            session,
+                            notice: report.notice,
+                            current: None,
+                            show: Show::All,
+                            auto: true,
+                            preview: None,
+                            list,
+                            lane: std::rc::Rc::default(),
+                            width: std::rc::Rc::default(),
+                        };
+                        let shown = review.session.shown(Show::All, &root.project.cleanup.rules);
+                        review.current = shown.first().copied();
+                        root.project.cleanup.stage = Stage::Reviewing(Box::new(review));
+                        if root.project.cleanup.open {
+                            root.show_entry(None, cx);
+                        }
+                    }
+                } else {
+                    root.project.cleanup.stage = Stage::Setup;
+                    root.project.cleanup.notice =
+                        Some("Could not create temporary files for this scan.");
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn stop_scan(&mut self) {
+        self.project.cleanup.stage = Stage::Setup;
+    }
+
+    /// Matches a changed filler list against the existing transcript, without a new scan.
+    fn sync_cleanup_vocabulary(&mut self) {
+        if let Stage::Reviewing(review) = &mut self.project.cleanup.stage
+            && review.session.vocabulary != self.persian_fillers
+        {
+            let current = review
+                .current
+                .map(|index| review.session.entries[index].range.0);
+            review.session.rematch(&self.persian_fillers);
+            review.list.reset(review.session.paragraphs.len());
+            review.current = current.and_then(|time| {
+                review
+                    .session
+                    .entries
+                    .iter()
+                    .position(|entry| entry.range.0 >= time - 1e-6)
+            });
+        }
+    }
+
+    fn review(&self) -> Option<&Review> {
+        match &self.project.cleanup.stage {
+            Stage::Reviewing(review) => Some(review),
+            _ => None,
+        }
+    }
+
+    fn review_mut(&mut self) -> Option<&mut Review> {
+        match &mut self.project.cleanup.stage {
+            Stage::Reviewing(review) => Some(review),
+            _ => None,
+        }
+    }
+
+    fn select_entry(&mut self, index: usize, cx: &Context<Self>) {
+        self.stop_cleanup_preview(cx);
+        if let Some(review) = self.review_mut() {
+            review.current = Some(index);
+            if let Some(paragraph) = review.session.entry_paragraph[index] {
+                review.list.scroll_to_reveal_item(paragraph);
+            }
+        }
+        self.show_entry(None, cx);
+    }
+
+    fn set_show(&mut self, show: Show, cx: &Context<Self>) {
+        let rules = self.project.cleanup.rules.clone();
+        let Some(review) = self.review_mut() else {
+            return;
+        };
+        review.show = show;
+        let shown = review.session.shown(show, &rules);
+        if review.current.is_none_or(|index| !shown.contains(&index))
+            && let Some(next) = review.session.step(&shown, review.current, true)
+        {
+            self.select_entry(next, cx);
+        }
+    }
+
+    fn step_entry(&mut self, forward: bool, cx: &Context<Self>) {
+        let rules = &self.project.cleanup.rules;
+        let Some(review) = self.review() else {
+            return;
+        };
+        let shown = review.session.shown(review.show, rules);
+        if let Some(next) = review.session.step(&shown, review.current, forward) {
+            self.select_entry(next, cx);
+        }
+    }
+
+    fn decide_entry(&mut self, fate: Fate, cx: &Context<Self>) {
+        let Some(review) = self.review_mut() else {
+            return;
+        };
+        let Some(index) = review.current else {
+            return;
+        };
+        review.session.decide(index, fate);
+        if review.auto {
+            // Step from the decided entry, even when it just left the current view.
+            let rules = &self.project.cleanup.rules;
+            let Some(review) = self.review() else {
+                return;
+            };
+            let shown = review.session.shown(review.show, rules);
+            let next = shown
+                .iter()
+                .copied()
+                .find(|&other| {
+                    review.session.entries[other].range.0 > review.session.entries[index].range.0
+                })
+                .or_else(|| shown.contains(&index).then_some(index));
+            if let Some(next) = next {
+                self.select_entry(next, cx);
+                return;
+            }
+        }
+        self.stop_cleanup_preview(cx);
+    }
+
+    fn undo_decision(&mut self, cx: &Context<Self>) {
+        if let Some(index) = self.review_mut().and_then(|review| review.session.undo()) {
+            self.select_entry(index, cx);
+        }
+    }
+
+    /// Stops treating the current filler word as filler anywhere in this video.
+    fn keep_every_word(&mut self) {
+        let word = self.review().and_then(|review| {
+            review
+                .current
+                .and_then(|index| review.session.entries[index].word.clone())
+        });
+        if let Some(word) = word {
+            self.project.cleanup.rules.off_words.insert(word);
+        }
+    }
+
+    fn toggle_word(&mut self, word: &str) {
+        let off = &mut self.project.cleanup.rules.off_words;
+        if !off.remove(word) {
+            off.insert(word.to_owned());
+        }
+    }
+
+    /// Selects the current suggestion's clip, seeks to it and optionally plays it.
+    /// `play` is `Some(true)` to hear it as if it were cut.
+    fn show_entry(&mut self, play: Option<bool>, cx: &Context<Self>) {
+        if self.is_processing || self.export_ui.open || self.cleanup_stale() {
+            return;
+        }
+        let rules = &self.project.cleanup.rules;
+        let Some(review) = self.review() else {
+            return;
+        };
+        let Some(index) = review.current else {
+            return;
+        };
+        let entry = &review.session.entries[index];
+        let (start, end) = entry.range;
+        let cut = review.session.cut_range(index, rules);
+        let id = entry.item.clip.clone();
+        let duration = self.project_duration();
+        let (time, preview) = match play {
+            None => (start, None),
+            Some(false) => (
+                (start - CONTEXT).max(0.0),
+                Some(Preview {
+                    stop_at: (end + CONTEXT).min(duration),
+                    skip: None,
+                    cut: false,
+                }),
+            ),
+            Some(true) => (
+                (cut.0 - CONTEXT).max(0.0),
+                Some(Preview {
+                    stop_at: (cut.1 + CONTEXT).min(duration),
+                    skip: Some(cut),
+                    cut: true,
+                }),
+            ),
+        };
+        self.select_project_clip(&id);
+        self.preview_ui.playback.sync_media(MediaSnapshot {
+            current_time: time,
+            duration,
+            paused: preview.is_none(),
+        });
+        let command = if preview.is_some() {
+            PlaybackMediaCommand::seek_and_play(time)
+        } else {
+            PlaybackMediaCommand::pause_and_seek(time)
+        };
+        self.apply_preview_media_command(command, true, Some(cx));
+        self.reveal_project_playhead();
+        if let Some(review) = self.review_mut() {
+            review.preview = preview;
+        }
+    }
+
+    pub(super) fn clear_cleanup_preview(&mut self) {
+        if let Some(review) = self.review_mut() {
+            review.preview = None;
+        }
+    }
+
+    pub(super) fn check_cleanup_preview(&mut self, cx: &Context<Self>) {
+        let Some(preview) = self.review().and_then(|review| review.preview) else {
+            return;
+        };
+        let time = self.preview_ui.playback.current_time();
+        if !self.preview_ui.playback.is_playing() || time >= preview.stop_at {
+            self.stop_cleanup_preview(cx);
+        } else if let Some((from, to)) = preview.skip
+            && time >= from
+        {
+            self.apply_preview_media_command(
+                PlaybackMediaCommand::seek_and_play(to),
+                true,
+                Some(cx),
+            );
+            if let Some(review) = self.review_mut() {
+                review.preview = Some(Preview {
+                    skip: None,
+                    ..preview
+                });
+            }
+        }
+    }
+
+    fn stop_cleanup_preview(&mut self, cx: &Context<Self>) {
+        if self.review().is_some_and(|review| review.preview.is_some()) {
+            self.apply_preview_media_command(PlaybackMediaCommand::pause(), true, Some(cx));
+        }
+    }
+
+    fn toggle_listen(&mut self, cut: bool, cx: &Context<Self>) {
+        let playing = self.review().and_then(|review| review.preview);
+        self.stop_cleanup_preview(cx);
+        if playing.is_none_or(|preview| preview.cut != cut) {
+            self.show_entry(Some(cut), cx);
+        }
+    }
+
+    /// Cuts every staged removal from V1 as one undoable edit, then returns to the editor.
+    fn apply_cleanup(&mut self, cx: &Context<Self>) {
+        self.stop_cleanup_preview(cx);
+        if self.cleanup_stale() {
+            return;
+        }
+        let Some(review) = self.review() else {
+            return;
+        };
+        let cuts = review.session.cuts(&self.project.cleanup.rules);
+        if cuts.is_empty() {
+            return;
+        }
+        let applied = self.timeline_editor().remove_suggestions(&cuts);
+        if applied < cuts.len() {
+            self.project.error = Some(format!(
+                "Applied {} of {} cuts. Unlock V1 or check the clips and scan again for the rest.",
+                applied,
+                cuts.len()
+            ));
+        }
+        self.close_cleanup(true, cx);
+        self.reveal_project_playhead();
+    }
+
+    /// Review shortcuts: Space listens, arrows step, K keeps, X removes and Ctrl+Z undoes.
+    pub(super) fn handle_cleanup_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        cx: &Context<Self>,
+    ) -> bool {
+        if self.review().is_none() || self.cleanup_stale() {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.secondary() && !modifiers.alt && !modifiers.shift && key == "z" {
+            self.undo_decision(cx);
+            return true;
+        }
+        if modifiers.modified() {
+            return false;
+        }
+        match key {
+            "space" if !event.is_held => {
+                self.toggle_listen(false, cx);
+                self.space_toggled_playback = true;
+            }
+            "left" => self.step_entry(false, cx),
+            "right" => self.step_entry(true, cx),
+            "k" if !event.is_held => self.decide_entry(Fate::Keep, cx),
+            "x" if !event.is_held => self.decide_entry(Fate::Remove, cx),
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;

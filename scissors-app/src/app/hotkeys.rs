@@ -10,14 +10,29 @@ impl ScissorsRoot {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // The V1 vocabulary field lives inside the timeline's focus subtree.
+        if text_input_has_focus(window) {
+            return;
+        }
+        // The full-screen speech cleanup has its own keys and hides the editor.
+        if self.project.cleanup.open {
+            if self.active_view == ActiveView::Workspace
+                && !self.settings_ui.is_present
+                && !self.export_ui.present
+                && self.handle_cleanup_key(event, cx)
+            {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         let select_all = key == "a"
             && (modifiers.control || modifiers.secondary())
             && !modifiers.shift
             && !modifiers.alt
-            && self.project.enabled
-            && !text_input_has_focus(window);
+            && self.project.enabled;
         // Ctrl+Z undoes, and Ctrl+Shift+Z or Ctrl+Y redoes (Cmd on macOS).
         let history_shortcut = self.project.enabled
             && modifiers.secondary()
@@ -30,19 +45,16 @@ impl ScissorsRoot {
             ) && self.registered_control_contains_focus(PREVIEW_SEEK_FOCUS_ID, window, cx);
         // Space plays and pauses from anywhere in the workspace, like other editors. Text fields
         // keep it for typing, and controls that claim Space stop propagation before it gets here.
-        let playback_shortcut = key == "space" && !text_input_has_focus(window);
+        let playback_shortcut = key == "space";
         // W speeds the preview up and Shift+W slows it down, from anywhere but a text field.
         let speed_shortcut = key.eq_ignore_ascii_case("w")
             && !event.is_held
             && !modifiers.control
             && !modifiers.alt
             && !modifiers.platform
-            && !modifiers.function
-            && !text_input_has_focus(window);
-        let toggle_shortcut = matches!(key, "s" | "g" | "p")
-            && self.project.enabled
-            && !self.is_processing
-            && !text_input_has_focus(window);
+            && !modifiers.function;
+        let toggle_shortcut =
+            matches!(key, "s" | "g" | "p") && self.project.enabled && !self.is_processing;
         if (event.is_held || modifiers.modified())
             && !history_shortcut
             && !speed_shortcut

@@ -16,6 +16,9 @@ impl ScissorsRoot {
                 self.open_app_settings();
             }
             Some(VisualFixture::M3Gallery) => self.m3_gallery = Some(m3::M3GalleryState::new()),
+            Some(VisualFixture::CleanupSetup) => self.apply_cleanup_fixture(0),
+            Some(VisualFixture::CleanupScanning) => self.apply_cleanup_fixture(1),
+            Some(VisualFixture::CleanupReview) => self.apply_cleanup_fixture(2),
             Some(VisualFixture::PreviewCrop) => self.apply_preview_crop_fixture(),
             Some(VisualFixture::PreviewReady) => self.apply_preview_ready_fixture(),
             Some(VisualFixture::ProjectTimeline) => self.apply_project_timeline_fixture(),
