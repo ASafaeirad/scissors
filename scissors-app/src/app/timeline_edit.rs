@@ -108,7 +108,7 @@ pub(super) enum TimelineEdit<'a> {
         offset: Option<u64>,
         track: Option<usize>,
     },
-    Remove(&'a str),
+    Remove(&'a [&'a str]),
     Split,
     Cut {
         leading: bool,
@@ -291,7 +291,7 @@ impl TimelineEditor<'_> {
                 offset,
                 track,
             } => self.insert_library_clip(source, offset, track),
-            TimelineEdit::Remove(id) => self.remove_project_clip(id),
+            TimelineEdit::Remove(ids) => self.remove_project_clips(ids),
             TimelineEdit::Split => self.split_project_clip_at_playhead(),
             TimelineEdit::Cut { leading } => self.cut_project_track_at_playhead(leading),
             TimelineEdit::Move { id, offset } => self.move_project_clip(id, offset),
@@ -693,19 +693,18 @@ impl TimelineEditor<'_> {
         true
     }
 
-    fn remove_project_clip(&mut self, id: &str) -> bool {
-        if self.is_processing
-            || self.project_clip_locked(id)
-            || self.file_queue.file_by_id(id).is_none()
-        {
-            return false;
+    fn remove_project_clips(&mut self, ids: &[&str]) -> bool {
+        let mut removed = false;
+        for &id in ids {
+            if !self.project_clip_locked(id) && self.file_queue.file_by_id(id).is_some() {
+                removed |= self.remove_instance(id);
+            }
         }
-        if !self.remove_instance(id) {
-            return false;
+        if removed {
+            self.file_queue
+                .select_file(self.clips.last().map(|clip| clip.id.clone()));
         }
-        self.file_queue
-            .select_file(self.clips.last().map(|clip| clip.id.clone()));
-        true
+        removed
     }
 
     fn split_project_clip_at_playhead(&mut self) -> bool {
@@ -1338,7 +1337,10 @@ mod tests {
         assert_eq!(guides(&root, &late), [20.0]);
 
         // Moving the 5 s clip snaps whichever edge is closest.
-        assert!(root.timeline_editor().apply(TimelineEdit::Remove(&early)));
+        assert!(
+            root.timeline_editor()
+                .apply(TimelineEdit::Remove(&[&early]))
+        );
         let gesture = EditGesture::default();
         assert!(
             root.timeline_editor()
@@ -1496,12 +1498,15 @@ mod tests {
         assert!(
             !root
                 .timeline_editor()
-                .apply(TimelineEdit::Remove("missing"))
+                .apply(TimelineEdit::Remove(&["missing"]))
         );
         assert!(root.project.history.can_redo());
         assert!(root.timeline_editor().redo_timeline_edit());
         assert!(root.timeline_editor().snapshot() == after);
-        assert!(root.timeline_editor().apply(TimelineEdit::Remove(&second)));
+        assert!(
+            root.timeline_editor()
+                .apply(TimelineEdit::Remove(&[&second]))
+        );
         assert!(root.source_metadata.metadata_for(&second).is_none());
         assert!(root.timeline_editor().undo_timeline_edit());
         assert!(root.timeline_editor().snapshot() == after);

@@ -7,7 +7,7 @@ impl ScissorsRoot {
         &mut self,
         event: &gpui::KeyDownEvent,
         root_focus: &FocusHandle,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The V1 vocabulary field lives inside the timeline's focus subtree.
@@ -88,7 +88,7 @@ impl ScissorsRoot {
                 }
             }
             "d" | "delete" | "backspace" if self.project.enabled => {
-                self.remove_selected_project_clip()
+                self.remove_selected_project_clips(window, cx)
             }
             "space" => {
                 let toggled = self.toggle_preview_playback_with_context(cx);

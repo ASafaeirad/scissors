@@ -2,6 +2,7 @@
 //!
 //! Layout: a toolbar, then a fixed header column beside a ruler and one lane per track. The
 //! ruler and lanes share a width, so a project time maps to the same x in each.
+use super::hotkeys::PREVIEW_SEEK_FOCUS_ID;
 use super::m3::{self, M3Text};
 use super::project::ClipPlacement;
 use super::project_playhead::PlayheadChange;
@@ -278,11 +279,19 @@ impl ScissorsRoot {
         });
     }
 
-    pub(super) fn remove_selected_project_clip(&mut self) -> bool {
-        let Some(id) = self.file_queue.selected_file_id().map(str::to_string) else {
+    pub(super) fn remove_selected_project_clips(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let selection = self.selected_project_clip_ids();
+        let ids: Vec<_> = selection.iter().map(String::as_str).collect();
+        if !self.remove_project_clips(&ids) {
             return false;
-        };
-        self.remove_project_clip(&id)
+        }
+        // Keep timeline shortcuts available when the focused clip is removed.
+        self.focus_registered_control(PREVIEW_SEEK_FOCUS_ID, window, cx);
+        true
     }
 
     pub(super) fn toggle_preview_axis(&mut self, cx: &mut Context<Self>) {
@@ -676,6 +685,13 @@ impl ProjectTimelineState {
                 .is_some_and(|(placement, _)| !self.tracks[placement.track].locked)
     }
 
+    fn can_delete(&self) -> bool {
+        self.enabled
+            && self.clips.iter().any(|(placement, _)| {
+                self.selection.contains(&placement.id) && !self.tracks[placement.track].locked
+            })
+    }
+
     /// Whether the playhead is far enough inside the selected clip to split it.
     fn can_split(&self) -> bool {
         self.selected_editable()
@@ -930,12 +946,13 @@ fn toolbar(
                 })),
         )
         .child(
-            m3::IconButton::new("timeline-delete", Symbol::Delete, "Delete clip")
+            m3::IconButton::new("timeline-delete", Symbol::Delete, "Delete selected clips")
                 .size(m3::IconButtonSize::ExtraSmall)
-                .enabled(state.selected_editable())
+                .enabled(state.can_delete())
                 .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    if root.remove_selected_project_clip() {
+                .debug_selector(|| "timeline-delete".into())
+                .on_click(cx.listener(|root, _, window, cx| {
+                    if root.remove_selected_project_clips(window, cx) {
                         cx.notify();
                     }
                 })),
@@ -2413,7 +2430,7 @@ mod tests {
     }
 
     #[test]
-    fn modifier_clicks_and_ctrl_a_select_timeline_clips() {
+    fn modifier_clicks_and_ctrl_a_select_timeline_clips_for_deletion() {
         let mut app = TestAppContext::single();
         let (view, cx) = app.add_window_view(|window, cx| {
             window.activate_window();
@@ -2458,6 +2475,42 @@ mod tests {
         assert_eq!(count(cx), 4);
         cx.simulate_click(at(0.875), Modifiers::default());
         assert_eq!(count(cx), 1);
+
+        cx.simulate_click(at(0.375), ctrl);
+        assert_eq!(count(cx), 2);
+        cx.simulate_keystrokes("delete");
+        let offsets = |cx: &gpui::VisualTestContext| {
+            root.read_with(cx, |root, _| {
+                root.project
+                    .clips
+                    .iter()
+                    .map(|clip| clip.offset_millis)
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(offsets(cx), [0, 20_000]);
+        cx.update(|window, cx| window.draw(cx).clear());
+        let history_modifier = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        cx.simulate_keystrokes(&format!("{history_modifier}-z"));
+        assert_eq!(offsets(cx), [0, 10_000, 20_000, 30_000]);
+        cx.simulate_keystrokes(&format!("{history_modifier}-shift-z"));
+        assert_eq!(offsets(cx), [0, 20_000]);
+
+        root.update(cx, |root, _| {
+            assert!(root.add_project_track(TrackKind::Video));
+            assert!(root.add_library_clip_on_track("source", 10_000, 2));
+            root.project.tracks[2].locked = true;
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(count(cx), 3);
+        cx.update(|window, cx| window.draw(cx).clear());
+        let delete = cx.debug_bounds("timeline-delete").unwrap().center();
+        cx.simulate_click(delete, Modifiers::default());
+        assert_eq!(offsets(cx), [10_000]);
     }
 
     #[test]
