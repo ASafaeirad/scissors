@@ -59,6 +59,10 @@ Use the back arrow to keep a review for later. The project file includes the
 transcript, filler list, pause timings and decisions until you apply the cuts or
 discard the review and save. Changes to V1 can require a new scan.
 
+**Apply cuts** closes the selected gaps and creates editable clips on V1. Drag
+the clip edges to refine a cut or bring back part of a word. The original media
+stays intact, and you can undo the entire cleanup in one step.
+
 ## License
 
 GPLv3. See [LICENSE](LICENSE). FFmpeg is licensed under

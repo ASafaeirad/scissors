@@ -94,18 +94,20 @@ fn cuts_respect_trims_retiming_existing_cuts_and_other_tracks() {
     assert_eq!(items[2].position(&track), Some((2.5, 2.75)));
     assert_eq!(items[3].position(&track), Some((4.0, 6.0)));
     let before = root.project_snapshot();
-    assert_eq!(
-        root.timeline_editor()
-            .remove_suggestions(std::slice::from_ref(&items[1])),
-        1
-    );
+    assert_eq!(root.timeline_editor().remove_suggestions(&items[1..3]), 2);
     let after = main(&root);
-    assert_eq!(after[0].length, 2_750);
-    assert_eq!(after[1].offset, 5_750);
-    assert_eq!(items[2].position(&after), Some((2.25, 2.5)));
-    assert_eq!(items[3].position(&after), Some((3.75, 5.75)));
-    assert_eq!(root.project.clips[2].offset_millis, 8_000);
-    assert_eq!(root.project_sources()[0].config.cut_segments.len(), 2);
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[0].ranges, [(2.0, 3.0)]);
+    assert_eq!(after[1].ranges, [(3.5, 4.0), (6.0, 7.0)]);
+    assert_eq!(after[2].ranges, [(7.5, 10.0)]);
+    assert_eq!(after[1].offset, 1_500);
+    assert_eq!(after[2].offset, 2_250);
+    assert_eq!(items[3].position(&after), Some((3.5, 5.5)));
+    assert_eq!(root.project.clips[4].offset_millis, 8_000);
+    let sources = root.project_sources();
+    assert!(sources[..3].iter().all(|source| {
+        source.config.cut_segments.len() == 1 && (source.speed - 2.0).abs() < f64::EPSILON
+    }));
     assert_eq!(
         root.timeline_editor()
             .remove_suggestions(std::slice::from_ref(&items[1])),
@@ -195,16 +197,80 @@ fn apply_cuts_every_staged_removal_as_one_undo_step() {
         reviewing(root, session);
         // Keep the leading gap, then let the rest stand.
         root.decide_entry(Fate::Keep, cx);
-        let before = root.project.history.revision;
+        let library = root.project.library.clone();
+        let before = main(root);
         root.apply_cleanup(cx);
         assert_eq!(root.project.error, None);
-        assert_eq!(root.project.clips[0].offset_millis, 1_000);
-        let sources = root.project_sources();
-        assert_eq!(sources[0].config.cut_segments.len(), 3);
-        assert_ne!(before, root.project.history.revision);
+        assert_eq!(root.project.library, library);
+        let after = main(root);
+        assert_eq!(after.len(), 4);
+        assert_eq!(after[0].ranges, [(0.0, 1.1)]);
+        assert_eq!(after[1].ranges, [(1.9, 3.0)]);
+        assert_eq!(after[2].ranges, [(3.4, 5.1)]);
+        assert_eq!(after[3].ranges, [(5.9, 10.0)]);
+        assert_eq!(
+            after.iter().map(|clip| clip.offset).collect::<Vec<_>>(),
+            [1_000, 2_100, 3_200, 4_900]
+        );
+        assert!(
+            root.project_sources()
+                .iter()
+                .all(|source| source.config.cut_segments.is_empty())
+        );
         assert!(root.undo_timeline_edit());
-        assert!(root.project_sources()[0].config.cut_segments.is_empty());
+        assert_eq!(main(root), before);
+        assert!(root.redo_timeline_edit());
+        assert_eq!(main(root), after);
+
+        // Reopen the project and extend a clip back into the removed filler.
+        let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+        let saved = serde_json::to_vec(&root.project_snapshot()).unwrap();
+        root.replace_project(
+            "speech.scissors".into(),
+            serde_json::from_slice(&saved).unwrap(),
+        )
+        .unwrap();
+        for clip in root.project.clips.iter() {
+            root.source_metadata.mark_ready(&clip.id, metadata.clone());
+        }
+        let reopened = main(root);
+        assert_eq!(reopened.len(), 4);
+        assert!(root.trim_project_clip(&reopened[2].id, true, 3.0, 3.4, 3_200));
+        let refined = main(root);
+        assert_eq!(refined[2].ranges, [(3.2, 5.1)]);
+        assert_eq!(refined[1], reopened[1]);
+        assert!(root.undo_timeline_edit());
+        assert_eq!(main(root), reopened);
     });
+}
+
+#[test]
+fn touching_removals_and_clip_edges_leave_no_empty_clips() {
+    let mut root = project();
+    root.add_library_clip_at("source", 1_000);
+    root.add_library_clip_at("source", 13_000);
+    root.preview_ui.timeline_snap = true;
+    let audio = Audio {
+        words: vec![
+            word(0.0, 0.5, "خب"),
+            word(2.0, 2.5, "خب"),
+            word(2.5, 3.0, "خب"),
+            word(9.0, 9.5, "خب"),
+            word(9.5, 10.0, "خب"),
+        ],
+        ..Audio::default()
+    };
+    let items = suggestions(&main(&root), &[audio, Audio::default()], &phrases("خب"));
+    // Close the leading gap and keep the two seconds between the original clips.
+    assert_eq!(items.len(), 7);
+    assert_eq!(root.timeline_editor().remove_suggestions(&items[..6]), 6);
+    let clips = main(&root);
+    assert_eq!(clips.len(), 3);
+    assert_eq!(clips[0].offset, 0);
+    assert_eq!(clips[0].ranges, [(0.5, 2.0)]);
+    assert_eq!(clips[1].offset, 1_500);
+    assert_eq!(clips[1].ranges, [(3.0, 9.0)]);
+    assert_eq!(clips[2].offset, 9_500);
 }
 
 #[test]
@@ -683,10 +749,16 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
                 .get("cleanup")
                 .is_none()
         );
-        let clips = root.project_timeline_clips();
-        assert_eq!(clips[0].1.config.cut_segments.len(), 2);
-        assert_eq!(clips[1].1.config.cut_segments.len(), 1);
+        let clips = main(root);
+        assert_eq!(clips.len(), 5);
+        assert_eq!(clips[0].ranges, [(0.0, 3.0)]);
+        assert_eq!(clips[1].ranges, [(3.4, 10.0)]);
+        assert_eq!(clips[2].offset, 11_600);
+        assert_eq!(clips[2].ranges, [(0.0, 1.04)]);
+        assert_eq!(clips[3].ranges, [(1.96, 3.0)]);
+        assert_eq!(clips[4].ranges, [(3.4, 10.0)]);
         assert!(root.undo_timeline_edit());
+        assert_eq!(main(root).len(), 2);
         assert!(
             root.project_sources()
                 .iter()

@@ -1,5 +1,5 @@
-//! Keep results in source time. Only resolve a suggestion's project position
-//! against the current V1 layout, including any earlier accepted suggestions.
+//! Keep results in source time. Resolve project positions against the V1 layout
+//! captured before applying any of the reviewed cuts.
 use super::super::project::ClipPlacement;
 use scissors_core::{clip_time, types::TimelineSource};
 use serde::{Deserialize, Serialize};
