@@ -2267,9 +2267,12 @@ mod tests {
             cx.run_until_parked();
         };
         click(cx, "timeline-cleanup");
-        root.read_with(cx, |root, _| assert!(root.project.cleanup.open));
+        root.read_with(cx, |root, _| {
+            assert!(root.project.cleanup.open);
+            assert!(root.project.cleanup_gpu);
+        });
         click(cx, "cleanup-gpu");
-        root.read_with(cx, |root, _| assert!(root.project.cleanup_gpu));
+        root.read_with(cx, |root, _| assert!(!root.project.cleanup_gpu));
         click(cx, "cleanup-add-word");
         click(cx, "cleanup-words-input");
         cx.simulate_keystrokes("d space right");
