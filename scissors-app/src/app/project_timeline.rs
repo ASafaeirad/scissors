@@ -2253,6 +2253,7 @@ mod tests {
     impl Render for TimelineTestView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.root.update(cx, |root, cx| {
+                root.sync_cleanup_layout();
                 let state = root.project_render_state(cx).unwrap();
                 let seek = root.ensure_focus(
                     super::super::ScissorsFocusKey::Control(

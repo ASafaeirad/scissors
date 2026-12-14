@@ -11,6 +11,8 @@ impl Render for ScissorsRoot {
         reason = "The root GPUI render function assembles the full application shell from a single state snapshot."
     )]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Timeline edits and undo reach the speech review here, before anything reads it.
+        self.sync_cleanup_layout();
         window.set_rem_size(px(
             crate::appearance::BASE_REM_PX * self.appearance.ui_scale.factor()
         ));
