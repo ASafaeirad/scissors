@@ -1,11 +1,12 @@
 //! Blocking work off the UI thread. Dropping the active scan cancels its child.
-use super::model::{Audio, MainClip};
+use super::model::{Audio, MainClip, Word, phrases};
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, Read, Seek},
     path::Path,
     process::{Command, Stdio},
-    sync::{Mutex, Weak},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -26,6 +27,7 @@ pub(in crate::app) struct Status {
     /// Whether this scan transcribes speech.
     pub transcribes: bool,
     pub started: Instant,
+    pub(super) checkpoint: Option<Arc<Checkpoint>>,
 }
 
 impl Status {
@@ -35,6 +37,7 @@ impl Status {
             fraction: 0.0,
             transcribes,
             started: Instant::now(),
+            checkpoint: None,
         }
     }
 
@@ -73,6 +76,78 @@ fn status(active: &Weak<Progress>, step: usize, fraction: f32) {
     }
 }
 
+/// A completed pause scan or the last whole Whisper chunk of one V1 clip.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub(super) struct ClipScan {
+    pub audio: Audio,
+    /// Position in the 16 kHz PCM, independent of temporary files.
+    pub samples: u64,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) struct Checkpoint {
+    pub(super) track: Arc<[MainClip]>,
+    pub(super) vocabulary: String,
+    pub(super) transcribes: bool,
+    pub(super) clips: Vec<Arc<ClipScan>>,
+}
+
+impl Checkpoint {
+    pub(super) fn new(track: Vec<MainClip>, vocabulary: String, transcribes: bool) -> Self {
+        Self {
+            clips: vec![Arc::default(); track.len()],
+            track: track.into(),
+            vocabulary,
+            transcribes,
+        }
+    }
+
+    fn publish(&self, active: &Weak<Progress>) {
+        if let Some(progress) = active.upgrade() {
+            progress.lock().unwrap().checkpoint = Some(Arc::new(self.clone()));
+        }
+    }
+
+    /// The worker renames each finished chunk into place, in sequence order.
+    pub(super) fn read_chunks(
+        &mut self,
+        dir: &Path,
+        next: &mut usize,
+        active: &Weak<Progress>,
+    ) -> io::Result<()> {
+        #[derive(Deserialize)]
+        struct Chunk {
+            clip: usize,
+            samples: u64,
+            complete: bool,
+            words: Vec<Word>,
+        }
+        loop {
+            let path = dir.join(format!("chunk-{next}.json"));
+            let bytes = match fs::read(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                result => result?,
+            };
+            let chunk: Chunk = serde_json::from_slice(&bytes)?;
+            let clip = self
+                .clips
+                .get_mut(chunk.clip)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            let clip = Arc::make_mut(clip);
+            if clip.complete || chunk.samples <= clip.samples {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            clip.audio.words.extend(chunk.words);
+            clip.samples = chunk.samples;
+            clip.complete = chunk.complete;
+            *next += 1;
+            self.publish(active);
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 pub(super) struct Report {
     /// Pauses and words per V1 clip, relative to each clip's extracted audio.
     pub audio: Vec<Audio>,
@@ -81,8 +156,7 @@ pub(super) struct Report {
 }
 
 pub(super) fn scan(
-    track: &[MainClip],
-    phrases: &[String],
+    checkpoint: &mut Checkpoint,
     gpu: bool,
     active: &Weak<Progress>,
 ) -> io::Result<Report> {
@@ -93,11 +167,20 @@ pub(super) fn scan(
         builder.permissions(fs::Permissions::from_mode(0o700));
     }
     let dir = builder.prefix("scissors-speech-").tempdir()?;
-    let mut audio = Vec::new();
+    let track = checkpoint.track.clone();
+    let phrases = if checkpoint.transcribes {
+        phrases(&checkpoint.vocabulary)
+    } else {
+        Vec::new()
+    };
+    let mut finished = false;
     let mut notice = None;
     let mut decoded = Vec::new();
     for (index, clip) in track.iter().enumerate() {
-        let mut data = Audio::default();
+        if checkpoint.clips[index].complete {
+            finished = true;
+            continue;
+        }
         if let Some(stream) = clip.stream
             && let (Some(&(from, _)), Some(&(_, to))) = (clip.ranges.first(), clip.ranges.last())
         {
@@ -141,9 +224,14 @@ pub(super) fn scan(
                     .args(["-ar", "16000", "-ac", "1", "-f", "s16le"])
                     .arg(&pcm);
             }
-            match run(&mut command, active) {
+            match run(&mut command, active, || Ok(())) {
                 Ok(log) => {
-                    data.pauses = pauses(&log);
+                    let data = Arc::make_mut(&mut checkpoint.clips[index]);
+                    data.audio.pauses = pauses(&log);
+                    data.complete = phrases.is_empty();
+                    if data.complete {
+                        checkpoint.publish(active);
+                    }
                     decoded.push(index);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
@@ -153,13 +241,12 @@ pub(super) fn scan(
                 }
             }
         }
-        audio.push(data);
     }
-    let mut transcribed = false;
-    if decoded.is_empty() && notice.is_none() {
+    let mut transcribed = finished && checkpoint.transcribes;
+    if !finished && decoded.is_empty() && notice.is_none() {
         notice = Some("No unmuted V1 audio selected. Checked empty space only.");
     } else if !phrases.is_empty() && !decoded.is_empty() {
-        match transcribe(dir.path(), &decoded, &mut audio, phrases, gpu, active) {
+        match transcribe(dir.path(), &decoded, checkpoint, &phrases, gpu, active) {
             Ok(()) => transcribed = true,
             Err(Some(message)) => notice = Some(message),
             Err(None) => return Err(io::ErrorKind::Interrupted.into()),
@@ -167,7 +254,11 @@ pub(super) fn scan(
     }
     status(active, 2, 0.0);
     Ok(Report {
-        audio,
+        audio: checkpoint
+            .clips
+            .iter()
+            .map(|clip| clip.audio.clone())
+            .collect(),
         transcribed,
         notice,
     })
@@ -176,7 +267,7 @@ pub(super) fn scan(
 fn transcribe(
     dir: &Path,
     decoded: &[usize],
-    audio: &mut [Audio],
+    checkpoint: &mut Checkpoint,
     phrases: &[String],
     gpu: bool,
     active: &Weak<Progress>,
@@ -208,7 +299,17 @@ fn transcribe(
         .env("SCISSORS_WHISPER_LANGUAGE", SPEECH_LANGUAGE)
         .env("SCISSORS_WHISPER_DEVICE", if gpu { "cuda" } else { "cpu" })
         .args(["-I", "-c", include_str!("transcribe.py")]);
-    run(&mut command, active).map_err(|error| {
+    let offsets: Vec<_> = checkpoint.clips.iter().map(|clip| clip.samples).collect();
+    fs::write(
+        dir.join("offsets.json"),
+        serde_json::to_vec(&offsets).unwrap(),
+    )
+    .map_err(|_| Some("Cannot prepare Whisper timestamps."))?;
+    let mut next = 0;
+    run(&mut command, active, || {
+        checkpoint.read_chunks(dir, &mut next, active)
+    })
+    .map_err(|error| {
         Some(if error.kind() == io::ErrorKind::Interrupted {
             return None;
         } else if error.kind() == io::ErrorKind::NotFound {
@@ -219,16 +320,20 @@ fn transcribe(
             "Persian scan failed. Check the Whisper model and first-run download."
         })
     })?;
-    for &index in decoded {
-        let words = fs::read(dir.join(format!("{index}.json")))
-            .map_err(|_| Some("Missing Whisper timestamps."))?;
-        audio[index].words =
-            serde_json::from_slice(&words).map_err(|_| Some("Invalid Whisper timestamps."))?;
+    if decoded
+        .iter()
+        .any(|&index| !checkpoint.clips[index].complete)
+    {
+        return Err(Some("Missing Whisper timestamps."));
     }
     Ok(())
 }
 
-fn run(command: &mut Command, active: &Weak<Progress>) -> io::Result<String> {
+fn run(
+    command: &mut Command,
+    active: &Weak<Progress>,
+    mut collect: impl FnMut() -> io::Result<()>,
+) -> io::Result<String> {
     let progress = command.get_current_dir().map(|dir| dir.join("progress"));
     let mut log = tempfile::tempfile()?;
     let mut child = command
@@ -242,7 +347,13 @@ fn run(command: &mut Command, active: &Weak<Progress>) -> io::Result<String> {
             let _ = child.wait();
             return Err(io::ErrorKind::Interrupted.into());
         }
-        if let Some(status) = child.try_wait()? {
+        let exit_status = child.try_wait()?;
+        if let Err(error) = collect() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        if let Some(status) = exit_status {
             if !status.success() {
                 return Err(io::Error::other(status.to_string()));
             }

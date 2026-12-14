@@ -2,17 +2,33 @@
 //! against the current V1 layout, including any earlier accepted suggestions.
 use super::super::project::ClipPlacement;
 use scissors_core::{clip_time, types::TimelineSource};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-#[derive(Clone, Debug, PartialEq)]
-pub(in crate::app) struct MainClip {
-    pub id: String,
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(in crate::app) struct MainClip<Id = String> {
+    pub id: Id,
     pub path: String,
     pub stream: Option<u32>,
     pub offset: u64,
     pub length: u64,
     pub speed: f64,
     pub ranges: Vec<(f64, f64)>,
+}
+
+impl<Id> MainClip<Id> {
+    /// Project files refer to clip positions. The editor assigns fresh ids on every load.
+    pub(super) fn with_id<T>(&self, id: T) -> MainClip<T> {
+        MainClip {
+            id,
+            path: self.path.clone(),
+            stream: self.stream,
+            offset: self.offset,
+            length: self.length,
+            speed: self.speed,
+            ranges: self.ranges.clone(),
+        }
+    }
 }
 
 pub(in crate::app) fn main_track(
@@ -104,7 +120,7 @@ pub(in crate::app) fn gap_start(track: &[MainClip], index: usize) -> u64 {
         .map_or(0, |i| track[i].offset.saturating_add(track[i].length))
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct Word {
     pub start: f64,
     pub end: f64,
@@ -345,7 +361,7 @@ pub(super) fn suggestions(
     results
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub(super) struct Audio {
     pub pauses: Vec<(f64, f64)>,
     pub words: Vec<Word>,

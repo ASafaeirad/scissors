@@ -90,23 +90,8 @@ impl ScissorsRoot {
                 };
                 let length = track[0].ranges.iter().map(|(from, to)| to - from).sum();
                 let session = Session::new(track, vec![talk(length)], true, &self.persian_fillers);
-                let mut review = Review {
-                    list: gpui::ListState::new(
-                        session.paragraphs.len(),
-                        gpui::ListAlignment::Top,
-                        px(600.0),
-                    ),
-                    session,
-                    notice: None,
-                    current: None,
-                    show: Show::All,
-                    auto: true,
-                    preview: None,
-                    lane: std::rc::Rc::default(),
-                    width: std::rc::Rc::default(),
-                };
+                let mut review = Review::new(session, None, Some(4), Show::All, true);
                 review.session.decide(3, Fate::Keep);
-                review.current = Some(4);
                 self.project.cleanup.stage = Stage::Reviewing(Box::new(review));
             }
         }

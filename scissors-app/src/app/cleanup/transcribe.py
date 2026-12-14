@@ -47,11 +47,13 @@ chunk = 180 * rate
 context = 3 * rate
 paths = sorted(Path.cwd().glob("*.pcm"), key=lambda path: int(path.stem))
 total = sum(path.stat().st_size // 2 for path in paths)
+offsets = json.loads(Path("offsets.json").read_text(encoding="utf-8"))
 completed = 0
+sequence = 0
 for path in paths:
-    words = []
     length = path.stat().st_size // 2
-    for start in range(0, length, chunk):
+    for start in range(offsets[int(path.stem)], length, chunk):
+        words = []
         end = min(start + chunk, length)
         left = max(0, start - context)
         right = min(length, end + context)
@@ -79,6 +81,11 @@ for path in paths:
                         end=left / rate + float(word.end),
                         text=word.word,
                     ))
-    path.with_suffix(".json").write_text(json.dumps(words), encoding="utf-8")
+        # Publish only whole chunks. The editor can save these while Whisper runs.
+        result = dict(clip=int(path.stem), samples=end, complete=end == length, words=words)
+        pending = Path("chunk.tmp")
+        pending.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+        pending.replace(f"chunk-{sequence}.json")
+        sequence += 1
     path.unlink()
     completed += length
