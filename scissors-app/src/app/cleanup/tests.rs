@@ -618,16 +618,43 @@ fn paired_hesitations_are_independently_reviewable() {
     assert_eq!(items[2].position(&track), Some((2.2, 2.4)));
 }
 
+struct CleanupScreen(Entity<ScissorsRoot>);
+
+impl Render for CleanupScreen {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.0
+            .update(cx, |root, cx| root.render_cleanup(window, cx))
+    }
+}
+
+#[test]
+fn filler_word_input_spans_the_space_from_the_chips_to_the_switch() {
+    let mut app = gpui::TestAppContext::single();
+    let (_, cx) = app.add_window_view(|_, cx| {
+        CleanupScreen(cx.new(|_| {
+            let mut root = ScissorsRoot::new();
+            root.apply_cleanup_fixture(0);
+            root.persian_fillers.clear();
+            root.project.cleanup.rules.fillers = true;
+            root.project.cleanup.editing_words = true;
+            root
+        }))
+    });
+    for width in [1200.0, 1800.0] {
+        cx.simulate_resize(gpui::size(px(width), px(900.0)));
+        cx.update(|window, cx| window.draw(cx).clear());
+        let chip = cx.debug_bounds("cleanup-add-word").unwrap();
+        let switch = cx.debug_bounds("cleanup-fillers").unwrap();
+        let input = cx.debug_bounds("cleanup-words-input").unwrap();
+        let left_inset = input.left() - chip.left();
+        let right_inset = switch.right() - input.right();
+        assert!(left_inset > px(0.0) && left_inset < px(24.0), "{input:?}");
+        assert_eq!(left_inset, right_inset);
+    }
+}
+
 #[test]
 fn transcript_timestamps_share_the_reading_edge_during_scan_and_review() {
-    struct CleanupScreen(Entity<ScissorsRoot>);
-    impl Render for CleanupScreen {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            self.0
-                .update(cx, |root, cx| root.render_cleanup(window, cx))
-        }
-    }
-
     let mut app = gpui::TestAppContext::single();
     let (screen, cx) = app.add_window_view(|_, cx| {
         CleanupScreen(cx.new(|_| {

@@ -487,6 +487,7 @@ impl ScissorsRoot {
             .container(scheme.surface_container)
             .supporting_text("Saved on this computer. Matching is whole words only.")
             .build(scheme, window, cx)
+            .w_full()
     }
 
     #[expect(
@@ -649,11 +650,7 @@ impl ScissorsRoot {
             cx,
         ));
         if rules.fillers {
-            fillers = fillers.child(
-                div()
-                    .pl(rem(44.0))
-                    .child(self.word_chips(scheme, false, window, cx)),
-            );
+            fillers = fillers.child(self.word_chips(scheme, false, window, cx).pl(rem(44.0)));
         }
         let message = if !rules.pauses && !rules.fillers {
             Some((

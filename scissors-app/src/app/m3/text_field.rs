@@ -202,7 +202,6 @@ impl TextField {
 
         let field_box = div()
             .relative()
-            .w_full()
             .h(theme::ui_rem(FIELD_HEIGHT))
             .flex()
             .items_center()
@@ -246,7 +245,15 @@ impl TextField {
             })
             // GPUI paints a div's border after its children. Paint the floating label as a
             // sibling of the bordered box so its background actually cuts the outline.
-            .child(div().relative().w_full().child(field_box).child(label))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .items_stretch()
+                    .child(field_box)
+                    .child(label),
+            )
             .when_some(supporting, |this, supporting| {
                 this.child(
                     div()
