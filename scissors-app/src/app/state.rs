@@ -90,6 +90,7 @@ impl ScissorsRoot {
             file_queue: FileQueue::new(),
             project: project::Project {
                 enabled: true,
+                cleanup_gpu: true,
                 ..project::Project::default()
             },
             conversion_events: ConversionEventState::new(),
