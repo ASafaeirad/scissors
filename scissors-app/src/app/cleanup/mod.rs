@@ -14,7 +14,7 @@ use review::{Fate, Session, Show};
 use scissors_core::types::TimelineSource;
 
 pub(super) use saved::SavedCleanup;
-pub(super) use view::toolbar;
+pub(super) use view::{EdgeDrag, bands, toolbar, toolbar_chip};
 
 #[derive(Default)]
 pub(super) struct Cleanup {
@@ -27,6 +27,8 @@ pub(super) struct Cleanup {
     /// The one phrase being typed in the new-word field, before it becomes a word of its own.
     pub(super) word_draft: String,
     pub(super) notice: Option<&'static str>,
+    /// The review's bands and bar are hidden from the editor's timeline.
+    pub(super) timeline_hidden: bool,
 }
 
 #[derive(Default)]
@@ -103,7 +105,7 @@ pub(super) enum View {
     Scanning(f32),
     Loading,
     Paused,
-    Ready(usize),
+    Ready(Box<view::Suggestions>),
     Changed,
 }
 
@@ -162,9 +164,7 @@ impl ScissorsRoot {
             _ if self.cleanup_loading() => View::Loading,
             _ if self.cleanup_layout_changed(clips) => View::Changed,
             Stage::Paused(_) => View::Paused,
-            Stage::Reviewing(review) => {
-                View::Ready(review.session.count(&cleanup.rules, Fate::Remove))
-            }
+            Stage::Reviewing(review) => View::Ready(Box::new(self.timeline_suggestions(review))),
         }
     }
 
@@ -530,8 +530,9 @@ impl ScissorsRoot {
             return;
         };
         let entry = &review.session.entries[index];
-        let (start, end) = entry.range;
         let cut = review.session.cut_range(index, rules);
+        // Dragged edges can reach past the suggestion. Listen covers both.
+        let (start, end) = (entry.range.0.min(cut.0), entry.range.1.max(cut.1));
         let id = entry.item.clip.clone();
         let duration = self.project_duration();
         let (time, preview) = match play {

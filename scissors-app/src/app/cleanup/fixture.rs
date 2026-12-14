@@ -48,7 +48,8 @@ fn talk(length: f64) -> Audio {
 }
 
 impl ScissorsRoot {
-    /// `stage` 0 shows setup, 1 a scan in progress and 2 the review.
+    /// `stage` 0 shows setup, 1 a scan in progress, 2 the review and 3 the review on the
+    /// editor's timeline, zoomed in on a refined pause.
     pub(in crate::app) fn apply_cleanup_fixture(&mut self, stage: usize) {
         self.apply_preview_ready_fixture();
         let mut video = self.file_queue.selected_file().unwrap().clone();
@@ -93,7 +94,30 @@ impl ScissorsRoot {
                 let mut review = Review::new(session, None, Some(4), Show::All, true);
                 review.session.decide(3, Fate::Keep);
                 self.project.cleanup.stage = Stage::Reviewing(Box::new(review));
+                if stage == 3 {
+                    self.project.cleanup.open = false;
+                    self.timeline_fixture_review();
+                }
             }
         }
+    }
+
+    fn timeline_fixture_review(&mut self) {
+        let rules = self.project.cleanup.rules.clone();
+        let Some(review) = self.review_mut() else {
+            return;
+        };
+        let index = 6;
+        review.current = Some(index);
+        let (start, end) = review.session.cut_range(index, &rules);
+        review.session.move_edge(index, true, start - 0.15, &rules);
+        review.session.move_edge(index, false, end + 0.1, &rules);
+        self.preview_ui.project_timeline_view =
+            project_timeline::TimelineView::from_saved_span(40.0);
+        self.preview_ui.playback.sync_media(MediaSnapshot {
+            current_time: start,
+            duration: self.project_duration(),
+            paused: true,
+        });
     }
 }

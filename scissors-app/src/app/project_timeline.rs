@@ -38,7 +38,7 @@ impl TimelineView {
         }
     }
 
-    fn fraction(self, time: f64) -> f32 {
+    pub(super) fn fraction(self, time: f64) -> f32 {
         crate::numeric::f64_to_f32((time - self.start) / self.span)
     }
 
@@ -557,14 +557,20 @@ struct ClipDrag {
 
 /// Keep the initial pointer-to-edge distance throughout the resize.
 #[derive(Clone)]
-struct TrimPointer {
+pub(super) struct TrimPointer {
     down_x: Rc<Cell<Pixels>>,
     edge: f64,
     view: TimelineView,
 }
 
 impl TrimPointer {
-    fn new(id: &str, edge: f64, view: TimelineView, window: &mut Window, cx: &mut App) -> Self {
+    pub(super) fn new(
+        id: &str,
+        edge: f64,
+        view: TimelineView,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         let down_x = window.use_keyed_state(format!("{id}-down-x"), cx, |_, _| {
             Rc::new(Cell::new(px(0.0)))
         });
@@ -575,7 +581,15 @@ impl TrimPointer {
         }
     }
 
-    fn time(&self, position: Point<Pixels>, bounds: Bounds<Pixels>) -> Option<GestureTime> {
+    pub(super) const fn view(&self) -> TimelineView {
+        self.view
+    }
+
+    pub(super) fn time(
+        &self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+    ) -> Option<GestureTime> {
         let width = f64::from(bounds.size.width.as_f32());
         let delta = f64::from((position.x - self.down_x.get()).as_f32());
         (width > 0.0).then(|| GestureTime {
@@ -725,7 +739,7 @@ const VIDEO_LANE_HEIGHT: f32 = 90.0;
 const AUDIO_LANE_HEIGHT: f32 = 48.0;
 const LANE_GAP: f32 = 4.0;
 /// Clips sit this far inside their lane.
-const CLIP_INSET: f32 = 3.0;
+pub(super) const CLIP_INSET: f32 = 3.0;
 const CLIP_HEADER_HEIGHT: f32 = 18.0;
 const CLIP_CORNER_RADIUS: f32 = shape::CORNER_MEDIUM;
 // GPUI caps the radius at half the height of the painted header.
@@ -734,7 +748,7 @@ const VIDEO_CLIP_HEADER_HEIGHT: f32 = 2.0 * CLIP_CORNER_RADIUS;
 const VIDEO_WAVEFORM_HEIGHT: f32 = 32.0;
 /// Audio clips fill the space under their header with the waveform.
 const AUDIO_WAVEFORM_HEIGHT: f32 = AUDIO_LANE_HEIGHT - CLIP_HEADER_HEIGHT - 2.0 * CLIP_INSET;
-const TRIM_HANDLE_WIDTH: f32 = 12.0;
+pub(super) const TRIM_HANDLE_WIDTH: f32 = 12.0;
 const TRIM_RAIL_WIDTH: f32 = 5.0;
 const ROLL_HANDLE_WIDTH: f32 = 6.0;
 const TRIM_RAIL_INSET: f32 = ROLL_HANDLE_WIDTH / (2.0 * TRIM_HANDLE_WIDTH);
@@ -819,6 +833,7 @@ pub(super) fn project_timeline(
             }
         }))
         .child(toolbar(state, window, cx))
+        .children(cleanup::toolbar(state, window, cx))
         .child(
             div()
                 .flex()
@@ -870,9 +885,6 @@ fn toolbar(
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
     let scheme = &state.scheme;
-    if !matches!(state.cleanup, cleanup::View::Closed) {
-        return cleanup::toolbar(state, window, cx);
-    }
     let fit_span = state.duration.max(1.0);
     div()
         .w_full()
@@ -953,7 +965,8 @@ fn toolbar(
                     }
                 })),
         )
-        .child(
+        // A review on the timeline replaces the way into the full screen with its toggle.
+        .child(cleanup::toolbar_chip(state, window, cx).unwrap_or_else(|| {
             m3::Button::new(
                 "timeline-cleanup",
                 "Clean up speech",
@@ -973,8 +986,8 @@ fn toolbar(
             .on_click(cx.listener(|root, _, _, cx| {
                 root.open_cleanup(cx);
                 cx.notify();
-            })),
-        )
+            }))
+        }))
         .child(
             m3::Chip::new("preview-axis-toggle", "Preview axis", m3::ChipKind::Filter)
                 .selected(state.preview_axis_enabled)
@@ -1527,6 +1540,14 @@ fn lanes(
                 }
             }),
         )
+        .on_drag_move(
+            cx.listener(|root, event: &DragMoveEvent<cleanup::EdgeDrag>, _, cx| {
+                let drag = event.drag(cx).clone();
+                if root.drag_cleanup_edge(&drag, event.event.position, event.bounds, cx) {
+                    cx.notify();
+                }
+            }),
+        )
         .children(
             order
                 .iter()
@@ -1667,6 +1688,7 @@ fn lane(
                 .into_iter()
                 .map(|(placement, source, file)| clip(state, placement, source, file, window, cx)),
         )
+        .children(cleanup::bands(state, index, window, cx))
         .children(seams)
 }
 
@@ -1970,7 +1992,11 @@ fn clip(
         })
 }
 
-fn trim_handle(id: &str, label: &'static str, pointer: &TrimPointer) -> gpui::Stateful<gpui::Div> {
+pub(super) fn trim_handle(
+    id: &str,
+    label: &'static str,
+    pointer: &TrimPointer,
+) -> gpui::Stateful<gpui::Div> {
     let down_x = Rc::clone(&pointer.down_x);
     div()
         .id(id.to_owned())
@@ -2353,6 +2379,21 @@ mod tests {
             }
             cx.notify();
         });
+        // The review waits on the timeline: a band selects its suggestion, the bar steps.
+        click(cx, "cleanup-band-0");
+        root.read_with(cx, |root, _| {
+            assert!(!root.project.cleanup.open);
+            assert!(root.preview_ui.playback.current_time().abs() < 0.001);
+        });
+        click(cx, "timeline-cleanup-next");
+        root.read_with(cx, |root, _| {
+            assert!((root.preview_ui.playback.current_time() - 11.0).abs() < 0.001);
+        });
+        click(cx, "timeline-cleanup-suggestions");
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(cx.debug_bounds("timeline-cleanup-bar").is_none());
+        assert!(cx.debug_bounds("cleanup-band-0").is_none());
+        click(cx, "timeline-cleanup-suggestions");
         click(cx, "cleanup-show");
         root.read_with(cx, |root, _| {
             assert!(root.project.cleanup.open);
