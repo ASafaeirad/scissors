@@ -904,20 +904,16 @@ fn toolbar(
                 })),
         )
         .child(
-            m3::Button::new(
-                "timeline-split",
-                "Split at playhead",
-                m3::ButtonVariant::Tonal,
-            )
-            .icon(Symbol::ContentCut)
-            .size(m3::ButtonSize::ExtraSmall)
-            .enabled(state.can_split())
-            .build(scheme, window, cx)
-            .on_click(cx.listener(|root, _, _, cx| {
-                if root.split_project_clip_at_playhead() {
-                    cx.notify();
-                }
-            })),
+            m3::IconButton::new("timeline-split", Symbol::ContentCut, "Split at playhead")
+                .variant(m3::IconButtonVariant::Tonal)
+                .size(m3::IconButtonSize::ExtraSmall)
+                .enabled(state.can_split())
+                .build(scheme, window, cx)
+                .on_click(cx.listener(|root, _, _, cx| {
+                    if root.split_project_clip_at_playhead() {
+                        cx.notify();
+                    }
+                })),
         )
         .child(
             m3::IconButton::new(
