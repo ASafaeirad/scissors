@@ -183,9 +183,6 @@ impl TextField {
                 .px(theme::ui_rem(RAISED_LABEL_PADDING))
                 .bg(color(container))
                 .m3_type(typography::BODY_SMALL)
-                .text_color(color(colors.label))
-                .whitespace_nowrap()
-                .child(label)
         } else {
             div()
                 .absolute()
@@ -195,10 +192,10 @@ impl TextField {
                 .flex()
                 .items_center()
                 .m3_type(typography::BODY_LARGE)
-                .text_color(color(colors.label))
-                .whitespace_nowrap()
-                .child(label)
-        };
+        }
+        .text_color(color(colors.label))
+        .whitespace_nowrap()
+        .child(label);
 
         let field_box = div()
             .relative()
@@ -233,7 +230,6 @@ impl TextField {
                 )
             });
 
-        let supporting = error.or(supporting);
         let field = div()
             .id(id)
             .relative()
@@ -254,7 +250,7 @@ impl TextField {
                     .child(field_box)
                     .child(label),
             )
-            .when_some(supporting, |this, supporting| {
+            .when_some(error.or(supporting), |this, supporting| {
                 this.child(
                     div()
                         .pt(theme::ui_rem(SUPPORTING_TOP))

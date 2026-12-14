@@ -80,13 +80,10 @@ impl ScissorsRoot {
         let handled = match key {
             "a" if select_all => self.select_all_project_clips(),
             _ if speed_shortcut => self.cycle_preview_playback_rate(!modifiers.shift, Some(cx)),
-            "z" | "y" if history_shortcut => {
-                if key == "y" || modifiers.shift {
-                    self.redo_timeline_edit()
-                } else {
-                    self.undo_timeline_edit()
-                }
+            "z" | "y" if history_shortcut && (key == "y" || modifiers.shift) => {
+                self.redo_timeline_edit()
             }
+            "z" if history_shortcut => self.undo_timeline_edit(),
             "d" | "delete" | "backspace" if self.project.enabled => {
                 self.remove_selected_project_clips(window, cx)
             }

@@ -552,7 +552,7 @@ impl PreviewPlaybackState {
     }
 
     #[must_use]
-    pub(crate) fn seek_once_to_time(&mut self, time: f64) -> PlaybackMediaCommand {
+    pub(crate) const fn seek_once_to_time(&mut self, time: f64) -> PlaybackMediaCommand {
         if self.is_image {
             return PlaybackMediaCommand::none();
         }
