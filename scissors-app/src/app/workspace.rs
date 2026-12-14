@@ -336,6 +336,7 @@ const TOOLS: [(Symbol, &str); 3] = [
     (Symbol::Movie, "Video"),
     (Symbol::VolumeUp, "Audio"),
 ];
+pub(super) const LIBRARY_TOOL: usize = 0;
 /// Index of the Video tool in [`TOOLS`].
 const VIDEO_TOOL: usize = 1;
 const AUDIO_TOOL: usize = 2;
@@ -367,7 +368,7 @@ pub(super) fn workspace_view(
     let project = preview_props.project.as_ref();
     let project_enabled = project.is_some();
     let rail = navigation_rail(state.tool, scheme, window, cx);
-    let side = if state.tool == 0 {
+    let side = if state.tool == LIBRARY_TOOL {
         library_panel(
             if project_enabled {
                 &project.unwrap().library
@@ -505,7 +506,11 @@ pub(super) fn workspace_view(
                 .gap(theme::ui_rem(spacing::SPACE_3))
                 .child(
                     div()
-                        .w(theme::ui_rem(if state.tool == 0 { 320.0 } else { 380.0 }))
+                        .w(theme::ui_rem(if state.tool == LIBRARY_TOOL {
+                            320.0
+                        } else {
+                            380.0
+                        }))
                         .flex_none()
                         .min_h_0()
                         .h_full()

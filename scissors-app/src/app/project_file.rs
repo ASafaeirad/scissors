@@ -8,6 +8,7 @@ use super::cleanup::{Cleanup, SavedCleanup};
 use super::m3::M3Text;
 use super::project::{ClipPlacement, ClipState, Project};
 use super::project_tracks::{Track, TrackKind, Tracks};
+use super::workspace::LIBRARY_TOOL;
 use super::*;
 use crate::app_persistence::write_bytes_atomically;
 use crate::material::typography;
@@ -968,6 +969,7 @@ impl ScissorsRoot {
                 Some("Finish or cancel the export before starting a new project.".to_string());
             return;
         }
+        self.workspace_ui.tool = LIBRARY_TOOL;
         if let Err(error) = self.clear_preview_runtime(cx) {
             eprintln!("Failed to stop the FFmpeg preview runtime: {error}");
         }
@@ -1649,6 +1651,9 @@ mod tests {
         });
         root.update(&mut app, |root, cx| {
             root.project.output_name = "Edited before new".into();
+            let clip_id = root.project.clips[0].id.clone();
+            assert!(root.select_project_clip(&clip_id));
+            assert_ne!(root.workspace_ui.tool, LIBRARY_TOOL);
             root.request_new_project(cx);
         });
         app.run_until_parked();
@@ -1662,6 +1667,7 @@ mod tests {
             assert!(root.project.path.is_none());
             assert!(root.project.confirm_discard.is_none());
             assert!(root.project_snapshot().is_empty());
+            assert_eq!(root.workspace_ui.tool, LIBRARY_TOOL);
             assert!(root.project.output_name.is_empty());
             assert!(!root.project_has_unsaved_changes());
             assert!(root.project.error.is_none());
@@ -1698,6 +1704,8 @@ mod tests {
         });
         root.update(&mut app, |root, cx| {
             root.project.output_name = "Untitled edit".into();
+            let clip_id = root.project.clips[0].id.clone();
+            assert!(root.select_project_clip(&clip_id));
             cx.notify();
         });
         app.run_until_parked();
@@ -1711,6 +1719,7 @@ mod tests {
             let root = root.read(cx);
             matches!(root.project.confirm_discard, Some(ProjectReplacement::New))
                 && !root.project_snapshot().is_empty()
+                && root.workspace_ui.tool != LIBRARY_TOOL
         }));
 
         root.update(&mut app, ScissorsRoot::confirm_discard_and_replace);
@@ -1720,6 +1729,7 @@ mod tests {
             assert!(root.project.confirm_discard.is_none());
             assert!(root.project.path.is_none());
             assert!(root.project_snapshot().is_empty());
+            assert_eq!(root.workspace_ui.tool, LIBRARY_TOOL);
         });
         assert!(!state_dir.join(RECOVERY_FILE).exists());
         std::fs::remove_dir_all(dir).unwrap();
