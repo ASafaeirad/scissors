@@ -134,11 +134,10 @@ impl ScissorsRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        self.sync_cleanup_vocabulary();
         let scheme = m3::scheme(self.appearance.color_theme, cx);
         let track = self.cleanup_layout();
         let body = match &self.project.cleanup.stage {
-            Stage::Setup => self.cleanup_setup(&scheme, &track, window, cx),
+            Stage::Setup | Stage::Paused(_) => self.cleanup_setup(&scheme, &track, window, cx),
             Stage::Scanning(progress) => {
                 let status = progress.lock().unwrap().clone();
                 self.cleanup_scanning(&scheme, &track, &status, window, cx)
@@ -156,6 +155,12 @@ impl ScissorsRoot {
             .text_color(color(scheme.on_surface))
             .m3_type(typography::BODY_MEDIUM)
             .child(self.cleanup_header(&scheme, &track, window, cx))
+            .children(
+                self.project
+                    .error
+                    .as_ref()
+                    .map(|message| notice_box(&scheme, Symbol::Warning, message.clone())),
+            )
             .child(body)
             .child(self.cleanup_strip(&scheme, &track, cx))
     }
@@ -180,17 +185,33 @@ impl ScissorsRoot {
                 cx.notify();
             }));
         let cancel = |window: &mut Window, cx: &mut Context<Self>| {
-            Button::new("cleanup-cancel", "Cancel", ButtonVariant::Text)
+            Button::new(
+                "cleanup-cancel",
+                if matches!(cleanup.stage, Stage::Reviewing(_)) {
+                    "Discard review"
+                } else {
+                    "Cancel"
+                },
+                ButtonVariant::Text,
+            )
+            .build(scheme, window, cx)
+            .debug_selector(|| "cleanup-cancel".into())
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.close_cleanup(true, cx);
+                cx.notify();
+            }))
+        };
+        let save = |window: &mut Window, cx: &mut Context<Self>| {
+            Button::new("cleanup-save", "Save project", ButtonVariant::Tonal)
                 .build(scheme, window, cx)
-                .debug_selector(|| "cleanup-cancel".into())
-                .on_click(cx.listener(|root, _, _, cx| {
-                    root.close_cleanup(true, cx);
-                    cx.notify();
+                .debug_selector(|| "cleanup-save".into())
+                .on_click(cx.listener(|root, _, window, cx| {
+                    root.save_project(false, window, cx);
                 }))
         };
         let actions = div().flex().items_center().gap(rem(spacing::SPACE_2));
         let actions = match &cleanup.stage {
-            Stage::Setup => actions.child(cancel(window, cx)),
+            Stage::Setup | Stage::Paused(_) => actions.child(cancel(window, cx)),
             Stage::Scanning(progress) => {
                 let fraction = progress.lock().unwrap().overall();
                 actions
@@ -215,12 +236,7 @@ impl ScissorsRoot {
                                 ),
                             ),
                     )
-                    .child(
-                        Button::new("cleanup-apply", "Apply cuts", ButtonVariant::Filled)
-                            .icon(Symbol::ContentCut)
-                            .enabled(false)
-                            .build(scheme, window, cx),
-                    )
+                    .child(save(window, cx))
             }
             Stage::Reviewing(review) => {
                 let stale = self.cleanup_stale();
@@ -237,6 +253,7 @@ impl ScissorsRoot {
                             })),
                     )
                     .child(cancel(window, cx))
+                    .child(save(window, cx))
                     .child(
                         Button::new(
                             "cleanup-apply",
@@ -378,7 +395,16 @@ impl ScissorsRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let words = model::phrases(&self.persian_fillers);
+        let words = match &self.project.cleanup.stage {
+            Stage::Scanning(progress) => progress
+                .lock()
+                .unwrap()
+                .checkpoint
+                .as_ref()
+                .map(|scan| model::phrases(&scan.vocabulary)),
+            _ => None,
+        }
+        .unwrap_or_else(|| model::phrases(self.cleanup_vocabulary()));
         let editing = self.project.cleanup.editing_words;
         let editable = !matches!(self.project.cleanup.stage, Stage::Scanning(_));
         let mut chips = div().flex().flex_wrap().gap(rem(spacing::SPACE_2));
@@ -433,7 +459,7 @@ impl ScissorsRoot {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let focus = self.ensure_text_input_focus(ScissorsTextInputKind::PersianFillers, cx);
-        let value = self.persian_fillers.clone();
+        let value = self.cleanup_vocabulary().to_owned();
         let focused = focus.is_focused(window);
         let colors = m3::text_field_colors(focused, false, scheme);
         let input = input::m3_text_input(
@@ -658,7 +684,7 @@ impl ScissorsRoot {
                     .child(label(
                         typography::BODY_MEDIUM,
                         scheme.on_surface_variant,
-                        "We'll transcribe the speech and mark these for you. Nothing is cut until you review and apply, and you can change all of this after the scan.",
+                        "The project saves your scan, transcript and review progress. Nothing is cut until you apply the changes.",
                     ).max_w(rem(520.0))),
             )
             .child(pauses)
@@ -1078,7 +1104,11 @@ impl ScissorsRoot {
                 .child(label(
                     typography::BODY_SMALL,
                     scheme.on_surface_variant,
-                    "The timeline shows when the scan is done.",
+                    if status.transcribes {
+                        "The project saves each completed three-minute section of speech. You can resume from the timeline after reopening."
+                    } else {
+                        "The project saves each completed clip. You can resume from the timeline after reopening."
+                    },
                 ))
                 .child(
                     div().child(
@@ -1119,10 +1149,9 @@ impl ScissorsRoot {
         let saved = session.saved(&rules);
         let show = review.show;
         let transcribed = session.transcribed;
-        let notice = review.notice;
+        let notice = review.notice.clone();
         let list = review.list.clone();
         let width = review.width.clone();
-        let paragraph_count = session.paragraphs.len();
         let first_unsure = session
             .entries
             .iter()
@@ -1434,7 +1463,7 @@ impl ScissorsRoot {
                 .relative()
                 .px(rem(spacing::SPACE_4))
                 .pt(rem(spacing::SPACE_2))
-                .child(width_probe(&width, &list, paragraph_count))
+                .child(width_probe(&width, &list))
                 .child(
                     gpui::list(
                         list,
@@ -1883,7 +1912,7 @@ impl ScissorsRoot {
                 .child(text)
         };
         match &cleanup.stage {
-            Stage::Setup => strip
+            Stage::Setup | Stage::Paused(_) => strip
                 .child(ruler_row)
                 .child(
                     div()
@@ -2099,7 +2128,7 @@ fn columns(left: gpui::Div, middle: gpui::Div, right: gpui::Div) -> gpui::Div {
         .child(right)
 }
 
-fn notice_box(scheme: &ColorScheme, symbol: Symbol, text: &'static str) -> gpui::Div {
+fn notice_box(scheme: &ColorScheme, symbol: Symbol, text: impl Into<SharedString>) -> gpui::Div {
     div()
         .flex()
         .items_start()
@@ -2405,7 +2434,7 @@ fn break_lines(widths: &[f32], space: f32, width: f32) -> Vec<Range<usize>> {
 
 /// Keeps `width` at the transcript list's width and lays the list out again when it changes.
 /// GPUI's text wrapping misplaces breaks in right-to-left lines, so paragraphs break their own.
-fn width_probe(width: &Rc<Cell<Pixels>>, list: &gpui::ListState, count: usize) -> impl IntoElement {
+fn width_probe(width: &Rc<Cell<Pixels>>, list: &gpui::ListState) -> impl IntoElement {
     let width = width.clone();
     let list = list.clone();
     gpui::canvas(
@@ -2413,7 +2442,7 @@ fn width_probe(width: &Rc<Cell<Pixels>>, list: &gpui::ListState, count: usize) -
             let inner = bounds.size.width;
             if (width.get() - inner).abs() > px(0.5) {
                 width.set(inner);
-                list.reset(count);
+                list.remeasure();
                 window.refresh();
             }
         },

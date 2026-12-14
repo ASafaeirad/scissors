@@ -16,13 +16,15 @@ pub(in crate::app) fn toolbar(
             Some(fraction),
             "Show scan",
         ),
+        View::Loading => ("Loading V1 clips…".into(), None, "Resume"),
+        View::Paused => ("Scan paused".into(), None, "Resume scan"),
         View::Ready(cuts) => (
             format!(
                 "Scan complete. {} cuts ready to review.",
                 review::count(cuts)
             ),
             None,
-            "Review suggestions",
+            "Resume review",
         ),
         View::Changed => (CHANGED.to_owned(), None, "Scan again"),
     };
@@ -57,7 +59,7 @@ pub(in crate::app) fn toolbar(
             Button::new("cleanup-show", action, ButtonVariant::Tonal)
                 .size(ButtonSize::ExtraSmall)
                 .icon(Symbol::RateReview)
-                .enabled(state.enabled)
+                .enabled(state.enabled && !matches!(state.cleanup, View::Loading))
                 .build(scheme, window, cx)
                 .debug_selector(|| "cleanup-show".into())
                 .on_click(cx.listener(|root, _, _, cx| {

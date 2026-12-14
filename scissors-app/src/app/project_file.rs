@@ -4,6 +4,7 @@
 //! project output and playhead as versioned JSON. Media are referenced by path, not copied.
 //! Metadata and thumbnails are probed again on open, so a moved or deleted source shows up as
 //! an error clip.
+use super::cleanup::{Cleanup, SavedCleanup};
 use super::m3::M3Text;
 use super::project::{ClipPlacement, ClipState, Project};
 use super::project_tracks::{Track, TrackKind, Tracks};
@@ -41,6 +42,8 @@ pub(super) struct ProjectFile {
     selected_clip: Option<usize>,
     playhead_millis: u64,
     timeline_controls: SavedTimelineControls,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cleanup: Option<SavedCleanup>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -155,6 +158,7 @@ pub(super) struct RestoredProject {
     pub(super) output: ConversionConfig,
     pub(super) output_name: String,
     pub(super) selected: Option<String>,
+    cleanup: Cleanup,
 }
 
 impl ProjectFile {
@@ -214,6 +218,12 @@ impl ProjectFile {
             selected_clip,
             playhead_millis: 0,
             timeline_controls: SavedTimelineControls::default(),
+            cleanup: project.cleanup.saved_cleanup(
+                project
+                    .clips
+                    .with_instances(instances)
+                    .map(|(clip, _)| clip),
+            ),
         }
     }
 
@@ -287,6 +297,10 @@ impl ProjectFile {
             .or_else(|| clips.last())
             .map(|clip| clip.placement.id.clone());
         RestoredProject {
+            cleanup: self
+                .cleanup
+                .and_then(|cleanup| cleanup.restore(&clips))
+                .unwrap_or_default(),
             library,
             clips,
             tracks,
@@ -329,7 +343,12 @@ impl ProjectFile {
 
     pub(super) fn write(&self, path: &Path) -> Result<(), ProjectFileError> {
         self.validate()?;
-        let json = serde_json::to_vec_pretty(self)?;
+        // Avoid spending most of the file size budget on whitespace around word timestamps.
+        let json = if self.cleanup.is_some() {
+            serde_json::to_vec(self)?
+        } else {
+            serde_json::to_vec_pretty(self)?
+        };
         if json.len() as u64 > MAX_PROJECT_FILE_BYTES {
             return Err(ProjectFileError::TooLarge);
         }
@@ -1065,7 +1084,7 @@ impl ScissorsRoot {
         self.project.library = restored.library;
         self.project.tracks = restored.tracks;
         self.project.history.clear();
-        self.project.cleanup = super::cleanup::Cleanup::default();
+        self.project.cleanup = restored.cleanup;
         self.project.output = restored.output;
         self.project.output_name = restored.output_name;
         self.project.enabled = true;

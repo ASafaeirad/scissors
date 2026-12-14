@@ -2305,6 +2305,24 @@ mod tests {
             assert!((root.preview_ui.playback.current_time() - 11.0).abs() < 0.001);
             assert_eq!(root.project.history.revision, history);
         });
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("speech.scissors");
+        root.update(cx, |root, _| root.project.path = Some(path.clone()));
+        click(cx, "cleanup-save");
+        let saved = super::super::project_file::ProjectFile::read(&path).unwrap();
+        root.update(cx, |root, cx| {
+            let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+            root.replace_project(path, saved).unwrap();
+            for clip in root.project.clips.iter() {
+                root.source_metadata.mark_ready(&clip.id, metadata.clone());
+            }
+            cx.notify();
+        });
+        click(cx, "cleanup-show");
+        root.read_with(cx, |root, _| {
+            assert!(root.project.cleanup.open);
+            assert!((root.preview_ui.playback.current_time() - 11.0).abs() < 0.001);
+        });
         click(cx, "cleanup-apply");
         root.update(cx, |root, _| {
             assert!(!root.project.cleanup.open);

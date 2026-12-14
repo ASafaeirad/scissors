@@ -177,7 +177,7 @@ impl ScissorsRoot {
                         .and_then(|field| metadata_field_value(config, field).map(str::to_string))
                 })
                 .unwrap_or_default(),
-            ScissorsTextInputKind::PersianFillers => self.persian_fillers.clone(),
+            ScissorsTextInputKind::PersianFillers => self.cleanup_vocabulary().to_owned(),
             ScissorsTextInputKind::PresetName => self.settings_ui.preset_name_draft.clone(),
             ScissorsTextInputKind::ExportAudioBitrate
             | ScissorsTextInputKind::ExportVideoCustomWidth
@@ -284,6 +284,7 @@ impl ScissorsRoot {
             }
             ScissorsTextInputKind::PersianFillers => {
                 candidate.clone_into(&mut self.persian_fillers);
+                self.sync_cleanup_vocabulary();
                 Some(self.persian_fillers.clone())
             }
             ScissorsTextInputKind::PresetName => {

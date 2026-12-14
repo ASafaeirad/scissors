@@ -3,7 +3,9 @@
 //! Nothing here touches the timeline. Suggestions keep their source times; `Entry::range` is
 //! their project position on the V1 layout the scan saw, which stays fixed while reviewing.
 use super::model::{Audio, AudioKind, Finding, MainClip, Suggestion, Word, suggestions};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 /// Pause lengths a user can require, in project seconds.
 pub(super) const THRESHOLDS: [f64; 3] = [0.5, 1.0, 2.0];
@@ -14,7 +16,8 @@ const REMOVED: f64 = 0.08;
 /// Scans pad each pause by this much on either side.
 const PAUSE_PADDING: f64 = 0.08;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(in crate::app) struct Rules {
     pub pauses: bool,
     pub threshold: usize,
@@ -36,7 +39,8 @@ impl Default for Rules {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) enum Fate {
     Remove,
     Keep,
@@ -53,7 +57,8 @@ pub(super) enum Kind {
     Unsure,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) enum Show {
     #[default]
     All,
@@ -70,6 +75,7 @@ pub(super) struct Entry {
     /// The phrase from the user's list, for filler words.
     pub word: Option<String>,
     speed: f64,
+    pub key: DecisionKey,
 }
 
 impl Entry {
@@ -142,7 +148,7 @@ pub(super) struct Paragraph {
 /// One scan's results with the user's staged decisions.
 pub(super) struct Session {
     pub track: Vec<MainClip>,
-    pub audio: Vec<Audio>,
+    pub audio: Arc<[Audio]>,
     /// Whether the speech was transcribed.
     pub transcribed: bool,
     /// The filler list the entries were matched against.
@@ -151,28 +157,28 @@ pub(super) struct Session {
     pub paragraphs: Vec<Paragraph>,
     /// The paragraph holding each entry's mark.
     pub entry_paragraph: Vec<Option<usize>>,
-    decisions: HashMap<(String, u64, u64), Fate>,
-    history: Vec<((String, u64, u64), Option<Fate>)>,
+    decisions: HashMap<DecisionKey, Fate>,
+    pub history: Vec<(DecisionKey, Fate)>,
 }
 
-fn key(item: &Suggestion) -> (String, u64, u64) {
-    let (start, end) = match item.finding {
-        Finding::Gap => (-1.0f64, -1.0f64),
-        Finding::Audio { start, end, .. } => (start, end),
-    };
-    (item.clip.clone(), start.to_bits(), end.to_bits())
+/// A V1 position and a millisecond-aligned source range survive both vocabulary
+/// changes and project reloads. A missing range identifies the gap before the clip.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub(super) struct DecisionKey {
+    pub clip: usize,
+    range: Option<(u64, u64)>,
 }
 
 impl Session {
     pub(super) fn new(
         track: Vec<MainClip>,
-        audio: Vec<Audio>,
+        audio: impl Into<Arc<[Audio]>>,
         transcribed: bool,
         vocabulary: &str,
     ) -> Self {
         let mut session = Self {
             track,
-            audio,
+            audio: audio.into(),
             transcribed,
             vocabulary: String::new(),
             entries: Vec::new(),
@@ -221,7 +227,7 @@ impl Session {
     }
 
     pub(super) fn fate(&self, index: usize, rules: &Rules) -> Fate {
-        if let Some(fate) = self.decisions.get(&key(&self.entries[index].item)) {
+        if let Some(fate) = self.decisions.get(&self.entries[index].key) {
             return *fate;
         }
         if self.ruled(index, rules) {
@@ -232,9 +238,12 @@ impl Session {
     }
 
     pub(super) fn decide(&mut self, index: usize, fate: Fate) {
-        let key = key(&self.entries[index].item);
-        let previous = self.decisions.insert(key.clone(), fate);
-        self.history.push((key, previous));
+        self.record(self.entries[index].key, fate);
+    }
+
+    pub(super) fn record(&mut self, key: DecisionKey, fate: Fate) {
+        self.decisions.insert(key, fate);
+        self.history.push((key, fate));
     }
 
     pub(super) const fn can_undo(&self) -> bool {
@@ -243,14 +252,13 @@ impl Session {
 
     /// Reverts the last decision and returns the entry it was about.
     pub(super) fn undo(&mut self) -> Option<usize> {
-        let (key, previous) = self.history.pop()?;
-        match previous {
-            Some(fate) => self.decisions.insert(key.clone(), fate),
-            None => self.decisions.remove(&key),
-        };
-        self.entries
-            .iter()
-            .position(|entry| self::key(&entry.item) == key)
+        let (key, _) = self.history.pop()?;
+        if let Some(&(_, previous)) = self.history.iter().rev().find(|(k, _)| *k == key) {
+            self.decisions.insert(key, previous);
+        } else {
+            self.decisions.remove(&key);
+        }
+        self.entries.iter().position(|entry| entry.key == key)
     }
 
     /// Entries the current view steps through, in timeline order.
@@ -417,10 +425,18 @@ impl Session {
 
 fn entry(item: Suggestion, track: &[MainClip]) -> Option<Entry> {
     let range = item.position(track)?;
-    let speed = track
-        .iter()
-        .find(|clip| clip.id == item.clip)
-        .map_or(1.0, |clip| clip.speed);
+    let clip = track.iter().position(|clip| clip.id == item.clip)?;
+    let speed = track[clip].speed;
+    let key = DecisionKey {
+        clip,
+        range: match item.finding {
+            Finding::Gap => None,
+            Finding::Audio { start, end, .. } => Some((
+                crate::numeric::rounded_f64_to_u64(start * 1000.0),
+                crate::numeric::rounded_f64_to_u64(end * 1000.0),
+            )),
+        },
+    };
     let (kind, word) = match &item.finding {
         Finding::Gap
         | Finding::Audio {
@@ -439,6 +455,7 @@ fn entry(item: Suggestion, track: &[MainClip]) -> Option<Entry> {
         kind,
         word,
         speed,
+        key,
     })
 }
 

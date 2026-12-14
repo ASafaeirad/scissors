@@ -3,6 +3,7 @@
 mod fixture;
 pub(super) mod model;
 mod review;
+mod saved;
 mod scan;
 mod screen;
 mod view;
@@ -12,6 +13,7 @@ use model::{MainClip, main_track};
 use review::{Fate, Session, Show};
 use scissors_core::types::TimelineSource;
 
+pub(super) use saved::SavedCleanup;
 pub(super) use view::toolbar;
 
 #[derive(Default)]
@@ -30,12 +32,13 @@ pub(super) enum Stage {
     #[default]
     Setup,
     Scanning(Arc<scan::Progress>),
+    Paused(Arc<scan::Checkpoint>),
     Reviewing(Box<Review>),
 }
 
 pub(super) struct Review {
     session: Session,
-    notice: Option<&'static str>,
+    notice: Option<String>,
     current: Option<usize>,
     show: Show,
     /// Jump to the next suggestion after a decision.
@@ -46,6 +49,39 @@ pub(super) struct Review {
     lane: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     /// The transcript list's width from the last paint, for breaking paragraphs into lines.
     width: std::rc::Rc<std::cell::Cell<gpui::Pixels>>,
+}
+
+impl Review {
+    fn new(
+        session: Session,
+        notice: Option<String>,
+        current: Option<usize>,
+        show: Show,
+        auto: bool,
+    ) -> Self {
+        let list = gpui::ListState::new(
+            session.paragraphs.len(),
+            gpui::ListAlignment::Top,
+            px(600.0),
+        );
+        if let Some(item_ix) = current.and_then(|index| session.entry_paragraph[index]) {
+            list.scroll_to(gpui::ListOffset {
+                item_ix,
+                offset_in_item: px(0.0),
+            });
+        }
+        Self {
+            session,
+            notice,
+            current,
+            show,
+            auto,
+            preview: None,
+            list,
+            lane: std::rc::Rc::default(),
+            width: std::rc::Rc::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +99,8 @@ const CONTEXT: f64 = 2.0;
 pub(super) enum View {
     Closed,
     Scanning(f32),
+    Loading,
+    Paused,
     Ready(usize),
     Changed,
 }
@@ -84,14 +122,31 @@ impl ScissorsRoot {
         .then_some(track)
     }
 
+    // A project opens before its clip probes finish. Missing metadata during that
+    // window is not a timeline edit and must never discard the saved review.
+    fn cleanup_loading(&self) -> bool {
+        let primary = self.project.tracks.primary();
+        self.project.clips.iter().any(|clip| {
+            clip.track == primary
+                && self.source_metadata.metadata_for(&clip.id).is_none()
+                && matches!(
+                    self.source_metadata.entry_for(&clip.id).status,
+                    MetadataStatus::Idle | MetadataStatus::Loading
+                )
+        })
+    }
+
+    fn cleanup_layout_changed(&self, clips: &[(ClipPlacement, TimelineSource)]) -> bool {
+        let scanned: &[MainClip] = match &self.project.cleanup.stage {
+            Stage::Reviewing(review) => &review.session.track,
+            Stage::Paused(scan) => &scan.track,
+            _ => return false,
+        };
+        self.cleanup_track(clips).as_deref() != Some(scanned)
+    }
+
     fn cleanup_stale(&self) -> bool {
-        match &self.project.cleanup.stage {
-            Stage::Reviewing(review) => {
-                self.cleanup_track(&self.project_timeline_clips()).as_ref()
-                    != Some(&review.session.track)
-            }
-            _ => false,
-        }
+        self.cleanup_layout_changed(&self.project_timeline_clips())
     }
 
     pub(super) fn cleanup_view(&self, clips: &[(ClipPlacement, TimelineSource)]) -> View {
@@ -102,28 +157,32 @@ impl ScissorsRoot {
         match &cleanup.stage {
             Stage::Setup => View::Closed,
             Stage::Scanning(progress) => View::Scanning(progress.lock().unwrap().overall()),
+            _ if self.cleanup_loading() => View::Loading,
+            _ if self.cleanup_layout_changed(clips) => View::Changed,
+            Stage::Paused(_) => View::Paused,
             Stage::Reviewing(review) => {
-                if self.cleanup_track(clips).as_ref() == Some(&review.session.track) {
-                    View::Ready(review.session.count(&cleanup.rules, Fate::Remove))
-                } else {
-                    View::Changed
-                }
+                View::Ready(review.session.count(&cleanup.rules, Fate::Remove))
             }
         }
     }
 
     pub(super) fn open_cleanup(&mut self, cx: &Context<Self>) {
+        if matches!(
+            self.project.cleanup.stage,
+            Stage::Reviewing(_) | Stage::Paused(_)
+        ) && self.cleanup_loading()
+        {
+            return;
+        }
         self.stop_cleanup_preview(cx);
-        let cleanup = &mut self.project.cleanup;
-        cleanup.open = true;
-        cleanup.notice = None;
+        self.project.cleanup.open = true;
+        self.project.cleanup.notice = None;
         if self.cleanup_stale() {
             self.project.cleanup.stage = Stage::Setup;
             self.project.cleanup.notice = Some(CHANGED);
-        }
-        if let Stage::Reviewing(review) = &self.project.cleanup.stage
-            && review.current.is_some()
-        {
+        } else if let Stage::Paused(scan) = &self.project.cleanup.stage {
+            self.run_cleanup_scan(scan.clone(), cx);
+        } else if self.review().is_some_and(|review| review.current.is_some()) {
             self.show_entry(None, cx);
         }
     }
@@ -161,12 +220,8 @@ impl ScissorsRoot {
     fn start_cleanup(&mut self, cx: &Context<Self>) {
         self.save_fillers();
         let rules = &self.project.cleanup.rules;
-        let phrases = if rules.fillers {
-            model::phrases(&self.persian_fillers)
-        } else {
-            Vec::new()
-        };
-        if !rules.pauses && phrases.is_empty() {
+        let transcribes = rules.fillers && !model::phrases(&self.persian_fillers).is_empty();
+        if !rules.pauses && !transcribes {
             return;
         }
         self.flush_clip_settings();
@@ -174,7 +229,14 @@ impl ScissorsRoot {
             self.project.cleanup.notice = Some("Wait for all V1 clips to load before scanning.");
             return;
         };
-        let token = Arc::new(scan::Progress::new(scan::Status::new(!phrases.is_empty())));
+        let scan = scan::Checkpoint::new(track, self.persian_fillers.clone(), transcribes);
+        self.run_cleanup_scan(Arc::new(scan), cx);
+    }
+
+    fn run_cleanup_scan(&mut self, checkpoint: Arc<scan::Checkpoint>, cx: &Context<Self>) {
+        let mut status = scan::Status::new(checkpoint.transcribes);
+        status.checkpoint = Some(checkpoint.clone());
+        let token = Arc::new(scan::Progress::new(status));
         let active = Arc::downgrade(&token);
         self.project.cleanup.stage = Stage::Scanning(token);
         self.project.cleanup.notice = None;
@@ -193,10 +255,11 @@ impl ScissorsRoot {
         .detach();
         cx.spawn(async move |this, cx| {
             let worker = active.clone();
-            let (track, result) = cx
+            let (checkpoint, result) = cx
                 .background_spawn(async move {
-                    let report = scan::scan(&track, &phrases, gpu, &worker);
-                    (track, report)
+                    let mut checkpoint = Arc::unwrap_or_clone(checkpoint);
+                    let report = scan::scan(&mut checkpoint, gpu, &worker);
+                    (checkpoint, report)
                 })
                 .await;
             this.update(cx, |root, cx| {
@@ -207,35 +270,23 @@ impl ScissorsRoot {
                     return;
                 }
                 if let Ok(report) = result {
-                    {
-                        let session = Session::new(
-                            track,
-                            report.audio,
-                            report.transcribed,
-                            &root.persian_fillers,
-                        );
-                        let list = gpui::ListState::new(
-                            session.paragraphs.len(),
-                            gpui::ListAlignment::Top,
-                            px(600.0),
-                        );
-                        let mut review = Review {
-                            session,
-                            notice: report.notice,
-                            current: None,
-                            show: Show::All,
-                            auto: true,
-                            preview: None,
-                            list,
-                            lane: std::rc::Rc::default(),
-                            width: std::rc::Rc::default(),
-                        };
-                        let shown = review.session.shown(Show::All, &root.project.cleanup.rules);
-                        review.current = shown.first().copied();
-                        root.project.cleanup.stage = Stage::Reviewing(Box::new(review));
-                        if root.project.cleanup.open {
-                            root.show_entry(None, cx);
-                        }
+                    let session = Session::new(
+                        checkpoint.track.to_vec(),
+                        report.audio,
+                        report.transcribed,
+                        &checkpoint.vocabulary,
+                    );
+                    let shown = session.shown(Show::All, &root.project.cleanup.rules);
+                    let review = Review::new(
+                        session,
+                        report.notice.map(str::to_owned),
+                        shown.first().copied(),
+                        Show::All,
+                        true,
+                    );
+                    root.project.cleanup.stage = Stage::Reviewing(Box::new(review));
+                    if root.project.cleanup.open {
+                        root.show_entry(None, cx);
                     }
                 } else {
                     root.project.cleanup.stage = Stage::Setup;
@@ -253,8 +304,13 @@ impl ScissorsRoot {
         self.project.cleanup.stage = Stage::Setup;
     }
 
+    pub(super) fn cleanup_vocabulary(&self) -> &str {
+        self.review()
+            .map_or(&self.persian_fillers, |review| &review.session.vocabulary)
+    }
+
     /// Matches a changed filler list against the existing transcript, without a new scan.
-    fn sync_cleanup_vocabulary(&mut self) {
+    pub(super) fn sync_cleanup_vocabulary(&mut self) {
         if let Stage::Reviewing(review) = &mut self.project.cleanup.stage
             && review.session.vocabulary != self.persian_fillers
         {

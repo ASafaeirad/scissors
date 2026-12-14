@@ -122,20 +122,15 @@ fn session(root: &ScissorsRoot, audio: Vec<Audio>, words: &str) -> review::Sessi
 }
 
 fn reviewing(root: &mut ScissorsRoot, session: review::Session) {
-    let list = gpui::ListState::new(session.paragraphs.len(), gpui::ListAlignment::Top, px(0.0));
     let shown = session.shown(Show::All, &root.project.cleanup.rules);
     root.project.cleanup.open = true;
-    root.project.cleanup.stage = Stage::Reviewing(Box::new(Review {
+    root.project.cleanup.stage = Stage::Reviewing(Box::new(Review::new(
         session,
-        notice: None,
-        current: shown.first().copied(),
-        show: Show::All,
-        auto: true,
-        preview: None,
-        list,
-        lane: std::rc::Rc::default(),
-        width: std::rc::Rc::default(),
-    }));
+        None,
+        shown.first().copied(),
+        Show::All,
+        true,
+    )));
 }
 
 #[test]
@@ -419,7 +414,8 @@ fn ffmpeg_finds_silence_relative_to_a_trimmed_audio_stream() {
     track[0].length = 3000;
     track[0].stream = Some(0);
     let active = Arc::new(scan::Progress::new(scan::Status::new(false)));
-    let report = scan::scan(&track, &[], false, &Arc::downgrade(&active)).unwrap();
+    let mut checkpoint = scan::Checkpoint::new(track.clone(), String::new(), false);
+    let report = scan::scan(&mut checkpoint, false, &Arc::downgrade(&active)).unwrap();
     assert_eq!(report.notice, None);
     let items = suggestions(&track, &report.audio, &[]);
     assert_eq!(items.len(), 1);
@@ -439,9 +435,9 @@ fn persian_sample_detects_words_and_pauses() {
     track[0].stream = Some(0);
     let active = Arc::new(scan::Progress::new(scan::Status::new(false)));
     let list = phrases(&root.persian_fillers);
+    let mut checkpoint = scan::Checkpoint::new(track.clone(), root.persian_fillers.clone(), true);
     let report = scan::scan(
-        &track,
-        &list,
+        &mut checkpoint,
         std::env::var_os("SCISSORS_TEST_GPU").is_some(),
         &Arc::downgrade(&active),
     )
@@ -598,4 +594,290 @@ fn transcript_timestamps_share_the_reading_edge_during_scan_and_review() {
             assert!(loading.right() < first.left());
         }
     }
+}
+
+#[test]
+fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lesson.scissors");
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        // Two instances of the same source, inserted in reverse timeline order.
+        root.add_library_clip_at("source", 12_000);
+        root.add_library_clip_at("source", 0);
+        let audio = || Audio {
+            pauses: vec![(1.0, 2.0)],
+            words: vec![word(3.0, 3.4, "مثلا")],
+        };
+        let mut session = session(root, vec![audio(), audio()], "مثلا");
+        assert_eq!(session.entries.len(), 5);
+        session.decide(0, Fate::Keep);
+        session.decide(1, Fate::Remove);
+        session.decide(2, Fate::Keep);
+        session.decide(4, Fate::Remove);
+        session.decide(4, Fate::Keep);
+        let paragraphs = session.paragraphs.clone();
+        let rules = Rules {
+            threshold: 1,
+            shorten: false,
+            off_words: ["مثلا".to_owned()].into(),
+            ..Rules::default()
+        };
+        root.project.cleanup.rules = rules.clone();
+        reviewing(root, session);
+        let review = root.review_mut().unwrap();
+        review.current = Some(4);
+        review.show = Show::Kept;
+        review.auto = false;
+        review.preview = Some(Preview {
+            stop_at: 4.0,
+            skip: None,
+            cut: false,
+        });
+        let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+        let before = root.project_snapshot();
+        before.write(&path).unwrap();
+        let loaded = project_file::ProjectFile::read(&path).unwrap();
+        assert_eq!(loaded, before);
+        let old_id = root.project.clips[0].id.clone();
+        root.replace_project(path, loaded).unwrap();
+        assert_ne!(root.project.clips[0].id, old_id);
+        assert_eq!(root.project_snapshot(), before);
+        assert!(!root.project_has_unsaved_changes());
+        assert!(matches!(
+            root.cleanup_view(&root.project_timeline_clips()),
+            View::Loading
+        ));
+        root.open_cleanup(cx);
+        assert!(!root.project.cleanup.open);
+        for clip in root.project.clips.iter() {
+            root.source_metadata.mark_ready(&clip.id, metadata.clone());
+        }
+        assert!(matches!(
+            root.cleanup_view(&root.project_timeline_clips()),
+            View::Ready(2)
+        ));
+        root.open_cleanup(cx);
+        let review = root.review().unwrap();
+        assert_eq!(root.project.cleanup.rules, rules);
+        assert_eq!(root.cleanup_vocabulary(), "مثلا");
+        assert_eq!(review.session.paragraphs, paragraphs);
+        assert_eq!(review.current, Some(4));
+        assert_eq!(review.show, Show::Kept);
+        assert!(!review.auto);
+        assert_eq!(review.preview, None);
+        assert_eq!(review.list.logical_scroll_top().item_ix, 1);
+        assert_eq!(review.session.fate(4, &rules), Fate::Keep);
+        assert_eq!(review.session.fate(2, &rules), Fate::Keep);
+        assert_eq!(review.session.fate(1, &rules), Fate::Remove);
+        assert_eq!(review.session.fate(0, &rules), Fate::Keep);
+        root.undo_decision(cx);
+        assert_eq!(root.review().unwrap().session.fate(4, &rules), Fate::Remove);
+        root.apply_cleanup(cx);
+        assert!(root.review().is_none());
+        assert!(root.project.error.is_none());
+        assert!(
+            serde_json::to_value(root.project_snapshot())
+                .unwrap()
+                .get("cleanup")
+                .is_none()
+        );
+        let clips = root.project_timeline_clips();
+        assert_eq!(clips[0].1.config.cut_segments.len(), 2);
+        assert_eq!(clips[1].1.config.cut_segments.len(), 1);
+        assert!(root.undo_timeline_edit());
+        assert!(
+            root.project_sources()
+                .iter()
+                .all(|source| source.config.cut_segments.is_empty())
+        );
+    });
+}
+
+#[test]
+fn autosave_tracks_review_only_changes_and_discard() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lesson.scissors");
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|cx| {
+        let mut root = project();
+        root.add_library_clip_at("source", 1_000);
+        root.project.path = Some(path.clone());
+        root.init_project_autosave(cx);
+        root
+    });
+    let save = |app: &mut gpui::TestAppContext| {
+        app.run_until_parked();
+        app.executor().advance_clock(Duration::from_secs(3));
+        app.run_until_parked();
+        project_file::ProjectFile::read(&path).unwrap()
+    };
+    root.update(&mut app, |root, cx| {
+        let session = Session::new(main(root), vec![Audio::default()], false, "");
+        reviewing(root, session);
+        root.close_cleanup(false, cx);
+        cx.notify();
+    });
+    let scanned = save(&mut app);
+    root.update(&mut app, |root, cx| {
+        assert!(!root.project_has_unsaved_changes());
+        root.review_mut().unwrap().session.decide(0, Fate::Keep);
+        assert!(root.project_has_unsaved_changes());
+        cx.notify();
+    });
+    let decided = save(&mut app);
+    assert_ne!(scanned, decided);
+    root.update(&mut app, |root, cx| {
+        assert_eq!(root.project_snapshot(), decided);
+        root.close_cleanup(true, cx);
+        cx.notify();
+    });
+    let discarded = save(&mut app);
+    assert!(
+        serde_json::to_value(discarded)
+            .unwrap()
+            .get("cleanup")
+            .is_none()
+    );
+}
+
+#[test]
+fn changed_layout_cannot_apply_a_saved_review() {
+    let mut root = project();
+    root.add_library_clip_at("source", 1_000);
+    let session = session(&root, vec![Audio::default()], "");
+    reviewing(&mut root, session);
+    let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+    let mut file = serde_json::to_value(root.project_snapshot()).unwrap();
+    file["clips"][0]["offsetMillis"] = 2_000.into();
+    root.replace_project(
+        "lesson.scissors".into(),
+        serde_json::from_value(file.clone()).unwrap(),
+    )
+    .unwrap();
+    root.source_metadata
+        .mark_ready(&root.project.clips[0].id, metadata);
+    assert!(matches!(
+        root.cleanup_view(&root.project_timeline_clips()),
+        View::Changed
+    ));
+
+    // An invalid optional review must not prevent opening the timeline or panic on render.
+    file["cleanup"]["rules"]["threshold"] = 100.into();
+    root.replace_project(
+        "lesson.scissors".into(),
+        serde_json::from_value(file).unwrap(),
+    )
+    .unwrap();
+    assert!(root.review().is_none());
+    assert_eq!(root.project.clips[0].offset_millis, 2_000);
+}
+
+#[test]
+fn interrupted_scan_restores_whole_chunks_and_skips_finished_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut root = project();
+    root.add_library_clip("source");
+    root.add_library_clip("source");
+    let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+    let mut scan = scan::Checkpoint::new(main(&root), "مثلا".into(), true);
+    let active = Arc::new(scan::Progress::new(scan::Status::new(true)));
+    root.project.cleanup.stage = Stage::Scanning(active.clone());
+    let chunk = |clip, samples, complete, text: &str| {
+        serde_json::json!({
+            "clip": clip, "samples": samples, "complete": complete,
+            "words": [{"start": 2.0, "end": 2.5, "text": text}]
+        })
+        .to_string()
+    };
+    std::fs::write(
+        dir.path().join("chunk-0.json"),
+        chunk(0, 160_000, true, "مثلا"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("chunk-1.json"),
+        chunk(1, 80_000, false, "اول"),
+    )
+    .unwrap();
+    scan.read_chunks(dir.path(), &mut 0, &Arc::downgrade(&active))
+        .unwrap();
+    let snapshot = root.project_snapshot();
+    let file = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    root.replace_project("speech.scissors".into(), file)
+        .unwrap();
+    assert_eq!(root.project_snapshot(), snapshot);
+    for clip in root.project.clips.iter() {
+        root.source_metadata.mark_ready(&clip.id, metadata.clone());
+    }
+    assert!(matches!(
+        root.cleanup_view(&root.project_timeline_clips()),
+        View::Paused
+    ));
+    let Stage::Paused(scan) = &root.project.cleanup.stage else {
+        panic!("expected a paused scan")
+    };
+    let mut resumed = scan.as_ref().clone();
+    assert!(resumed.clips[0].complete);
+    assert_eq!(resumed.clips[1].samples, 80_000);
+    assert!(!resumed.clips[1].complete);
+    assert_eq!(resumed.track[1].id, root.project.clips[1].id);
+
+    // A new worker starts numbering files at zero. Append only its new words.
+    std::fs::write(
+        dir.path().join("chunk-0.json"),
+        chunk(1, 160_000, true, "دوم"),
+    )
+    .unwrap();
+    resumed
+        .read_chunks(dir.path(), &mut 0, &Arc::downgrade(&active))
+        .unwrap();
+    let report = scan::scan(&mut resumed, false, &Arc::downgrade(&active)).unwrap();
+    assert!(report.transcribed);
+    assert_eq!(report.notice, None);
+    assert_eq!(report.audio[0].words[0].text, "مثلا");
+    assert_eq!(report.audio[1].words.len(), 2);
+    assert_eq!(report.audio[1].words[0].text, "اول");
+    assert_eq!(report.audio[1].words[1].text, "دوم");
+}
+
+#[test]
+#[ignore = "requires FFmpeg and local Whisper"]
+fn whisper_resumes_at_the_next_chunk_without_repeating_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("speech.wav");
+    assert!(
+        std::process::Command::new(crate::runtime_binaries::ffmpeg_executable())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=16000:cl=mono:d=183"
+            ])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut root = project();
+    root.add_library_clip("source");
+    let mut track = main(&root);
+    track[0].path = path.to_string_lossy().into_owned();
+    track[0].ranges = vec![(0.0, 183.0)];
+    track[0].length = 183_000;
+    track[0].stream = Some(0);
+    let mut scan = scan::Checkpoint::new(track, "مثلا".into(), true);
+    let clip = Arc::make_mut(&mut scan.clips[0]);
+    clip.samples = 180 * 16_000;
+    clip.audio.words.push(word(1.0, 1.5, "مثلا"));
+    let active = Arc::new(scan::Progress::new(scan::Status::new(true)));
+    let report = scan::scan(&mut scan, false, &Arc::downgrade(&active)).unwrap();
+    assert_eq!(report.notice, None);
+    assert!(report.transcribed);
+    assert_eq!(report.audio[0].words, [word(1.0, 1.5, "مثلا")]);
+    assert!(scan.clips[0].complete);
+    assert_eq!(scan.clips[0].samples, 183 * 16_000);
 }

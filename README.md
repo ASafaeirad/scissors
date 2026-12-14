@@ -48,6 +48,17 @@ default. Audio stays on the computer. The scan uses temporary mono audio files
 (about 115 MB per hour) and deletes them and the temporary transcripts when the
 scan finishes or is cancelled. Gap detection works without a speech model.
 
+### Resume a speech cleanup
+
+**Save project** and autosave include Clean up speech progress. Reopen the project
+and choose **Resume scan** or **Resume review** on the timeline. Completed clips
+and three-minute transcription sections are saved. An unfinished section starts
+again, and Scissors prepares the audio again for unfinished clips.
+
+Use the back arrow to keep a review for later. The project file includes the
+transcript, filler list, pause timings and decisions until you apply the cuts or
+discard the review and save. Changes to V1 can require a new scan.
+
 ## License
 
 GPLv3. See [LICENSE](LICENSE). FFmpeg is licensed under
