@@ -394,15 +394,27 @@ impl ScissorsRoot {
         removed
     }
 
+    #[cfg(test)]
     pub(super) fn remove_project_clip(&mut self, id: &str) -> bool {
-        let changed = self
-            .timeline_editor()
-            .apply(super::timeline_edit::TimelineEdit::Remove(id));
-        if changed {
-            self.media_assets.thumbnails.remove(id);
-            self.conversion_events.remove_logs(id);
+        self.remove_project_clips(&[id])
+    }
+
+    pub(super) fn remove_project_clips(&mut self, ids: &[&str]) -> bool {
+        if ids.is_empty()
+            || !self
+                .timeline_editor()
+                .apply(super::timeline_edit::TimelineEdit::Remove(ids))
+        {
+            return false;
         }
-        changed
+        self.project.clip_selection.clear();
+        for &id in ids {
+            if self.file_queue.file_by_id(id).is_none() {
+                self.media_assets.thumbnails.remove(id);
+                self.conversion_events.remove_logs(id);
+            }
+        }
+        true
     }
 
     pub(super) fn split_project_clip_at_playhead(&mut self) -> bool {
