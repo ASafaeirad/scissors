@@ -159,11 +159,20 @@ fn clip_span(clip: &TimelineSource, start: f64, end: f64) -> Option<ClipSpan> {
 /// Only clips inside the window are opened, each seeked to its first visible
 /// frame, so rendering late in a long project does not decode everything
 /// before it. Outputs are `[project_video_out]` and `[project_audio_out]`.
+pub fn add_graph(args: &mut Vec<String>, clips: &[TimelineSource], window: &RenderWindow) {
+    add_graph_with_decoder_threads(args, clips, window, None);
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "Each clip supplies visual and audio chains to one shared composition graph."
 )]
-pub fn add_graph(args: &mut Vec<String>, clips: &[TimelineSource], window: &RenderWindow) {
+pub(crate) fn add_graph_with_decoder_threads(
+    args: &mut Vec<String>,
+    clips: &[TimelineSource],
+    window: &RenderWindow,
+    decoder_threads: Option<u32>,
+) {
     let RenderWindow {
         width,
         height,
@@ -180,6 +189,11 @@ pub fn add_graph(args: &mut Vec<String>, clips: &[TimelineSource], window: &Rend
         .filter_map(|clip| Some((clip, clip_span(clip, start, end)?)))
         .collect();
     for (clip, span) in &visible {
+        if clip.kind == "video"
+            && let Some(threads) = decoder_threads
+        {
+            args.extend(["-threads".to_string(), threads.to_string()]);
+        }
         if span.seek > 0.0 {
             args.extend(["-ss".to_string(), format!("{:.6}", span.seek)]);
         }

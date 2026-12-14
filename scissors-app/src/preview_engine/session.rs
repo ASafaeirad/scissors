@@ -41,14 +41,28 @@ impl PreviewSession {
     /// Returns an error when the config is invalid or the `FFmpeg` preview
     /// process cannot render the initial frame.
     pub fn start(config: PreviewSessionConfig) -> Result<Self, PreviewEngineError> {
+        Self::start_at(config, None)
+    }
+
+    /// Render a restored playhead directly, without changing the project's
+    /// trim start (which is still used when replaying after EOF).
+    pub(crate) fn start_at(
+        config: PreviewSessionConfig,
+        position: Option<f64>,
+    ) -> Result<Self, PreviewEngineError> {
         config.validate()?;
         let frame_store = LatestFrameStore::new();
         let metrics = PreviewRuntimeMetricsStore::new();
 
         match config.source_kind {
             PreviewSourceKind::Image | PreviewSourceKind::Video | PreviewSourceKind::Audio => {
-                let (pipeline, dimensions, duration_seconds) =
-                    start_ffmpeg_preview_process(&config, frame_store.clone(), metrics.clone())?;
+                let (pipeline, dimensions, duration_seconds) = start_ffmpeg_preview_process(
+                    &config,
+                    frame_store.clone(),
+                    metrics.clone(),
+                    position,
+                )?;
+                let position_seconds = pipeline.position();
                 Ok(Self {
                     config: Mutex::new(config),
                     dimensions: Mutex::new(dimensions),
@@ -59,7 +73,7 @@ impl PreviewSession {
                     playing: Mutex::new(false),
                     status: Mutex::new(PreviewSessionStatus::Ready),
                     last_playback: Mutex::new(PreviewPlaybackSnapshot {
-                        position_seconds: 0.0,
+                        position_seconds,
                         duration_seconds,
                         playing: false,
                     }),
@@ -120,6 +134,7 @@ impl PreviewSession {
                     &config,
                     self.frame_store.clone(),
                     self.metrics.clone(),
+                    None,
                 )?;
                 *pipeline_guard = Some(pipeline);
                 self.store_reconfigured_state(config, dimensions);
@@ -136,6 +151,14 @@ impl PreviewSession {
     #[must_use]
     pub fn playback_rate(&self) -> f64 {
         lock(&self.config).playback_rate
+    }
+
+    pub(crate) fn release_idle_project_streams(&self, idle: std::time::Duration) {
+        if let Ok(pipeline) = self.pipeline.try_lock()
+            && let Some(pipeline) = pipeline.as_ref()
+        {
+            pipeline.release_idle_project_streams(idle);
+        }
     }
 
     #[must_use]
