@@ -2240,6 +2240,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One pass through Clean up speech: the word list, a scan, a review and apply."
+    )]
     fn review_toolbar_edits_personal_words_and_applies_only_the_approved_gap() {
         let mut app = TestAppContext::single();
         let (view, cx) = app.add_window_view(|window, cx| {
@@ -2282,10 +2286,25 @@ mod tests {
             assert!(root.preview_ui.playback.current_time().abs() < 0.001);
         });
         root.update(cx, |root, _| {
+            // The field holds one phrase: a separator ends a word and starts the next.
             let kind = ScissorsTextInputKind::PersianFillers;
-            root.text_input_runtime_mut(kind).selected_range = 0..root.persian_fillers.len();
+            let draft = root.project.cleanup.word_draft.len();
+            root.text_input_runtime_mut(kind).selected_range = 0..draft;
             assert!(root.replace_text_input_range(kind, None, "راستش\nبه قول معروف", None, false));
-            assert_eq!(root.persian_fillers, "راستش، به قول معروف");
+            assert_eq!(root.project.cleanup.word_draft, "به قول معروف");
+            assert!(root.commit_filler_draft());
+            assert!(root.persian_fillers.ends_with("، راستش، به قول معروف"));
+        });
+        // A chip turns one word off without losing it; its remove button deletes it.
+        click(cx, "cleanup-word-0");
+        root.read_with(cx, |root, _| {
+            assert!(root.project.cleanup.rules.off_words.contains("مثلا"));
+            assert!(root.persian_fillers.starts_with("مثلا، "));
+        });
+        click(cx, "cleanup-word-0-remove");
+        root.read_with(cx, |root, _| {
+            assert!(!root.persian_fillers.contains("مثلا"));
+            assert!(root.project.cleanup.rules.off_words.is_empty());
         });
         // Without filler words the scan only measures silence and gaps.
         click(cx, "cleanup-fillers");

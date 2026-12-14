@@ -387,7 +387,8 @@ impl ScissorsRoot {
             .build(scheme, window, cx)
     }
 
-    /// Filter chips for each phrase in the user's list, with counts after a scan.
+    /// One input chip per phrase in the user's list, with counts after a scan. Tapping a chip
+    /// turns that word off without losing it; the remove button deletes it.
     fn word_chips(
         &mut self,
         scheme: &ColorScheme,
@@ -415,12 +416,24 @@ impl ScissorsRoot {
                 |review| format!("«{word}» {}", count(review.session.word_count(word))),
             );
             let word = word.clone();
+            let removed = word.clone();
+            let toggled = word.clone();
+            let mut chip =
+                Chip::new(format!("cleanup-word-{index}"), text, ChipKind::Input).selected(on);
+            if editable {
+                chip = chip.on_remove(
+                    format!("Remove «{word}»"),
+                    cx.listener(move |root, _, _, cx| {
+                        root.remove_filler_word(&removed);
+                        cx.notify();
+                    }),
+                );
+            }
             chips = chips.child(
-                Chip::new(format!("cleanup-word-{index}"), text, ChipKind::Filter)
-                    .selected(on)
-                    .build(scheme, window, cx)
+                chip.build(scheme, window, cx)
+                    .debug_selector(move || format!("cleanup-word-{index}"))
                     .on_click(cx.listener(move |root, _, _, cx| {
-                        root.toggle_word(&word);
+                        root.toggle_word(&toggled);
                         cx.notify();
                     })),
             );
@@ -435,8 +448,8 @@ impl ScissorsRoot {
                 .icon(if editing { Symbol::Check } else { Symbol::Add })
                 .build(scheme, window, cx)
                 .debug_selector(|| "cleanup-add-word".into())
-                .on_click(cx.listener(|root, _, _, cx| {
-                    root.toggle_filler_editor();
+                .on_click(cx.listener(|root, _, window, cx| {
+                    root.toggle_filler_editor(window, cx);
                     cx.notify();
                 })),
             );
@@ -459,7 +472,7 @@ impl ScissorsRoot {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let focus = self.ensure_text_input_focus(ScissorsTextInputKind::PersianFillers, cx);
-        let value = self.cleanup_vocabulary().to_owned();
+        let value = self.project.cleanup.word_draft.clone();
         let focused = focus.is_focused(window);
         let colors = m3::text_field_colors(focused, false, scheme);
         let input = input::m3_text_input(
@@ -480,12 +493,14 @@ impl ScissorsRoot {
             cx,
         )
         .debug_selector(|| "cleanup-words-input".into());
-        m3::TextField::new("cleanup-words", "Filler words, separated by commas")
+        m3::TextField::new("cleanup-words", "One filler word or phrase")
             .input(input)
             .populated(!value.is_empty())
             .focused(focused)
             .container(scheme.surface_container)
-            .supporting_text("Saved on this computer. Matching is whole words only.")
+            .supporting_text(
+                "Press Enter to add it. Saved on this computer. Matching is whole words only.",
+            )
             .build(scheme, window, cx)
             .w_full()
     }

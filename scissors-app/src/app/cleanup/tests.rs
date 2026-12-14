@@ -980,3 +980,63 @@ fn whisper_resumes_at_the_next_chunk_without_repeating_the_first() {
     assert!(scan.clips[0].complete);
     assert_eq!(scan.clips[0].samples, 183 * 16_000);
 }
+
+#[test]
+fn the_word_field_holds_one_phrase_and_each_word_is_added_on_its_own() {
+    let mut root = project();
+    root.persian_fillers = "مثلا، درواقع".to_owned();
+    root.project.cleanup.editing_words = true;
+
+    // Typing stays in the field until a separator or Enter ends the word.
+    assert_eq!(root.edit_filler_draft("اوکی"), "اوکی");
+    assert_eq!(root.persian_fillers, "مثلا، درواقع");
+    assert!(root.commit_filler_draft());
+    assert_eq!(root.persian_fillers, "مثلا، درواقع، اوکی");
+    assert_eq!(root.project.cleanup.word_draft, "");
+
+    // A pasted list adds every word before its last separator and keeps the rest in the field.
+    assert_eq!(root.edit_filler_draft("عه، اِ، به قول"), "به قول");
+    assert_eq!(root.persian_fillers, "مثلا، درواقع، اوکی، عه، اِ");
+    assert_eq!(root.project.cleanup.word_draft, "به قول");
+
+    // Escape drops the field without adding it.
+    assert!(root.clear_filler_draft());
+    assert_eq!(root.project.cleanup.word_draft, "");
+    assert!(!root.commit_filler_draft());
+
+    // Blank words, and words the list already holds in any spelling, change nothing.
+    for draft in ["  ", "،", "درواقع", "در واقع"] {
+        root.project.cleanup.word_draft = draft.to_owned();
+        assert!(!root.commit_filler_draft(), "added «{draft}»");
+        assert_eq!(root.persian_fillers, "مثلا، درواقع، اوکی، عه، اِ");
+    }
+}
+
+#[test]
+fn turning_a_word_off_keeps_it_while_removing_it_drops_its_suggestions() {
+    let mut root = project();
+    root.persian_fillers = "مثلا، اوکی".to_owned();
+    root.add_library_clip("source");
+    let audio = Audio {
+        pauses: vec![(1.0, 2.0)],
+        words: vec![word(3.0, 3.4, "مثلا"), word(4.0, 4.4, "اوکی")],
+    };
+    let session = session(&root, vec![audio], &root.persian_fillers);
+    reviewing(&mut root, session);
+    let words = |root: &ScissorsRoot| phrases(root.cleanup_vocabulary());
+    assert_eq!(words(&root), ["مثلا", "اوکی"]);
+    assert_eq!(root.review().unwrap().session.word_count("مثلا"), 1);
+
+    // Off keeps the word in the list, so it can come back.
+    root.toggle_word("مثلا");
+    assert!(root.project.cleanup.rules.off_words.contains("مثلا"));
+    assert_eq!(words(&root), ["مثلا", "اوکی"]);
+
+    // Remove deletes it, forgets that it was off and rematches the transcript without it.
+    root.remove_filler_word("مثلا");
+    assert_eq!(root.persian_fillers, "اوکی");
+    assert_eq!(words(&root), ["اوکی"]);
+    assert!(root.project.cleanup.rules.off_words.is_empty());
+    assert_eq!(root.review().unwrap().session.word_count("مثلا"), 0);
+    assert_eq!(root.review().unwrap().session.word_count("اوکی"), 1);
+}

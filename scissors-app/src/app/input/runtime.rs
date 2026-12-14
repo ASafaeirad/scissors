@@ -120,6 +120,12 @@ impl ScissorsTextInputKind {
         }
     }
 
+    /// Builds a list of phrases one word at a time: Enter adds what the field holds as its own
+    /// word, Escape drops it.
+    pub(in crate::app) const fn is_word_list(self) -> bool {
+        matches!(self, Self::PersianFillers)
+    }
+
     pub(in crate::app) const fn is_preview_timecode(self) -> bool {
         matches!(self, Self::PreviewStartTime | Self::PreviewEndTime)
     }

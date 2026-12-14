@@ -22,8 +22,10 @@ pub(super) struct Cleanup {
     /// Shown full screen instead of the editor. A scan or review continues while it's hidden.
     pub(super) open: bool,
     pub(super) rules: review::Rules,
-    /// The filler list field is showing.
+    /// The new-word field is showing.
     pub(super) editing_words: bool,
+    /// The one phrase being typed in the new-word field, before it becomes a word of its own.
+    pub(super) word_draft: String,
     pub(super) notice: Option<&'static str>,
 }
 
@@ -190,10 +192,9 @@ impl ScissorsRoot {
     /// Back to the editor. `discard` also cancels a scan or drops a review.
     pub(super) fn close_cleanup(&mut self, discard: bool, cx: &Context<Self>) {
         self.stop_cleanup_preview(cx);
-        self.save_fillers();
+        self.close_filler_editor();
         let cleanup = &mut self.project.cleanup;
         cleanup.open = false;
-        cleanup.editing_words = false;
         if discard || matches!(cleanup.stage, Stage::Setup) {
             cleanup.stage = Stage::Setup;
             cleanup.notice = None;
@@ -201,24 +202,105 @@ impl ScissorsRoot {
     }
 
     fn save_fillers(&mut self) {
-        if std::mem::take(&mut self.project.cleanup.editing_words) {
-            self.stop_text_input_cursor();
-            if let Err(error) = self.persist_app_settings() {
-                self.project.error = Some(format!("Could not save filler words. {error}"));
-            }
+        if let Err(error) = self.persist_app_settings() {
+            self.project.error = Some(format!("Could not save filler words. {error}"));
         }
     }
 
-    fn toggle_filler_editor(&mut self) {
-        if self.project.cleanup.editing_words {
-            self.save_fillers();
-        } else {
-            self.project.cleanup.editing_words = true;
+    /// Hides the new-word field, keeping whatever was typed in it as a word.
+    fn close_filler_editor(&mut self) {
+        if std::mem::take(&mut self.project.cleanup.editing_words) {
+            self.commit_filler_draft();
+            self.stop_text_input_cursor();
         }
+    }
+
+    fn toggle_filler_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project.cleanup.editing_words {
+            self.close_filler_editor();
+            return;
+        }
+        self.project.cleanup.editing_words = true;
+        // Opening the field is the whole gesture: typing can start right away.
+        let kind = ScissorsTextInputKind::PersianFillers;
+        self.ensure_text_input_focus(kind, cx).focus(window, cx);
+        self.activate_text_input(kind, cx);
+    }
+
+    /// Takes a new value for the new-word field. A separator ends a word, so the field itself
+    /// only ever holds one phrase: pasting a list adds every word but the last. Returns what
+    /// stays in the field.
+    pub(in crate::app) fn edit_filler_draft(&mut self, value: &str) -> String {
+        let mut words: Vec<&str> = value.split(model::SEPARATORS).collect();
+        let draft = words.pop().unwrap_or_default().trim_start().to_owned();
+        let mut added = false;
+        for word in words {
+            added |= self.insert_filler_word(word);
+        }
+        if added {
+            self.save_fillers();
+            self.sync_cleanup_vocabulary();
+        }
+        self.project.cleanup.word_draft.clone_from(&draft);
+        draft
+    }
+
+    /// Adds what the new-word field holds as a word of its own, so Enter, Done and Scan never
+    /// lose a typed phrase. Returns whether the list changed.
+    pub(in crate::app) fn commit_filler_draft(&mut self) -> bool {
+        let draft = std::mem::take(&mut self.project.cleanup.word_draft);
+        self.reset_filler_draft_cursor();
+        if !self.insert_filler_word(&draft) {
+            return false;
+        }
+        self.save_fillers();
+        self.sync_cleanup_vocabulary();
+        true
+    }
+
+    /// Drops what the new-word field holds without adding it.
+    pub(in crate::app) fn clear_filler_draft(&mut self) -> bool {
+        let typed = !self.project.cleanup.word_draft.is_empty();
+        self.project.cleanup.word_draft.clear();
+        self.reset_filler_draft_cursor();
+        typed
+    }
+
+    const fn reset_filler_draft_cursor(&mut self) {
+        let runtime = self.text_input_runtime_mut(ScissorsTextInputKind::PersianFillers);
+        runtime.selected_range = 0..0;
+        runtime.selection_reversed = false;
+        runtime.marked_range = None;
+    }
+
+    /// Appends one phrase to the saved list. Blank words, and words the list already holds,
+    /// change nothing.
+    fn insert_filler_word(&mut self, word: &str) -> bool {
+        let word = word.trim();
+        if !model::is_phrase(word) || model::holds_phrase(&self.persian_fillers, word) {
+            return false;
+        }
+        let mut words = model::phrases(&self.persian_fillers);
+        words.push(word.to_owned());
+        self.persian_fillers = words.join(model::SEPARATOR);
+        true
+    }
+
+    /// Drops one phrase from the saved list, and with it any decision to ignore that word.
+    fn remove_filler_word(&mut self, word: &str) {
+        let words = model::phrases(&self.persian_fillers);
+        let kept: Vec<String> = words
+            .into_iter()
+            .filter(|existing| existing != word)
+            .collect();
+        self.persian_fillers = kept.join(model::SEPARATOR);
+        self.project.cleanup.rules.off_words.remove(word);
+        self.save_fillers();
+        self.sync_cleanup_vocabulary();
     }
 
     fn start_cleanup(&mut self, cx: &Context<Self>) {
-        self.save_fillers();
+        self.close_filler_editor();
         let rules = &self.project.cleanup.rules;
         let transcribes = rules.fillers && !model::phrases(&self.persian_fillers).is_empty();
         if !rules.pauses && !transcribes {

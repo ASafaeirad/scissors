@@ -167,12 +167,33 @@ fn normalize(text: &str) -> String {
     value
 }
 
+/// What ends one phrase and starts the next in the saved list.
+pub(super) const SEPARATORS: [char; 5] = [',', '،', '؛', ';', '\n'];
+
+/// How the saved list joins its phrases.
+pub(super) const SEPARATOR: &str = "، ";
+
 pub(super) fn phrases(list: &str) -> Vec<String> {
-    list.split([',', '،', '؛', ';', '\n'])
+    list.split(SEPARATORS)
         .map(str::trim)
-        .filter(|text| !normalize(text).is_empty())
+        .filter(|text| is_phrase(text))
         .map(str::to_owned)
         .collect()
+}
+
+/// Whether the matcher can use this text: it still has letters once normalized.
+pub(super) fn is_phrase(text: &str) -> bool {
+    !normalize(text).is_empty()
+}
+
+/// Whether `list` already holds `phrase`, treating keyboard and spacing variants as the same
+/// word, the way matching does.
+pub(super) fn holds_phrase(list: &str, phrase: &str) -> bool {
+    let candidate = normalize(phrase);
+    !candidate.is_empty()
+        && phrases(list)
+            .iter()
+            .any(|word| normalize(word) == candidate)
 }
 
 type Interval = (f64, f64, AudioKind);

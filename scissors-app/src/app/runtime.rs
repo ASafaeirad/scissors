@@ -58,6 +58,16 @@ pub fn init_app(cx: &mut App, name: impl Into<SharedString>) {
             TextInputCancel,
             Some(SCISSORS_TIMECODE_INPUT_CONTEXT),
         ),
+        KeyBinding::new(
+            "enter",
+            TextInputCommit,
+            Some(SCISSORS_WORD_LIST_INPUT_CONTEXT),
+        ),
+        KeyBinding::new(
+            "escape",
+            TextInputCancel,
+            Some(SCISSORS_WORD_LIST_INPUT_CONTEXT),
+        ),
         KeyBinding::new("secondary-=", IncreaseUiScale, None),
         KeyBinding::new("secondary-+", IncreaseUiScale, None),
         KeyBinding::new("secondary-shift-=", IncreaseUiScale, None),

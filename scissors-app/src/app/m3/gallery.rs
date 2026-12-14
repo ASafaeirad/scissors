@@ -409,6 +409,17 @@ impl ScissorsRoot {
                         Chip::new("m3-suggest", "Fit to frame", ChipKind::Suggestion)
                             .elevated(true)
                             .build(scheme, window, cx),
+                    )
+                    .child(
+                        Chip::new("m3-input-on", "«16:9»", ChipKind::Input)
+                            .selected(true)
+                            .on_remove("Remove «16:9»", |_, _, _| {})
+                            .build(scheme, window, cx),
+                    )
+                    .child(
+                        Chip::new("m3-input-off", "«4:3»", ChipKind::Input)
+                            .on_remove("Remove «4:3»", |_, _, _| {})
+                            .build(scheme, window, cx),
                     ),
             )
     }

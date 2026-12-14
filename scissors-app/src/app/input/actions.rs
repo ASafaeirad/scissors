@@ -177,7 +177,7 @@ impl ScissorsRoot {
                         .and_then(|field| metadata_field_value(config, field).map(str::to_string))
                 })
                 .unwrap_or_default(),
-            ScissorsTextInputKind::PersianFillers => self.cleanup_vocabulary().to_owned(),
+            ScissorsTextInputKind::PersianFillers => self.project.cleanup.word_draft.clone(),
             ScissorsTextInputKind::PresetName => self.settings_ui.preset_name_draft.clone(),
             ScissorsTextInputKind::ExportAudioBitrate
             | ScissorsTextInputKind::ExportVideoCustomWidth
@@ -282,11 +282,7 @@ impl ScissorsRoot {
                 })?;
                 Some(next)
             }
-            ScissorsTextInputKind::PersianFillers => {
-                candidate.clone_into(&mut self.persian_fillers);
-                self.sync_cleanup_vocabulary();
-                Some(self.persian_fillers.clone())
-            }
+            ScissorsTextInputKind::PersianFillers => Some(self.edit_filler_draft(candidate)),
             ScissorsTextInputKind::PresetName => {
                 let next: String = candidate.chars().filter(|ch| !ch.is_control()).collect();
                 self.settings_ui.preset_name_draft.clone_from(&next);
@@ -830,6 +826,11 @@ impl ScissorsRoot {
         let Some(kind) = self.active_text_input_kind(window) else {
             return;
         };
+        if kind.is_word_list() {
+            self.commit_filler_draft();
+            self.pause_text_input_cursor(cx);
+            return;
+        }
         if self.commit_preview_timecode_input(kind, Some(cx)) {
             self.pause_text_input_cursor(cx);
         }
@@ -844,6 +845,12 @@ impl ScissorsRoot {
         let Some(kind) = self.active_text_input_kind(window) else {
             return;
         };
+        if kind.is_word_list() {
+            if self.clear_filler_draft() {
+                self.pause_text_input_cursor(cx);
+            }
+            return;
+        }
         if self.cancel_preview_timecode_input(kind) {
             self.pause_text_input_cursor(cx);
         }

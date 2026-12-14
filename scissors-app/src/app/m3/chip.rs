@@ -1,18 +1,21 @@
 use super::{
-    App, ColorScheme, Interaction, InteractiveElement, M3Colors, M3Text, Styled, Symbol, Window,
-    apply_accessible, color, div, m3_icon, surface_shadows, theme,
+    App, ClickHandler, ColorScheme, Interaction, InteractiveElement, M3Colors, M3Text, Styled,
+    Symbol, Window, apply_accessible, color, div, m3_icon, surface_shadows, theme,
 };
 use crate::material::{Elevation, shape, state, typography};
 use gpui::{
     FocusHandle, ParentElement, Role, SharedString, StatefulInteractiveElement, Toggled,
     prelude::FluentBuilder,
 };
+use std::rc::Rc;
 
 const CHIP_HEIGHT: f32 = 32.0;
 const CHIP_ICON_SIZE: f32 = 18.0;
 const CHIP_PADDING: f32 = 16.0;
 const CHIP_PADDING_WITH_ICON: f32 = 8.0;
 const CHIP_GAP: f32 = 8.0;
+/// Touch target of the trailing remove button, centred on its 18px icon.
+const CHIP_REMOVE_SIZE: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::app) enum ChipKind {
@@ -22,6 +25,9 @@ pub(in crate::app) enum ChipKind {
     Filter,
     /// A suggested response or query.
     Suggestion,
+    /// A discrete piece of information the user entered, such as one word of a list. Toggles
+    /// like a filter chip and carries a trailing remove button.
+    Input,
 }
 
 /// Colors for a chip. Disabled chips keep these colors and render at 38% opacity, matching the
@@ -37,7 +43,7 @@ pub(in crate::app) const fn chip_colors(
     }
     let content = match kind {
         ChipKind::Assist => scheme.on_surface,
-        ChipKind::Filter | ChipKind::Suggestion => scheme.on_surface_variant,
+        ChipKind::Filter | ChipKind::Suggestion | ChipKind::Input => scheme.on_surface_variant,
     };
     if elevated {
         M3Colors::new(scheme.surface_container_low, content)
@@ -59,6 +65,11 @@ const fn chip_icon_color(
     }
 }
 
+/// Chips that hold a selected state: filter chips and input chips.
+const fn chip_selects(kind: ChipKind) -> bool {
+    matches!(kind, ChipKind::Filter | ChipKind::Input)
+}
+
 /// An M3 chip: a compact 32px element with an 8px corner.
 pub(in crate::app) struct Chip {
     id: SharedString,
@@ -69,6 +80,7 @@ pub(in crate::app) struct Chip {
     elevated: bool,
     enabled: bool,
     focus: Option<FocusHandle>,
+    remove: Option<(SharedString, ClickHandler)>,
 }
 
 impl Chip {
@@ -86,6 +98,7 @@ impl Chip {
             elevated: false,
             enabled: true,
             focus: None,
+            remove: None,
         }
     }
 
@@ -116,6 +129,17 @@ impl Chip {
         self
     }
 
+    /// A trailing remove button, the target that deletes what an input chip stands for.
+    /// `label` names it for assistive tech, such as "Remove «mesal»".
+    pub(in crate::app) fn on_remove(
+        mut self,
+        label: impl Into<SharedString>,
+        handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.remove = Some((label.into(), Rc::new(handler)));
+        self
+    }
+
     pub(in crate::app) fn build(
         self,
         scheme: &ColorScheme,
@@ -131,8 +155,9 @@ impl Chip {
             elevated,
             enabled,
             focus,
+            remove,
         } = self;
-        let selected = selected && matches!(kind, ChipKind::Filter);
+        let selected = selected && chip_selects(kind);
         let colors = chip_colors(kind, selected, elevated, scheme);
         let icon_color = color(chip_icon_color(kind, selected, colors, scheme));
         let leading = if selected { Some(Symbol::Check) } else { icon };
@@ -141,6 +166,17 @@ impl Chip {
         } else {
             Elevation::Level0
         };
+        let remove = remove.filter(|_| enabled).map(|(remove_label, handler)| {
+            remove_button(
+                SharedString::from(format!("{id}-remove")),
+                remove_label,
+                handler,
+                colors,
+                scheme,
+                window,
+                cx,
+            )
+        });
         let interaction = Interaction::new(&id, window, cx);
         let pressed = colors.pressed();
 
@@ -156,7 +192,11 @@ impl Chip {
             } else {
                 CHIP_PADDING
             }))
-            .pr(theme::ui_rem(CHIP_PADDING))
+            .pr(theme::ui_rem(if remove.is_some() {
+                CHIP_PADDING_WITH_ICON
+            } else {
+                CHIP_PADDING
+            }))
             .rounded(theme::ui_rem(shape::CORNER_SMALL))
             .bg(interaction.container(colors, enabled))
             .shadow(surface_shadows(elevation, colors.outline, scheme))
@@ -170,6 +210,7 @@ impl Chip {
                 this.child(m3_icon(leading, false, CHIP_ICON_SIZE, icon_color))
             })
             .child(label.clone())
+            .children(remove)
             .when(enabled, |this| {
                 this.cursor_pointer()
                     .active(move |style| style.bg(color(pressed)))
@@ -177,12 +218,52 @@ impl Chip {
 
         let chip = interaction.apply(chip, enabled);
         let chip = apply_accessible(chip, Role::Button, label, enabled, focus.as_ref(), scheme);
-        if matches!(kind, ChipKind::Filter) {
+        if chip_selects(kind) {
             chip.aria_toggled(Toggled::from(selected))
         } else {
             chip
         }
     }
+}
+
+/// The trailing remove target of an input chip: a 24px circle around a close icon, with its own
+/// state layer. It stops the click from reaching the chip, so removing never also toggles.
+fn remove_button(
+    id: SharedString,
+    label: SharedString,
+    handler: ClickHandler,
+    colors: M3Colors,
+    scheme: &ColorScheme,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    let interaction = Interaction::new(&id, window, cx);
+    let pressed = colors.pressed();
+    let selector = id.to_string();
+    let button = div()
+        .id(id)
+        .debug_selector(move || selector)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(theme::ui_rem(CHIP_REMOVE_SIZE))
+        .rounded_full()
+        .bg(interaction.container(colors, true))
+        .cursor_pointer()
+        .active(move |style| style.bg(color(pressed)))
+        .child(m3_icon(
+            Symbol::Close,
+            false,
+            CHIP_ICON_SIZE,
+            color(colors.content),
+        ))
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            handler(event, window, cx);
+        });
+    let button = interaction.apply(button, true);
+    apply_accessible(button, Role::Button, label, true, None, scheme)
 }
 
 #[cfg(test)]
@@ -224,5 +305,18 @@ mod tests {
             chip_icon_color(ChipKind::Filter, false, filter, scheme),
             scheme.on_surface_variant
         );
+    }
+
+    #[test]
+    fn input_chips_match_filter_colors_and_carry_a_selected_state() {
+        let scheme = material::scheme(ColorTheme::Dark);
+        assert_eq!(
+            chip_colors(ChipKind::Input, false, false, scheme),
+            chip_colors(ChipKind::Filter, false, false, scheme)
+        );
+        assert!(chip_selects(ChipKind::Input));
+        assert!(chip_selects(ChipKind::Filter));
+        assert!(!chip_selects(ChipKind::Assist));
+        assert!(!chip_selects(ChipKind::Suggestion));
     }
 }
