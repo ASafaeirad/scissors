@@ -548,11 +548,16 @@ impl PreviewPlaybackState {
 
     #[must_use]
     pub fn seek_once_to_percent(&mut self, percent: f64) -> PlaybackMediaCommand {
+        self.seek_once_to_time(self.time_from_slider_percent(percent))
+    }
+
+    #[must_use]
+    pub(crate) fn seek_once_to_time(&mut self, time: f64) -> PlaybackMediaCommand {
         if self.is_image {
             return PlaybackMediaCommand::none();
         }
 
-        let time = self.time_from_slider_percent(percent);
+        let time = clamp(time, 0.0, self.duration);
         self.current_time = time;
         PlaybackMediaCommand::pause_and_seek(time)
     }

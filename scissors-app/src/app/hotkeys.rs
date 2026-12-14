@@ -46,6 +46,7 @@ impl ScissorsRoot {
         // Space plays and pauses from anywhere in the workspace, like other editors. Text fields
         // keep it for typing, and controls that claim Space stop propagation before it gets here.
         let playback_shortcut = key == "space";
+        let clip_navigation_shortcut = matches!(key, "[" | "]") && self.project.enabled;
         // W speeds the preview up and Shift+W slows it down, from anywhere but a text field.
         let speed_shortcut = key.eq_ignore_ascii_case("w")
             && !event.is_held
@@ -63,6 +64,7 @@ impl ScissorsRoot {
                 && !root_focus.is_focused(window)
                 && !timeline_shortcut
                 && !playback_shortcut
+                && !clip_navigation_shortcut
                 && !speed_shortcut
                 && !toggle_shortcut
                 && !select_all
@@ -93,6 +95,7 @@ impl ScissorsRoot {
                 self.space_toggled_playback = toggled;
                 toggled
             }
+            "[" | "]" if clip_navigation_shortcut => self.seek_adjacent_clip_start(key == "]", cx),
             "s" if toggle_shortcut => {
                 self.toggle_timeline_snap();
                 true
@@ -375,6 +378,57 @@ mod tests {
         assert_eq!(rate(cx), 1.5);
         // Only the preview speeds up; the edit is untouched.
         assert_eq!(edit(cx), before);
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "The playhead should land exactly on clip starts."
+    )]
+    fn bracket_shortcuts_seek_clip_starts_in_timeline_order() {
+        let mut app = TestAppContext::single();
+        let (root, cx) = preview_window(&mut app);
+        root.update(cx, |root, cx| {
+            *root = crate::app::project::tests::project();
+            root.active_view = crate::app::ActiveView::Workspace;
+            assert!(root.add_library_clip_at("source", 31_251));
+            assert!(root.add_library_clip_at("source", 0));
+            assert!(root.add_library_clip_at("source", 15_137));
+            assert!(root.add_project_track(crate::app::project_tracks::TrackKind::Video));
+            assert!(root.add_library_clip_on_track("source", 15_137, 2));
+            root.init_project_playback(12.0);
+            cx.notify();
+        });
+        draw(cx);
+        focus(&root, PREVIEW_SEEK_FOCUS_ID, cx);
+        for (key, time) in [
+            ("[", 0.0),
+            ("[", 0.0),
+            ("]", 15.137),
+            ("]", 31.251),
+            ("]", 31.251),
+            ("[", 15.137),
+        ] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(
+                root.read_with(cx, |root, _| root.project_playhead_seconds()),
+                time
+            );
+        }
+
+        focus(&root, "text-field", cx);
+        cx.simulate_keystrokes("[ ]");
+        focus(&root, "other-control", cx);
+        cx.simulate_keystrokes("ctrl-[ ctrl-]");
+        assert_eq!(
+            root.read_with(cx, |root, _| root.project_playhead_seconds()),
+            15.137
+        );
+        cx.simulate_keystrokes("]");
+        assert_eq!(
+            root.read_with(cx, |root, _| root.project_playhead_seconds()),
+            31.251
+        );
     }
 
     #[test]

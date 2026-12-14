@@ -1930,6 +1930,44 @@ impl ScissorsRoot {
         self.apply_preview_media_command(command, true, Some(cx))
     }
 
+    pub(super) fn seek_adjacent_clip_start(&mut self, forward: bool, cx: &Context<Self>) -> bool {
+        if self.preview_ui.crop_mode
+            || self.preview_ui.overlay.overlay_mode()
+            || !self.preview_timeline_enabled()
+        {
+            return false;
+        }
+
+        let current = self.project_playhead_seconds();
+        let duration = self.preview_ui.playback.duration();
+        let starts = self
+            .project
+            .clips
+            .iter()
+            .map(|clip| Duration::from_millis(clip.offset_millis).as_secs_f64())
+            .filter(|&start| start <= duration);
+        let target = if forward {
+            starts
+                .filter(|&start| start > current)
+                .min_by(f64::total_cmp)
+        } else {
+            starts
+                .filter(|&start| start < current)
+                .max_by(f64::total_cmp)
+        };
+        let Some(time) = target else {
+            return false;
+        };
+        let (command, _) = self.update_project_playhead(PlayheadChange::Seek(None), |playback| {
+            playback.seek_once_to_time(time)
+        });
+        let changed = self.apply_preview_media_command(command, true, Some(cx));
+        if changed {
+            self.reveal_project_playhead();
+        }
+        changed
+    }
+
     pub(super) fn toggle_preview_playback_with_context(&mut self, cx: &Context<Self>) -> bool {
         self.toggle_preview_playback_internal(Some(cx))
     }
