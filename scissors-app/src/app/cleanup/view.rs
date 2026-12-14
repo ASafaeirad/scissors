@@ -1,8 +1,9 @@
 //! Clean up speech in the editor: the scan's status, and a review right on the timeline.
 //!
 //! While the full screen is hidden, suggestions show as bands on V1. Clicking one selects it in
-//! a review bar above the ruler, which listens, keeps or removes it, and applies the staged
-//! cuts. The selected band has grips that drag its edges to refine the cut.
+//! a review bar above the ruler, which listens to it, keeps it, or removes it from V1 right
+//! away as its own undoable edit. The selected band has grips that drag its edges to refine
+//! the cut first.
 use super::{
     project_timeline::{
         CLIP_INSET, MediaDragPreview, ProjectTimelineState, TRIM_HANDLE_WIDTH, TrimPointer,
@@ -22,7 +23,7 @@ pub(in crate::app) struct Suggestions {
     pub(super) current: Option<Current>,
     /// Suggestions the review steps through.
     pub(super) shown: usize,
-    /// Staged removals.
+    /// Suggestions not kept, which Remove all cuts.
     pub(super) cuts: usize,
 }
 
@@ -57,8 +58,8 @@ impl Current {
     const fn status(&self) -> &'static str {
         match self.fate {
             Fate::Keep => "Kept",
-            Fate::Remove if self.shortened && !self.refined => "Will be shortened to 0.2 s",
-            Fate::Remove => "Will be removed",
+            Fate::Remove if self.shortened && !self.refined => "Remove shortens it to 0.2 s",
+            Fate::Remove => "Remove cuts it from V1",
             Fate::Off => "Not selected by your settings",
         }
     }
@@ -187,6 +188,55 @@ impl ScissorsRoot {
             Some(cx),
         );
         true
+    }
+
+    /// Cuts the selected suggestion from V1 now, as one undoable edit, then selects the next.
+    pub(super) fn remove_suggestion_now(&mut self, cx: &Context<Self>) {
+        self.stop_cleanup_preview(cx);
+        self.sync_cleanup_layout();
+        if self.cleanup_stale() {
+            return;
+        }
+        let rules = self.project.cleanup.rules.clone();
+        let Some(review) = self.review() else {
+            return;
+        };
+        let Some(index) = review.current else {
+            return;
+        };
+        let cut = review.session.cut(index, &rules);
+        let key = review.session.entries[index].key;
+        let at = review.session.cut_range(index, &rules).0;
+        if self
+            .timeline_editor()
+            .remove_suggestions(std::slice::from_ref(&cut))
+            == 0
+        {
+            self.project.error =
+                Some("Could not cut this suggestion. Unlock V1 or check its clip.".to_owned());
+            return;
+        }
+        if let Some(review) = self.review_mut() {
+            // Undoing the cut brings the suggestion back, still marked for removal.
+            review.session.record(key, Fate::Remove);
+        }
+        self.sync_cleanup_layout();
+        let next = self.review().and_then(|review| {
+            let shown = review.session.shown(review.show, &rules);
+            shown
+                .iter()
+                .copied()
+                .find(|&other| review.session.entries[other].range.0 >= at - 1e-6)
+                .or_else(|| shown.last().copied())
+        });
+        if let Some(next) = next {
+            self.select_entry(next, cx);
+        } else {
+            if let Some(review) = self.review_mut() {
+                review.current = None;
+            }
+            self.seek_cleanup(at, cx);
+        }
     }
 
     pub(super) fn reset_cleanup_edges(&mut self, cx: &Context<Self>) {
@@ -418,11 +468,12 @@ fn review_bar(
                   value: Fate,
                   window: &mut Window,
                   cx: &mut Context<ScissorsRoot>| {
-        let chosen = current.is_some_and(|current| current.fate == value);
+        // Keep is a choice that stays; Remove is an action that cuts.
+        let chosen = value == Fate::Keep && current.is_some_and(|current| current.fate == value);
         Button::new(
             id,
             text,
-            if chosen {
+            if chosen || value == Fate::Remove {
                 ButtonVariant::Filled
             } else {
                 ButtonVariant::Outlined
@@ -435,7 +486,11 @@ fn review_bar(
         .build(scheme, window, cx)
         .debug_selector(move || id.into())
         .on_click(cx.listener(move |root, _, _, cx| {
-            root.decide_entry(value, cx);
+            if value == Fate::Remove {
+                root.remove_suggestion_now(cx);
+            } else {
+                root.decide_entry(value, cx);
+            }
             cx.notify();
         }))
     };
@@ -581,11 +636,11 @@ fn review_bar(
                     Button::new(
                         "timeline-cleanup-apply",
                         if cuts == 1 {
-                            "Apply 1 cut".to_owned()
+                            "Remove the last one".to_owned()
                         } else {
-                            format!("Apply {} cuts", review::count(cuts))
+                            format!("Remove all {}", review::count(cuts))
                         },
-                        ButtonVariant::Filled,
+                        ButtonVariant::Tonal,
                     )
                     .icon(Symbol::ContentCut)
                     .size(ButtonSize::ExtraSmall)

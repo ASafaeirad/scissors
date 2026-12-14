@@ -170,8 +170,15 @@ fn decisions_stay_staged_until_apply_and_locked_or_stale_tracks_are_safe() {
         let session = self::session(root, vec![Audio::default(), Audio::default()], "");
         reviewing(root, session);
         root.project.cleanup.open = false;
+        // Moving a clip only moves its suggestions.
         let id = root.project.clips[1].id.clone();
         assert!(root.move_project_clip(&id, 15_000));
+        root.sync_cleanup_layout();
+        let gap = root.review().unwrap().session.entries[1].range;
+        assert_eq!(gap, (12.0, 15.0));
+        // Material the scan never heard makes it stale.
+        root.set_project_clip_speed(&id, 2.0);
+        root.sync_cleanup_layout();
         assert!(matches!(
             root.cleanup_view(&root.project_timeline_clips()),
             View::Changed
@@ -309,6 +316,82 @@ fn dragged_edges_stay_between_neighbours_survive_saving_and_cut_exactly() {
         assert_eq!(after[0].ranges, [(0.0, 0.5)]);
         assert_eq!(after[1].ranges, [(3.4, 5.1)]);
         assert_eq!(after[2].ranges, [(5.9, 10.0)]);
+    });
+}
+
+#[test]
+fn removing_on_the_timeline_cuts_now_and_the_review_refits_through_undo() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 1_000);
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0), (5.0, 6.0)],
+            words: vec![word(3.0, 3.4, "مثلا")],
+        };
+        let session = session(root, vec![audio], "مثلا");
+        reviewing(root, session);
+        root.close_cleanup(false, cx);
+        let entries = |root: &ScissorsRoot| {
+            let review = root.review().unwrap();
+            let rules = &root.project.cleanup.rules;
+            (0..review.session.entries.len())
+                .map(|index| {
+                    (
+                        review.session.entries[index].kind,
+                        review.session.cut_range(index, rules),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = main(root);
+        let revision = root.project.history.revision;
+
+        // The filler word goes at once, as one undo step, and the next pause is selected.
+        root.select_entry(2, cx);
+        root.remove_suggestion_now(cx);
+        assert_eq!(root.project.error, None);
+        assert_eq!(root.project.history.revision, revision + 1);
+        let after = main(root);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].ranges, [(0.0, 3.0)]);
+        assert_eq!(after[1].ranges, [(3.4, 10.0)]);
+        let refit = entries(root);
+        assert_eq!(refit.len(), 3);
+        assert_eq!(refit[2].0, Kind::Pause);
+        assert_range(refit[2].1, (5.7, 6.5));
+        assert_eq!(root.review().unwrap().current, Some(2));
+        assert!((root.preview_ui.playback.current_time() - 5.68).abs() < 1e-6);
+        assert!(!root.project.cleanup.open);
+
+        // The leading gap closes too, moving everything after it.
+        root.select_entry(0, cx);
+        root.remove_suggestion_now(cx);
+        assert_eq!(main(root)[0].offset, 0);
+        assert_range(entries(root)[1].1, (4.7, 5.5));
+
+        // Undo brings each suggestion back where it was; redo cuts it again.
+        assert!(root.undo_timeline_edit());
+        root.sync_cleanup_layout();
+        assert_eq!(main(root), after);
+        assert_eq!(entries(root), refit);
+        assert!(root.undo_timeline_edit());
+        root.sync_cleanup_layout();
+        assert_eq!(main(root), before);
+        let restored = entries(root);
+        assert_eq!(restored.len(), 4);
+        assert_eq!(restored[2].0, Kind::Filler);
+        assert_range(restored[2].1, (4.0, 4.4));
+        assert!(root.redo_timeline_edit());
+        root.sync_cleanup_layout();
+        assert_eq!(entries(root), refit);
+
+        // A locked V1 refuses the cut and says why.
+        root.project.tracks[0].locked = true;
+        root.select_entry(1, cx);
+        root.remove_suggestion_now(cx);
+        assert_eq!(main(root), after);
+        assert!(root.project.error.as_deref().unwrap().contains("Unlock V1"));
     });
 }
 
@@ -800,6 +883,10 @@ fn transcript_timestamps_share_the_reading_edge_during_scan_and_review() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "One save, reload, probe and refit of a review with every kind of decision."
+)]
 fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lesson.scissors");
@@ -857,6 +944,7 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
         for clip in root.project.clips.iter() {
             root.source_metadata.mark_ready(&clip.id, metadata.clone());
         }
+        root.sync_cleanup_layout();
         assert!(matches!(
             root.cleanup_view(&root.project_timeline_clips()),
             View::Ready(suggestions) if suggestions.cuts == 2

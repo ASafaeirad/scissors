@@ -11,7 +11,8 @@ use std::collections::HashMap;
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::app) struct SavedCleanup {
-    /// Scan-time layout, in V1 order, with indices into the project's saved clips.
+    /// Scan-time layout, in V1 order. While scanning, the ids index the project's saved clips;
+    /// a review refits onto the current V1, so its ids only number the scanned clips.
     track: Vec<MainClip<usize>>,
     vocabulary: String,
     rules: Rules,
@@ -76,11 +77,16 @@ impl Cleanup {
             Stage::Reviewing(review) => {
                 let session = &review.session;
                 Some(SavedCleanup {
-                    track: layout(&session.track)?,
+                    track: session
+                        .scanned
+                        .iter()
+                        .enumerate()
+                        .map(|(index, clip)| clip.with_id(index))
+                        .collect(),
                     vocabulary: session.vocabulary.clone(),
                     rules: self.rules.clone(),
                     stage: SavedStage::Review {
-                        audio: session.audio.clone(),
+                        audio: session.scanned_audio.clone(),
                         transcribed: session.transcribed,
                         notice: review.notice.clone(),
                         history: session.history.clone(),
@@ -98,7 +104,6 @@ impl Cleanup {
 impl SavedCleanup {
     pub(in crate::app) fn restore(self, clips: &[project::ClipState]) -> Option<Cleanup> {
         if self.track.is_empty()
-            || self.track.len() > clips.len()
             || self.rules.threshold >= THRESHOLDS.len()
             || self
                 .track
@@ -107,19 +112,22 @@ impl SavedCleanup {
         {
             return None;
         }
-        let track = self
-            .track
-            .iter()
-            .map(|clip| Some(clip.with_id(clips.get(clip.id)?.placement.id.clone())))
-            .collect::<Option<Vec<_>>>()?;
         let stage = match self.stage {
-            SavedStage::Scan { transcribes, clips } if clips.len() == track.len() => {
+            SavedStage::Scan {
+                transcribes,
+                clips: scans,
+            } if scans.len() == self.track.len() => {
+                let track = self
+                    .track
+                    .iter()
+                    .map(|clip| Some(clip.with_id(clips.get(clip.id)?.placement.id.clone())))
+                    .collect::<Option<Vec<_>>>()?;
                 // Opening a project must not launch FFmpeg or Whisper on its own.
                 Stage::Paused(Arc::new(Checkpoint {
                     track: track.into(),
                     vocabulary: self.vocabulary,
                     transcribes,
-                    clips,
+                    clips: scans,
                 }))
             }
             SavedStage::Review {
@@ -131,10 +139,17 @@ impl SavedCleanup {
                 current,
                 show,
                 auto,
-            } if audio.len() == track.len() => {
+            } if audio.len() == self.track.len() => {
+                // The editor refits the review onto V1 once its clips have loaded.
+                let track = self
+                    .track
+                    .iter()
+                    .enumerate()
+                    .map(|(index, clip)| clip.with_id(format!("scanned-{index}")))
+                    .collect();
                 let mut session = Session::new(track, audio, transcribed, &self.vocabulary);
                 for (key, fate) in history {
-                    if key.clip < session.track.len() && fate != Fate::Off {
+                    if key.clip < session.scanned.len() && fate != Fate::Off {
                         session.record(key, fate);
                     }
                 }

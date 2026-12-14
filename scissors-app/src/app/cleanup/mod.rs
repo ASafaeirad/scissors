@@ -1,5 +1,7 @@
 //! Clean up speech: a full-screen setup, scan and review of pauses and filler words on V1.
-//! Decisions are staged. Only Apply writes to the timeline, as one undoable edit.
+//! The full screen stages decisions, and Apply writes them to the timeline as one undoable
+//! edit. On the editor's timeline, Remove cuts one suggestion right away; the review then
+//! refits onto the edited V1.
 mod fixture;
 pub(super) mod model;
 mod review;
@@ -149,6 +151,40 @@ impl ScissorsRoot {
         self.cleanup_track(clips).as_deref() != Some(scanned)
     }
 
+    /// Refits a review onto V1 after an edit, a cut or an undo. A layout with material the
+    /// scan never saw leaves the review stale until V1 changes back.
+    pub(super) fn sync_cleanup_layout(&mut self) {
+        if !matches!(self.project.cleanup.stage, Stage::Reviewing(_)) || self.cleanup_loading() {
+            return;
+        }
+        let Some(track) = self.cleanup_track(&self.project_timeline_clips()) else {
+            return;
+        };
+        let Some(review) = self.review_mut() else {
+            return;
+        };
+        if review.session.track == track {
+            return;
+        }
+        let current = review
+            .current
+            .map(|index| review.session.entries[index].key);
+        if review.session.rebase(track) {
+            review.current =
+                current.and_then(|key| review.session.entries.iter().position(|e| e.key == key));
+            review.list.reset(review.session.paragraphs.len());
+            if let Some(item_ix) = review
+                .current
+                .and_then(|index| review.session.entry_paragraph[index])
+            {
+                review.list.scroll_to(gpui::ListOffset {
+                    item_ix,
+                    offset_in_item: px(0.0),
+                });
+            }
+        }
+    }
+
     fn cleanup_stale(&self) -> bool {
         self.cleanup_layout_changed(&self.project_timeline_clips())
     }
@@ -169,6 +205,7 @@ impl ScissorsRoot {
     }
 
     pub(super) fn open_cleanup(&mut self, cx: &Context<Self>) {
+        self.sync_cleanup_layout();
         if matches!(
             self.project.cleanup.stage,
             Stage::Reviewing(_) | Stage::Paused(_)
@@ -519,6 +556,7 @@ impl ScissorsRoot {
     /// Selects the current suggestion's clip, seeks to it and optionally plays it.
     /// `play` is `Some(true)` to hear it as if it were cut.
     fn show_entry(&mut self, play: Option<bool>, cx: &Context<Self>) {
+        self.sync_cleanup_layout();
         if self.is_processing || self.export_ui.open || self.cleanup_stale() {
             return;
         }
@@ -619,6 +657,7 @@ impl ScissorsRoot {
     /// Cuts every staged removal from V1 as one undoable edit, then returns to the editor.
     fn apply_cleanup(&mut self, cx: &Context<Self>) {
         self.stop_cleanup_preview(cx);
+        self.sync_cleanup_layout();
         if self.cleanup_stale() {
             return;
         }

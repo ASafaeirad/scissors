@@ -2105,7 +2105,7 @@ impl ScissorsRoot {
         }
     }
 
-    fn seek_cleanup(&mut self, time: f64, cx: &Context<Self>) {
+    pub(super) fn seek_cleanup(&mut self, time: f64, cx: &Context<Self>) {
         self.stop_cleanup_preview(cx);
         let duration = self.project_duration();
         self.preview_ui.playback.sync_media(MediaSnapshot {

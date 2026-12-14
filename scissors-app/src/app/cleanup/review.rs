@@ -1,7 +1,8 @@
 //! Rules, staged decisions and the transcript for the full-screen review.
 //!
 //! Nothing here touches the timeline. Suggestions keep their source times; `Entry::range` is
-//! their project position on the V1 layout the scan saw, which stays fixed while reviewing.
+//! their project position on the current V1 layout. The scan's layout and audio stay as the
+//! anchor: when V1 changes, a session refits onto any layout cut from the scanned clips.
 use super::model::{Audio, AudioKind, Finding, MainClip, Suggestion, Word, suggestions};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
@@ -149,8 +150,15 @@ pub(super) struct Paragraph {
 
 /// One scan's results with the user's staged decisions.
 pub(super) struct Session {
+    /// The current V1 layout, with the editor's clip ids.
     pub track: Vec<MainClip>,
+    /// Each current clip's audio, from its first retained source time.
     pub audio: Arc<[Audio]>,
+    /// The V1 layout the scan saw and its audio. Decision keys index these clips.
+    pub scanned: Arc<[MainClip]>,
+    pub scanned_audio: Arc<[Audio]>,
+    /// The scanned clip each current clip was cut from.
+    origins: Vec<usize>,
     /// Whether the speech was transcribed.
     pub transcribed: bool,
     /// The filler list the entries were matched against.
@@ -185,8 +193,9 @@ impl Span {
     }
 }
 
-/// A V1 position and a millisecond-aligned source range survive both vocabulary
-/// changes and project reloads. A missing range identifies the gap before the clip.
+/// A scanned clip and a millisecond-aligned source range survive vocabulary changes, project
+/// reloads and cuts. A missing range identifies the gap before the clip; an empty range the gap
+/// before a later piece of it.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub(super) struct DecisionKey {
     pub clip: usize,
@@ -200,9 +209,13 @@ impl Session {
         transcribed: bool,
         vocabulary: &str,
     ) -> Self {
+        let audio: Arc<[Audio]> = audio.into();
         let mut session = Self {
+            origins: (0..track.len()).collect(),
+            scanned: track.clone().into(),
+            scanned_audio: audio.clone(),
             track,
-            audio: audio.into(),
+            audio,
             transcribed,
             vocabulary: String::new(),
             entries: Vec::new(),
@@ -226,7 +239,7 @@ impl Session {
         };
         self.entries = suggestions(&self.track, &self.audio, &phrases)
             .into_iter()
-            .filter_map(|item| entry(item, &self.track))
+            .filter_map(|item| entry(item, &self.track, &self.origins))
             .collect();
         (self.paragraphs, self.entry_paragraph) = paragraphs(
             &self.track,
@@ -234,6 +247,74 @@ impl Session {
             &self.entries,
             super::scan::transcript_rtl(self.transcribed),
         );
+    }
+
+    /// Fits the scan onto a new V1 layout, if every clip in it was cut from a scanned clip:
+    /// the same source, stream and speed, keeping only scanned source times. Returns whether
+    /// it fit; otherwise the session stays on its previous layout.
+    pub(super) fn rebase(&mut self, track: Vec<MainClip>) -> bool {
+        let within = |inner: &[(f64, f64)], outer: &[(f64, f64)]| {
+            inner.iter().all(|&(from, to)| {
+                outer
+                    .iter()
+                    .any(|&(start, end)| start - 1e-6 <= from && to <= end + 1e-6)
+            })
+        };
+        // One source can sit on V1 more than once. Prefer a scanned clip no other clip took,
+        // then one with the same ranges, then the nearest.
+        let mut origins: Vec<usize> = Vec::with_capacity(track.len());
+        for clip in &track {
+            let Some(origin) = (0..self.scanned.len())
+                .filter(|&index| {
+                    let scanned = &self.scanned[index];
+                    scanned.path == clip.path
+                        && scanned.stream == clip.stream
+                        && (scanned.speed - clip.speed).abs() < 1e-9
+                        && within(&clip.ranges, &scanned.ranges)
+                })
+                .min_by_key(|&index| {
+                    let scanned = &self.scanned[index];
+                    (
+                        origins.contains(&index),
+                        scanned.ranges != clip.ranges,
+                        scanned.offset.abs_diff(clip.offset),
+                    )
+                })
+            else {
+                return false;
+            };
+            origins.push(origin);
+        }
+        self.audio = track
+            .iter()
+            .zip(&origins)
+            .map(|(clip, &origin)| {
+                let base = |clip: &MainClip| clip.ranges.first().map_or(0.0, |range| range.0);
+                let shift = base(&self.scanned[origin]) - base(clip);
+                let audio = &self.scanned_audio[origin];
+                Audio {
+                    pauses: audio
+                        .pauses
+                        .iter()
+                        .map(|&(start, end)| (start + shift, end + shift))
+                        .collect(),
+                    words: audio
+                        .words
+                        .iter()
+                        .map(|word| Word {
+                            start: word.start + shift,
+                            end: word.end + shift,
+                            text: word.text.clone(),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        self.track = track;
+        self.origins = origins;
+        let vocabulary = std::mem::take(&mut self.vocabulary);
+        self.rematch(&vocabulary);
+        true
     }
 
     fn ruled(&self, index: usize, rules: &Rules) -> bool {
@@ -391,7 +472,7 @@ impl Session {
         let Finding::Audio { start, end, .. } = entry.item.finding else {
             return None;
         };
-        let clip = self.track.get(entry.key.clip)?;
+        let clip = self.track.iter().find(|clip| clip.id == entry.item.clip)?;
         let offset = Duration::from_millis(clip.offset).as_secs_f64();
         let mut elapsed = 0.0;
         for &(from, to) in &clip.ranges {
@@ -422,12 +503,12 @@ impl Session {
     /// up to its shown neighbours' cuts in the same clip.
     pub(super) fn edge_limits(&self, index: usize, rules: &Rules) -> Option<(f64, f64)> {
         let span = self.span(index)?;
-        let clip = self.entries[index].key.clip;
+        let clip = &self.entries[index].item.clip;
         let (start, end) = self.cut_range(index, rules);
         let mut limits = (span.project(span.from), span.project(span.to));
         for other in 0..self.entries.len() {
             if other == index
-                || self.entries[other].key.clip != clip
+                || self.entries[other].item.clip != *clip
                 || self.fate(other, rules) == Fate::Off
                 || self.span(other) != Some(span)
             {
@@ -574,13 +655,19 @@ impl Session {
     }
 }
 
-fn entry(item: Suggestion, track: &[MainClip]) -> Option<Entry> {
+fn entry(item: Suggestion, track: &[MainClip], origins: &[usize]) -> Option<Entry> {
     let range = item.position(track)?;
     let clip = track.iter().position(|clip| clip.id == item.clip)?;
     let speed = track[clip].speed;
+    let origin = origins[clip];
     let key = DecisionKey {
-        clip,
+        clip: origin,
         range: match item.finding {
+            Finding::Gap if origins[..clip].contains(&origin) => {
+                let start = track[clip].ranges.first().map_or(0.0, |range| range.0);
+                let start = crate::numeric::rounded_f64_to_u64(start * 1000.0);
+                Some((start, start))
+            }
             Finding::Gap => None,
             Finding::Audio { start, end, .. } => Some((
                 crate::numeric::rounded_f64_to_u64(start * 1000.0),
