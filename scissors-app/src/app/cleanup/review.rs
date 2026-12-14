@@ -15,6 +15,8 @@ const SHORTENED: f64 = 0.2;
 const REMOVED: f64 = 0.08;
 /// Scans pad each pause by this much on either side.
 const PAUSE_PADDING: f64 = 0.08;
+/// The shortest cut a dragged edge may leave, in project seconds.
+const MIN_EDGE_CUT: f64 = 0.05;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +161,28 @@ pub(super) struct Session {
     pub entry_paragraph: Vec<Option<usize>>,
     decisions: HashMap<DecisionKey, Fate>,
     pub history: Vec<(DecisionKey, Fate)>,
+    /// Source ranges the user dragged a suggestion's edges to. They replace the rules' cut.
+    edges: HashMap<DecisionKey, (f64, f64)>,
+}
+
+/// The retained source range an audio suggestion sits in, and where that range starts in the
+/// project. Converts between the two times.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    from: f64,
+    to: f64,
+    project: f64,
+    speed: f64,
+}
+
+impl Span {
+    fn project(self, source: f64) -> f64 {
+        self.project + (source - self.from) / self.speed
+    }
+
+    fn source(self, project: f64) -> f64 {
+        ((project - self.project).mul_add(self.speed, self.from) * 1000.0).round() / 1000.0
+    }
 }
 
 /// A V1 position and a millisecond-aligned source range survive both vocabulary
@@ -186,6 +210,7 @@ impl Session {
             entry_paragraph: Vec::new(),
             decisions: HashMap::new(),
             history: Vec::new(),
+            edges: HashMap::new(),
         };
         session.rematch(vocabulary);
         session
@@ -328,6 +353,12 @@ impl Session {
     pub(super) fn cut(&self, index: usize, rules: &Rules) -> Suggestion {
         let entry = &self.entries[index];
         let mut item = entry.item.clone();
+        if let (Some(&(from, to)), Finding::Audio { start, end, .. }) =
+            (self.edges.get(&entry.key), &mut item.finding)
+        {
+            (*start, *end) = (from, to);
+            return item;
+        }
         if let (Some(inset), Finding::Audio { start, end, .. }) =
             (entry.inset(rules.shorten), &mut item.finding)
         {
@@ -343,12 +374,132 @@ impl Session {
     /// Project range a removal would cut.
     pub(super) fn cut_range(&self, index: usize, rules: &Rules) -> (f64, f64) {
         let entry = &self.entries[index];
+        if let (Some(&(from, to)), Some(span)) = (self.edges.get(&entry.key), self.span(index)) {
+            return (span.project(from), span.project(to));
+        }
         let (start, end) = entry.range;
         match entry.inset(rules.shorten) {
             Some(inset) if 2.0f64.mul_add(-inset, end - start) > 0.05 / entry.speed => {
                 (start + inset, end - inset)
             }
             _ => (start, end),
+        }
+    }
+
+    fn span(&self, index: usize) -> Option<Span> {
+        let entry = &self.entries[index];
+        let Finding::Audio { start, end, .. } = entry.item.finding else {
+            return None;
+        };
+        let clip = self.track.get(entry.key.clip)?;
+        let offset = Duration::from_millis(clip.offset).as_secs_f64();
+        let mut elapsed = 0.0;
+        for &(from, to) in &clip.ranges {
+            if start >= from && end <= to {
+                return Some(Span {
+                    from,
+                    to,
+                    project: offset + elapsed / clip.speed,
+                    speed: clip.speed,
+                });
+            }
+            elapsed += to - from;
+        }
+        None
+    }
+
+    /// Whether the user can drag this suggestion's edges. Gaps between clips have none.
+    pub(super) fn refinable(&self, index: usize) -> bool {
+        self.span(index).is_some()
+    }
+
+    /// Whether the user dragged this suggestion's edges.
+    pub(super) fn refined(&self, index: usize) -> bool {
+        self.edges.contains_key(&self.entries[index].key)
+    }
+
+    /// Project seconds an edge can move within: the retained range the suggestion is in,
+    /// up to its shown neighbours' cuts in the same clip.
+    pub(super) fn edge_limits(&self, index: usize, rules: &Rules) -> Option<(f64, f64)> {
+        let span = self.span(index)?;
+        let clip = self.entries[index].key.clip;
+        let (start, end) = self.cut_range(index, rules);
+        let mut limits = (span.project(span.from), span.project(span.to));
+        for other in 0..self.entries.len() {
+            if other == index
+                || self.entries[other].key.clip != clip
+                || self.fate(other, rules) == Fate::Off
+                || self.span(other) != Some(span)
+            {
+                continue;
+            }
+            let (from, to) = self.cut_range(other, rules);
+            if to <= start + 1e-9 {
+                limits.0 = limits.0.max(to);
+            } else if from >= end - 1e-9 {
+                limits.1 = limits.1.min(from);
+            }
+        }
+        Some(limits)
+    }
+
+    /// Moves one edge of a suggestion's cut to a project time, within its limits.
+    /// Returns whether the cut changed.
+    pub(super) fn move_edge(
+        &mut self,
+        index: usize,
+        leading: bool,
+        time: f64,
+        rules: &Rules,
+    ) -> bool {
+        let (Some(span), Some((low, high))) = (self.span(index), self.edge_limits(index, rules))
+        else {
+            return false;
+        };
+        let (mut start, mut end) = self.cut_range(index, rules);
+        if leading {
+            start = time.min(end - MIN_EDGE_CUT).max(low);
+        } else {
+            end = time.max(start + MIN_EDGE_CUT).min(high);
+        }
+        if end - start < MIN_EDGE_CUT - 1e-9 {
+            return false;
+        }
+        let range = (
+            span.source(start).max(span.from),
+            span.source(end).min(span.to),
+        );
+        let key = self.entries[index].key;
+        self.edges.insert(key, range) != Some(range)
+    }
+
+    /// Puts a suggestion's cut back where the rules place it.
+    pub(super) fn reset_edges(&mut self, index: usize) -> bool {
+        self.edges.remove(&self.entries[index].key).is_some()
+    }
+
+    /// Dragged edges, for saving.
+    pub(super) fn edges(&self) -> Vec<(DecisionKey, (f64, f64))> {
+        let mut edges: Vec<_> = self
+            .edges
+            .iter()
+            .map(|(key, range)| (*key, *range))
+            .collect();
+        edges.sort_by(|a, b| a.1.0.total_cmp(&b.1.0).then(a.0.clip.cmp(&b.0.clip)));
+        edges
+    }
+
+    /// Restores a saved edge, if it still fits the suggestion it belongs to.
+    pub(super) fn restore_edges(&mut self, key: DecisionKey, (from, to): (f64, f64)) {
+        let Some(index) = self.entries.iter().position(|entry| entry.key == key) else {
+            return;
+        };
+        if let Some(span) = self.span(index)
+            && span.from <= from
+            && from < to
+            && to <= span.to
+        {
+            self.edges.insert(key, (from, to));
         }
     }
 

@@ -31,6 +31,9 @@ enum SavedStage {
         transcribed: bool,
         notice: Option<String>,
         history: Vec<(DecisionKey, Fate)>,
+        /// Source ranges the user dragged suggestions' edges to.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edges: Vec<(DecisionKey, (f64, f64))>,
         current: Option<DecisionKey>,
         show: Show,
         auto: bool,
@@ -81,6 +84,7 @@ impl Cleanup {
                         transcribed: session.transcribed,
                         notice: review.notice.clone(),
                         history: session.history.clone(),
+                        edges: session.edges(),
                         current: review.current.map(|index| session.entries[index].key),
                         show: review.show,
                         auto: review.auto,
@@ -123,6 +127,7 @@ impl SavedCleanup {
                 transcribed,
                 notice,
                 history,
+                edges,
                 current,
                 show,
                 auto,
@@ -132,6 +137,9 @@ impl SavedCleanup {
                     if key.clip < session.track.len() && fate != Fate::Off {
                         session.record(key, fate);
                     }
+                }
+                for (key, range) in edges {
+                    session.restore_edges(key, range);
                 }
                 let current = current
                     .and_then(|key| session.entries.iter().position(|entry| entry.key == key));

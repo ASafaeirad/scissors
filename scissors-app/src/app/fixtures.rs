@@ -19,6 +19,7 @@ impl ScissorsRoot {
             Some(VisualFixture::CleanupSetup) => self.apply_cleanup_fixture(0),
             Some(VisualFixture::CleanupScanning) => self.apply_cleanup_fixture(1),
             Some(VisualFixture::CleanupReview) => self.apply_cleanup_fixture(2),
+            Some(VisualFixture::CleanupTimeline) => self.apply_cleanup_fixture(3),
             Some(VisualFixture::PreviewCrop) => self.apply_preview_crop_fixture(),
             Some(VisualFixture::PreviewReady) => self.apply_preview_ready_fixture(),
             Some(VisualFixture::ProjectTimeline) => self.apply_project_timeline_fixture(),

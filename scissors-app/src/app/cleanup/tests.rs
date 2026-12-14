@@ -244,6 +244,116 @@ fn apply_cuts_every_staged_removal_as_one_undo_step() {
     });
 }
 
+fn assert_range(actual: (f64, f64), expected: (f64, f64)) {
+    assert!(
+        (actual.0 - expected.0).abs() < 1e-6 && (actual.1 - expected.1).abs() < 1e-6,
+        "{actual:?} != {expected:?}"
+    );
+}
+
+#[test]
+fn dragged_edges_stay_between_neighbours_survive_saving_and_cut_exactly() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 1_000);
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0), (5.0, 6.0)],
+            words: vec![word(3.0, 3.4, "مثلا")],
+        };
+        let mut session = session(root, vec![audio.clone()], "مثلا");
+        let rules = Rules::default();
+        // The gap before the clip, a pause, the filler word and another pause.
+        assert_eq!(session.entries.len(), 4);
+        assert!(!session.refinable(0));
+        assert_eq!(session.edge_limits(0, &rules), None);
+        assert!(!session.move_edge(0, true, 0.5, &rules));
+
+        // A pause's edges reach from the clip start to the filler word after it.
+        assert_range(session.cut_range(1, &rules), (2.1, 2.9));
+        assert_range(session.edge_limits(1, &rules).unwrap(), (1.0, 4.0));
+        assert!(session.move_edge(1, true, 1.5, &rules));
+        assert!(session.move_edge(1, false, 5.0, &rules));
+        assert!(session.refined(1));
+        assert_range(session.cut_range(1, &rules), (1.5, 4.0));
+        assert!(matches!(
+            session.cut(1, &rules).finding,
+            Finding::Audio { start, end, .. } if (start, end) == (0.5, 3.0)
+        ));
+        // Neighbours now stop at the refined cut, and an edge never passes the other.
+        assert_range(session.edge_limits(2, &rules).unwrap(), (4.0, 6.1));
+        assert!(session.move_edge(1, true, 9.0, &rules));
+        assert_range(session.cut_range(1, &rules), (3.95, 4.0));
+        assert!(session.move_edge(1, true, 1.5, &rules));
+        assert!(!session.move_edge(1, true, 1.5, &rules));
+
+        // Saved edges come back only where they still fit their suggestion.
+        let mut reopened = self::session(root, vec![audio], "مثلا");
+        for (key, range) in session.edges() {
+            reopened.restore_edges(key, range);
+        }
+        assert_range(reopened.cut_range(1, &rules), (1.5, 4.0));
+        reopened.restore_edges(reopened.entries[2].key, (2.0, 12.0));
+        assert!(!reopened.refined(2));
+        assert!(reopened.reset_edges(1));
+        assert!(!reopened.reset_edges(1));
+        assert_range(reopened.cut_range(1, &rules), (2.1, 2.9));
+
+        // Apply cuts the dragged range, merging with the filler word it now touches.
+        reviewing(root, session);
+        root.decide_entry(Fate::Keep, cx);
+        root.apply_cleanup(cx);
+        assert_eq!(root.project.error, None);
+        let after = main(root);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[0].ranges, [(0.0, 0.5)]);
+        assert_eq!(after[1].ranges, [(3.4, 5.1)]);
+        assert_eq!(after[2].ranges, [(5.9, 10.0)]);
+    });
+}
+
+#[test]
+fn the_timeline_shows_bands_for_shown_suggestions_and_hides_them_on_request() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 1_000);
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0), (5.0, 6.0)],
+            words: vec![word(3.0, 3.4, "مثلا")],
+        };
+        let session = session(root, vec![audio], "مثلا");
+        reviewing(root, session);
+        root.close_cleanup(false, cx);
+        let suggestions =
+            |root: &ScissorsRoot| match root.cleanup_view(&root.project_timeline_clips()) {
+                View::Ready(suggestions) => suggestions,
+                _ => panic!("The review should be ready"),
+            };
+        let ready = suggestions(root);
+        assert!(ready.visible);
+        assert_eq!((ready.bands.len(), ready.shown, ready.cuts), (4, 4, 4));
+        let current = ready.current.unwrap();
+        assert_eq!(current.position, Some(1));
+        assert_eq!(current.limits, None);
+
+        root.step_entry(true, cx);
+        root.decide_entry(Fate::Keep, cx);
+        let ready = suggestions(root);
+        assert_eq!(ready.cuts, 3);
+        assert_eq!(ready.bands[1].fate, Fate::Keep);
+        let current = ready.current.unwrap();
+        assert_eq!(current.position, Some(3));
+        assert_eq!(current.kind, Kind::Filler);
+        assert!((root.preview_ui.playback.current_time() - 4.0).abs() < 1e-6);
+
+        root.toggle_timeline_suggestions(cx);
+        assert!(!suggestions(root).visible);
+        root.toggle_timeline_suggestions(cx);
+        assert!(suggestions(root).visible);
+    });
+}
+
 #[test]
 fn touching_removals_and_clip_edges_leave_no_empty_clips() {
     let mut root = project();
@@ -749,7 +859,7 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
         }
         assert!(matches!(
             root.cleanup_view(&root.project_timeline_clips()),
-            View::Ready(2)
+            View::Ready(suggestions) if suggestions.cuts == 2
         ));
         root.open_cleanup(cx);
         let review = root.review().unwrap();
