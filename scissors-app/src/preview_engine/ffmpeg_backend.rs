@@ -44,11 +44,11 @@ const VIDEO_FRAME_TIMING_EPSILON_SECONDS: f64 = 0.002;
 /// only the clips near the playhead instead of every clip until the end. A
 /// whole number of seconds keeps each window's frame and sample count exact.
 const PROJECT_PREVIEW_WINDOW_SECONDS: f64 = 8.0;
-/// Project span a paused single-frame render opens clips for.
+/// Start with as little work as a paused render. Double the video window
+/// as playback progresses so each decoder has time to prepare its successor.
 const PROJECT_FRAME_WINDOW_SECONDS: f64 = 1.0;
-/// Seconds of a window read before the next window's process is started, so
-/// startup is not slowed by two processes opening inputs at once.
-const PROJECT_PREWARM_AFTER_SECONDS: u64 = 1;
+/// Let the first audio window fill before starting another decoder.
+const PROJECT_AUDIO_PREWARM_AFTER_SECONDS: u64 = 1;
 /// Audio kept queued ahead of the device for project previews. They pace on
 /// buffer level instead of `arealtime`, which would add latency at every
 /// window switch because the next window is decoded ahead of time.
@@ -237,6 +237,12 @@ enum PlaybackStreamState {
     Stale,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoStart {
+    Play,
+    Park,
+}
+
 impl PreviewPlaybackClock {
     fn prepare_generation(&mut self, seconds: f64) -> u64 {
         self.generation = self.generation.saturating_add(1);
@@ -266,6 +272,13 @@ impl PreviewPlaybackClock {
             .elapsed()
             .as_secs_f64()
             .mul_add(self.rate, self.base_seconds)
+    }
+
+    fn pause(&mut self) {
+        if self.playing {
+            let position = self.clock_seconds().max(self.last_frame_seconds);
+            self.park_generation(self.generation, position);
+        }
     }
 
     fn park_generation(&mut self, generation: u64, seconds: f64) {
@@ -458,32 +471,60 @@ fn build_audio_output_stream_u16(
 }
 
 impl RunningPreviewProcess {
-    /// Pauses preview playback by terminating the active `FFmpeg` process.
+    /// Project streams are paced here, so freezing the shared clock stops both
+    /// consumers. Pipe backpressure keeps the decoders at the same position.
+    /// Standalone streams use `FFmpeg`'s own realtime pacing and must restart.
     ///
     /// # Errors
     ///
     /// Returns an error when the process cannot be terminated or reaped.
     pub fn pause(&self) -> Result<(), PreviewEngineError> {
+        if lock_process(&self.process).chained.is_some() {
+            lock_playback(&self.playback).pause();
+            return Ok(());
+        }
         self.stop_running_processes()?;
         lock_playback(&self.playback).playing = false;
         Ok(())
     }
 
-    /// Resumes preview playback by spawning a new `FFmpeg` process at the last
-    /// published frame timestamp.
+    /// Bound the lifetime of idle decoders without losing the displayed frame.
+    pub(super) fn release_idle_project_streams(&self, idle: Duration) {
+        let playback = *lock_playback(&self.playback);
+        if !playback.playing
+            && playback.started_at.elapsed() >= idle
+            && lock_process(&self.process).chained.is_some()
+        {
+            let _ = self.stop_running_processes();
+        }
+    }
+
+    /// Resume parked project readers, or start a new stream at the playhead.
     ///
     /// # Errors
     ///
     /// Returns an error when `FFmpeg` cannot be spawned.
     pub fn resume(&self) -> Result<(), PreviewEngineError> {
-        let seconds = {
-            let playback = lock_playback(&self.playback);
-            if playback.ended {
-                initial_start_seconds(&self.config)
-            } else {
-                playback.last_frame_seconds
+        let playback = *lock_playback(&self.playback);
+        if playback.ended {
+            return self.start_streaming(initial_start_seconds(&self.config), true);
+        }
+        let seconds = playback.last_frame_seconds;
+        if lock_process(&self.process).chained.is_some() {
+            if !playback.playing {
+                if let Some(audio) =
+                    self.take_pending_audio_start_for_generation(playback.generation)
+                {
+                    self.finish_audio_start(audio);
+                }
+                self.start_playback_generation(
+                    playback.generation,
+                    seconds,
+                    self.config.playback_rate,
+                );
             }
-        };
+            return Ok(());
+        }
         self.start_streaming(seconds, true)
     }
 
@@ -569,6 +610,10 @@ impl RunningPreviewProcess {
         if playing {
             return self.start_streaming(seconds, true);
         }
+        // A parked project's video cadence and queued PCM both depend on rate.
+        if lock_process(&self.process).chained.is_some() {
+            return self.stop_running_processes();
+        }
         // Audio prewarmed for a paused seek was stretched for the old rate.
         if lock_pending_audio_start(&self.pending_audio_start).is_some() {
             self.stop_audio_process()?;
@@ -597,7 +642,9 @@ impl RunningPreviewProcess {
             PreviewSourceKind::Video | PreviewSourceKind::Image
         ) {
             if playing && config.source_kind == PreviewSourceKind::Video {
-                self.start_video_streaming_with_config(&config, seconds, precise)?
+                self.start_video_streaming_with_config(&config, seconds, precise, VideoStart::Play)?
+            } else if precise && !config.conversion_config.timeline_sources.is_empty() {
+                self.start_video_streaming_with_config(&config, seconds, precise, VideoStart::Park)?
             } else {
                 let started_at = Instant::now();
                 let frame = decode_single_preview_frame(
@@ -684,6 +731,14 @@ impl RunningPreviewProcess {
         seconds: f64,
         precise: bool,
     ) -> Result<PreviewDimensions, PreviewEngineError> {
+        if precise && !self.config.conversion_config.timeline_sources.is_empty() {
+            return self.start_video_streaming_with_config(
+                &self.config,
+                seconds,
+                precise,
+                VideoStart::Park,
+            );
+        }
         let started_at = Instant::now();
         let frame = decode_single_preview_frame(
             &self.executable,
@@ -726,6 +781,11 @@ impl RunningPreviewProcess {
 
     fn start_playback_generation(&self, generation: u64, seconds: f64, rate: f64) {
         lock_playback(&self.playback).start_generation(generation, seconds, rate);
+        for process in [&self.process, &self.audio_process] {
+            if let Some(worker) = &lock_process(process).stdout_worker {
+                worker.thread().unpark();
+            }
+        }
     }
 
     fn park_playback_generation(&self, generation: u64, seconds: f64) {
@@ -776,7 +836,7 @@ impl RunningPreviewProcess {
             return Ok(());
         }
 
-        self.start_video_streaming_with_config(&self.config, seconds, precise)?;
+        self.start_video_streaming_with_config(&self.config, seconds, precise, VideoStart::Play)?;
         Ok(())
     }
 
@@ -789,8 +849,17 @@ impl RunningPreviewProcess {
         config: &PreviewSessionConfig,
         seconds: f64,
         precise: bool,
+        start: VideoStart,
     ) -> Result<PreviewDimensions, PreviewEngineError> {
-        let (generation, prewarmed_audio) = self.prepare_video_start_generation(seconds);
+        // Retire the previous reader before changing generation. If startup
+        // fails, resume must not mistake the stale reader for a parked one.
+        self.stop_video_process()?;
+        let (generation, prewarmed_audio) = match start {
+            VideoStart::Play => self.prepare_video_start_generation(seconds),
+            // A reconfiguration can replace a paused stream at the same time
+            // with different clips or filters. Never reuse its audio.
+            VideoStart::Park => (self.prepare_playback_generation(seconds), None),
+        };
         let pending_audio = prewarmed_audio.map_or_else(
             || self.start_audio_for_video_generation(config, seconds, precise, generation),
             Some,
@@ -825,7 +894,9 @@ impl RunningPreviewProcess {
         let first_frame_read_ms =
             u64::try_from(first_frame_read_elapsed.as_millis()).unwrap_or(u64::MAX);
 
-        if let Some(pending_audio) = pending_audio {
+        if start == VideoStart::Park {
+            *lock_pending_audio_start(&self.pending_audio_start) = pending_audio;
+        } else if let Some(pending_audio) = pending_audio {
             match self.finish_audio_start(pending_audio) {
                 AudioStartStatus::Ready | AudioStartStatus::OutputDisabled => {}
                 AudioStartStatus::TimedOut => {
@@ -835,13 +906,6 @@ impl RunningPreviewProcess {
                     );
                 }
             }
-        }
-
-        let stop_result = self.stop_video_process();
-        if let Err(error) = stop_result {
-            let _ = stop_spawned_video_stream(stream);
-            let _ = self.stop_audio_process();
-            return Err(error);
         }
 
         let dimensions = PreviewDimensions {
@@ -901,7 +965,9 @@ impl RunningPreviewProcess {
             generation,
         );
 
-        self.start_playback_generation(generation, seconds, config.playback_rate);
+        if start == VideoStart::Play {
+            self.start_playback_generation(generation, seconds, config.playback_rate);
+        }
         Ok(dimensions)
     }
 
@@ -956,7 +1022,7 @@ impl RunningPreviewProcess {
         seconds: f64,
         precise: bool,
     ) -> Result<SpawnedVideoStream, PreviewEngineError> {
-        let window_end = project_window_end(config, seconds, PROJECT_PREVIEW_WINDOW_SECONDS);
+        let window_end = project_window_end(config, seconds, PROJECT_FRAME_WINDOW_SECONDS);
         // The stdout worker already paces frames on the wallclock, and a
         // prewarmed window would only reach `realtime` after waiting anyway.
         let plan = preview_plan(
@@ -964,7 +1030,7 @@ impl RunningPreviewProcess {
             seconds,
             window_end.is_none(),
             precise,
-            PROJECT_PREVIEW_WINDOW_SECONDS,
+            PROJECT_FRAME_WINDOW_SECONDS,
         )?;
         self.metrics.record_video_process_spawn();
         let spawned_at = Instant::now();
@@ -998,15 +1064,15 @@ impl RunningPreviewProcess {
                 return Err(error);
             }
         };
-        let bytes_per_second = u64::try_from(plan.frame_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(u64::from(plan.fps));
         let (stdout, chained) = self.chain_project_windows(
             config,
             Box::new(stdout),
             window_end,
             None,
-            bytes_per_second,
+            // Start the next window as soon as playback consumes frame two.
+            u64::try_from(plan.frame_bytes)
+                .unwrap_or(u64::MAX)
+                .saturating_add(1),
             &stop_requested,
         );
 
@@ -1037,7 +1103,7 @@ impl RunningPreviewProcess {
         stdout: Box<dyn Read + Send>,
         window_end: Option<f64>,
         audio_output: Option<AudioOutputSpec>,
-        bytes_per_second: u64,
+        prewarm_after_bytes: u64,
         stop_requested: &Arc<AtomicBool>,
     ) -> (Box<dyn Read + Send>, Option<ChainedChildren>) {
         let Some(window_end) = window_end else {
@@ -1053,11 +1119,19 @@ impl RunningPreviewProcess {
             children: Arc::clone(&children),
             metrics: self.metrics.clone(),
         };
+        let mut window_seconds = if audio_output.is_some() {
+            PROJECT_PREVIEW_WINDOW_SECONDS
+        } else {
+            PROJECT_FRAME_WINDOW_SECONDS
+        };
         let windowed = WindowedStdout::new(
             stdout,
             window_end,
-            bytes_per_second.saturating_mul(PROJECT_PREWARM_AFTER_SECONDS),
-            Box::new(move |seconds| spawner.spawn(seconds)),
+            prewarm_after_bytes,
+            Box::new(move |seconds| {
+                window_seconds = (2.0 * window_seconds).min(PROJECT_PREVIEW_WINDOW_SECONDS);
+                spawner.spawn(seconds, window_seconds)
+            }),
         );
         (Box::new(windowed), Some(children))
     }
@@ -1154,7 +1228,7 @@ impl RunningPreviewProcess {
             Box::new(stdout),
             window_end,
             Some(output_spec),
-            bytes_per_second,
+            bytes_per_second.saturating_mul(PROJECT_AUDIO_PREWARM_AFTER_SECONDS),
             &stop_requested,
         );
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -1443,33 +1517,19 @@ impl Read for WindowedStdout {
 impl ProjectWindowSpawner {
     /// Starts the window that begins at `seconds`, or returns `None` at the
     /// project end, after a stop, or when the process cannot start.
-    fn spawn(&self, seconds: f64) -> Option<ProjectWindow> {
-        let end_seconds =
-            project_window_end(&self.config, seconds, PROJECT_PREVIEW_WINDOW_SECONDS)?;
+    fn spawn(&self, seconds: f64, window_seconds: f64) -> Option<ProjectWindow> {
+        let end_seconds = project_window_end(&self.config, seconds, window_seconds)?;
         if end_seconds - seconds <= SEEK_END_EPSILON {
             return None;
         }
         let args = self.audio_output.map_or_else(
             || {
-                preview_plan(
-                    &self.config,
-                    seconds,
-                    false,
-                    true,
-                    PROJECT_PREVIEW_WINDOW_SECONDS,
-                )
-                .map(|plan| plan.args)
+                preview_plan(&self.config, seconds, false, true, window_seconds)
+                    .map(|plan| plan.args)
             },
             |output| {
-                preview_audio_plan(
-                    &self.config,
-                    seconds,
-                    false,
-                    true,
-                    output,
-                    PROJECT_PREVIEW_WINDOW_SECONDS,
-                )
-                .map(|plan| plan.args)
+                preview_audio_plan(&self.config, seconds, false, true, output, window_seconds)
+                    .map(|plan| plan.args)
             },
         );
         let args = match args {
@@ -1549,6 +1609,7 @@ pub(super) fn start_ffmpeg_preview_process(
     config: &PreviewSessionConfig,
     frame_store: LatestFrameStore,
     metrics: PreviewRuntimeMetricsStore,
+    position: Option<f64>,
 ) -> Result<(RunningPreviewProcess, PreviewDimensions, f64), PreviewEngineError> {
     let executable = ffmpeg_executable();
     let process = RunningPreviewProcess::new(config.clone(), frame_store, metrics, executable);
@@ -1556,7 +1617,11 @@ pub(super) fn start_ffmpeg_preview_process(
         config.source_kind,
         PreviewSourceKind::Video | PreviewSourceKind::Image
     ) {
-        process.render_single_frame(initial_start_seconds(config), true)?
+        let seconds = match position {
+            Some(seconds) => clamp_seek_seconds(seconds, config.duration_seconds)?,
+            None => initial_start_seconds(config),
+        };
+        process.render_single_frame(seconds, true)?
     } else {
         config.target_dimensions()
     };
@@ -1718,7 +1783,7 @@ fn wait_for_playback_start(
         match playback_stream_state(playback, generation) {
             PlaybackStreamState::Ready => return PlaybackStreamState::Ready,
             PlaybackStreamState::Stale => return PlaybackStreamState::Stale,
-            PlaybackStreamState::Waiting => thread::sleep(VIDEO_START_WAIT_INTERVAL),
+            PlaybackStreamState::Waiting => thread::park_timeout(Duration::from_secs(1)),
         }
     }
 }
@@ -1736,7 +1801,13 @@ fn wait_for_frame_presentation_time(
         match frame_presentation_state(playback, generation, timestamp_seconds) {
             PlaybackStreamState::Ready => return PlaybackStreamState::Ready,
             PlaybackStreamState::Stale => return PlaybackStreamState::Stale,
-            PlaybackStreamState::Waiting => thread::sleep(VIDEO_START_WAIT_INTERVAL),
+            PlaybackStreamState::Waiting => {
+                if playback_stream_state(playback, generation) == PlaybackStreamState::Waiting {
+                    thread::park_timeout(Duration::from_secs(1));
+                } else {
+                    thread::sleep(VIDEO_START_WAIT_INTERVAL);
+                }
+            }
         }
     }
 }
@@ -1747,7 +1818,7 @@ fn update_last_frame_seconds(
     timestamp_seconds: f64,
 ) -> bool {
     let mut playback = lock_playback(playback);
-    if !playback.generation_matches(generation) {
+    if !playback.generation_matches(generation) || !playback.playing {
         return false;
     }
     playback.last_frame_seconds = timestamp_seconds;
@@ -1901,6 +1972,10 @@ fn spawn_audio_stdout_worker(
                 if let Some(lead_samples) = config.pace_lead_samples
                     && output_started
                 {
+                    if !audio_output_is_playing(&config.playback, config.generation) {
+                        thread::park_timeout(Duration::from_secs(1));
+                        continue;
+                    }
                     let Some(output) = &output else {
                         // Unpaced reading would decode the whole project for
                         // nothing; only an audio-only preview needs its end.
@@ -2319,6 +2394,7 @@ fn stderr_detail(stderr: &str) -> String {
 
 fn join_worker(worker: Option<JoinHandle<()>>) {
     if let Some(worker) = worker {
+        worker.thread().unpark();
         let _ = worker.join();
     }
 }

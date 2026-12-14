@@ -89,8 +89,14 @@ impl ScissorsRoot {
             self.preview_ui.canvas_bounds,
             self.preview_ui.canvas.target_zoom,
         );
+        // The project owns one stream across clip selections. A canvas resize
+        // during startup must not restart it just as playback begins.
         let playing_selected_file = self.preview_ui.playback.is_playing()
-            && self.preview_ui.playback_file_id.as_deref() == Some(selected_file_id);
+            && self
+                .preview_ui
+                .playback_file_id
+                .as_deref()
+                .is_some_and(|id| id == selected_file_id || id == "project");
         let active_dimensions = self.preview_ui.active_preview_dimensions;
         match active_dimensions {
             Some(dimensions) if playing_selected_file => return dimensions,
@@ -205,11 +211,15 @@ impl ScissorsRoot {
         self.clear_preview_runtime_for_selection(cx);
 
         let key = request.key.clone();
+        let position = (key.file_id == "project" && key.source_kind == PreviewSourceKind::Video)
+            .then(|| self.project_playhead_seconds());
         self.preview_ui.pending_runtime_key = Some(key.clone());
         cx.spawn(async move |this, cx| {
             let config = request.config;
             let result = cx
-                .background_spawn(async move { PreviewSession::start(config).map(Arc::new) })
+                .background_spawn(async move {
+                    PreviewSession::start_at(config, position).map(Arc::new)
+                })
                 .await;
 
             this.update(cx, move |root, cx| {
@@ -243,6 +253,23 @@ impl ScissorsRoot {
         cx: &mut Context<Self>,
     ) {
         let project_preview = key.file_id == "project";
+        let initial_position = session.snapshot().playback.position_seconds;
+        if project_preview && key.source_kind == PreviewSourceKind::Video {
+            // A paused decoder can retain several full-resolution inputs.
+            // Reclaim them in the background without keeping the session alive.
+            let session = Arc::downgrade(&session);
+            let executor = cx.background_executor().clone();
+            cx.background_spawn(async move {
+                loop {
+                    executor.timer(Duration::from_secs(15)).await;
+                    let Some(session) = session.upgrade() else {
+                        break;
+                    };
+                    session.release_idle_project_streams(Duration::from_secs(30));
+                }
+            })
+            .detach();
+        }
         self.preview_ui.runtime_key = Some(key);
         self.preview_ui.session = Some(session);
         self.preview_ui.runtime_error = None;
@@ -254,12 +281,15 @@ impl ScissorsRoot {
                 .playback
                 .current_time()
                 .min(self.project_duration());
-            if time > 0.0 {
-                self.apply_preview_media_command(
-                    PlaybackMediaCommand::pause_and_seek(time),
-                    true,
-                    Some(cx),
-                );
+            let seek = (time - initial_position).abs() > 0.001;
+            let playing = self.preview_ui.playback.is_playing();
+            if seek || playing {
+                let command = PlaybackMediaCommand {
+                    pause: !playing,
+                    seek_to: seek.then_some(time),
+                    play: playing,
+                };
+                self.apply_preview_media_command(command, true, Some(cx));
             }
         }
         self.refresh_preview_render_image(cx);
@@ -2852,6 +2882,24 @@ mod project_selection_tests {
             root.file_queue.selected_file_id(),
             Some(root.project.clips[index].id.as_str())
         );
+    }
+
+    #[test]
+    fn project_session_honors_play_toggled_while_loading() {
+        let mut app = TestAppContext::single();
+        let entity = app.new(|_| project());
+        entity.update(&mut app, |root, cx| {
+            root.init_project_playback(0.0);
+            let metadata = root.selected_source_metadata_entry();
+            let request = root
+                .selected_preview_runtime_request(&metadata)
+                .expect("project request");
+            let session = Arc::new(PreviewSession::new_for_test(request.config));
+            assert!(root.toggle_preview_playback_with_context(cx));
+            root.install_preview_session(request.key, session, cx);
+            assert!(root.preview_ui.transport.discrete_pending());
+            assert!(root.preview_ui.playback.is_playing());
+        });
     }
 
     #[test]

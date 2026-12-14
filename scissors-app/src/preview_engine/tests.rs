@@ -333,6 +333,87 @@ fn ffmpeg_preview_session_can_play_pause_and_seek() {
 }
 
 #[test]
+#[ignore = "requires FFmpeg; run with --ignored"]
+fn project_play_and_resume_reuse_the_prepared_streams() {
+    let path = temp_preview_av_sync_video("project-resume");
+    let mut config = real_av_preview_config(path.clone());
+    let mut clip = default_core_config();
+    clip.selected_audio_tracks = vec![1];
+    config.conversion_config.timeline_sources = vec![scissors_core::types::TimelineSource {
+        path: path.to_string_lossy().into_owned(),
+        kind: "video".into(),
+        offset_millis: 0,
+        duration_millis: 2_000,
+        muted: false,
+        hidden: false,
+        speed: 1.0,
+        config: Box::new(clip),
+    }];
+    // The remaining time fits a single window, so a spawn here can only
+    // come from restarting the decoder, never from prefetching a later clip.
+    let session = PreviewSession::start_at(config, Some(1.05)).expect("project");
+    let prepared = session.snapshot();
+    assert!(!prepared.playback.playing);
+    assert_eq!(prepared.playback.position_seconds, 1.05);
+    assert_eq!(prepared.runtime_metrics.video_process_spawns, 1);
+    session.command(PreviewCommand::Play).expect("play");
+    let started = session.snapshot();
+    assert_eq!(
+        started.runtime_metrics.video_process_spawns,
+        prepared.runtime_metrics.video_process_spawns
+    );
+    session.mark_frame_presented(started.frame_generation);
+    thread::sleep(Duration::from_millis(150));
+    session.command(PreviewCommand::Pause).expect("pause");
+    let paused = session.snapshot();
+    assert!(paused.playback.position_seconds > prepared.playback.position_seconds);
+    assert!(paused.frame_generation > started.frame_generation);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(session.snapshot().playback, paused.playback);
+    session.mark_frame_presented(paused.frame_generation);
+    session.command(PreviewCommand::Play).expect("resume");
+    let resumed = session.snapshot();
+    assert_eq!(
+        resumed.runtime_metrics.video_process_spawns,
+        paused.runtime_metrics.video_process_spawns
+    );
+    assert_eq!(
+        resumed.runtime_metrics.audio_process_spawns,
+        paused.runtime_metrics.audio_process_spawns
+    );
+    assert_eq!(
+        resumed.runtime_metrics.playback_generation,
+        paused.runtime_metrics.playback_generation
+    );
+    thread::sleep(Duration::from_millis(120));
+    assert!(session.snapshot().frame_generation > paused.frame_generation);
+    session.command(PreviewCommand::Pause).expect("pause");
+    session
+        .command(PreviewCommand::SetPlaybackRate(2.0))
+        .expect("change rate");
+    session.command(PreviewCommand::Play).expect("play at 2x");
+    assert!(
+        session.snapshot().runtime_metrics.playback_generation
+            > paused.runtime_metrics.playback_generation
+    );
+    session.command(PreviewCommand::Pause).expect("pause");
+    session
+        .command(PreviewCommand::SeekPrecise(0.25))
+        .expect("seek");
+    let seek = session.snapshot();
+    assert_eq!(seek.playback.position_seconds, 0.25);
+    session.release_idle_project_streams(Duration::ZERO);
+    assert_eq!(session.snapshot().playback, seek.playback);
+    session.command(PreviewCommand::Play).expect("cold resume");
+    assert!(
+        session.snapshot().runtime_metrics.video_process_spawns
+            > seek.runtime_metrics.video_process_spawns
+    );
+    session.stop().expect("stop");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 #[ignore = "requires FFmpeg/FFprobe; run with --ignored"]
 fn ffmpeg_preview_session_reconfigure_preserves_playback_position() {
     let path = temp_preview_video("reconfigure");

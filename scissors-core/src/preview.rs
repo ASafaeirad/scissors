@@ -614,7 +614,9 @@ fn build_project_preview(
         "-filter_complex_threads".to_string(),
         "1".to_string(),
     ];
-    crate::project_timeline::add_graph(
+    // Each clip gets its own decoder. A full thread pool per input increases
+    // frame buffering, memory use and startup time for densely cut previews.
+    crate::project_timeline::add_graph_with_decoder_threads(
         &mut args,
         &config.timeline_sources,
         &crate::project_timeline::RenderWindow {
@@ -627,6 +629,7 @@ fn build_project_preview(
             audio: false,
             realtime: options.realtime && retimed_pacing.is_empty(),
         },
+        Some(2),
     );
     let output = extend_graph_output(&mut args, "project_video_out", &retimed_pacing);
     args.extend([
@@ -1042,6 +1045,26 @@ mod tests {
         assert_eq!(
             arg_after(&plan.args, "-map"),
             Some("[project_audio_out_rate]")
+        );
+    }
+
+    #[test]
+    fn project_video_preview_limits_decoder_threads_per_input() {
+        let options = PreviewFfmpegOptions {
+            start_seconds: 0.0,
+            ..default_options()
+        };
+        let mut config = project_config();
+        config
+            .timeline_sources
+            .push(config.timeline_sources[0].clone());
+        let plan = build_ffmpeg_preview_args("input.mp4", &config, &options).expect("args");
+        assert_eq!(
+            plan.args
+                .windows(3)
+                .filter(|args| *args == ["-threads", "2", "-i"])
+                .count(),
+            2
         );
     }
 
