@@ -1426,6 +1426,28 @@ fn cut_segments_should_remove_time_from_trimmed_reencode() -> TestResult {
 
 #[test]
 #[ignore = "requires FFmpeg/FFprobe; run with --ignored"]
+fn dense_cut_filters_render_audio_and_video() -> TestResult {
+    let tools = Toolchain::discover()?;
+    let sandbox = Sandbox::new("dense_cuts")?;
+    let input = sandbox.path("source.mp4");
+    let output = sandbox.path("cut.mp4");
+    generate_h264_aac_source(&tools, &input, 24.0, 64, 48)?;
+    let mut config = video_config("mp4", "libx264", "aac");
+    config.cut_segments = (0..120)
+        .map(|index| scissors_core::types::CutSegment {
+            start_time: format!("{:.3}", f64::from(index) * 0.2),
+            end_time: format!("{:.3}", f64::from(index).mul_add(0.2, 0.1)),
+        })
+        .collect();
+    convert(&tools, &input, &output, &config)?;
+    let metadata = probe_media(&tools, &output)?;
+    let duration = duration_seconds(&metadata)?;
+    assert!((11.5..12.5).contains(&duration), "duration {duration}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FFmpeg/FFprobe; run with --ignored"]
 fn stream_copy_should_preserve_h264_aac_streams() -> TestResult {
     let tools = Toolchain::discover()?;
     let sandbox = Sandbox::new("stream_copy")?;

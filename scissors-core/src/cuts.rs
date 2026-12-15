@@ -123,18 +123,24 @@ fn format_seconds(seconds: f64) -> String {
     format!("{seconds:.3}")
 }
 
+/// A flat sum creates a deeply nested expression in `FFmpeg`. Balance long sums
+/// so even a dense render window stays within the parser's recursion limit.
+fn cut_sum(ranges: &[CutRange], term: fn(&CutRange) -> String) -> String {
+    if ranges.len() <= 16 {
+        return ranges.iter().map(term).collect::<Vec<_>>().join("+");
+    }
+    let (left, right) = ranges.split_at(ranges.len() / 2);
+    format!("({})+({})", cut_sum(left, term), cut_sum(right, term))
+}
+
 fn keep_expression(ranges: &[CutRange]) -> String {
-    let removed = ranges
-        .iter()
-        .map(|range| {
-            format!(
-                "gte(t,{})*lt(t,{})",
-                format_seconds(range.start),
-                format_seconds(range.end)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("+");
+    let removed = cut_sum(ranges, |range| {
+        format!(
+            "gte(t,{})*lt(t,{})",
+            format_seconds(range.start),
+            format_seconds(range.end)
+        )
+    });
     format!("not({removed})")
 }
 
@@ -149,17 +155,13 @@ pub fn build_video_cut_filters(ranges: &[CutRange]) -> Vec<String> {
         return Vec::new();
     }
 
-    let shift = ranges
-        .iter()
-        .map(|range| {
-            format!(
-                "clip(T-{},0,{})",
-                format_seconds(range.start),
-                format_seconds(range.duration())
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("+");
+    let shift = cut_sum(ranges, |range| {
+        format!(
+            "clip(T-{},0,{})",
+            format_seconds(range.start),
+            format_seconds(range.duration())
+        )
+    });
 
     vec![
         format!("select='{}'", keep_expression(ranges)),

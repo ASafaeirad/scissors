@@ -137,17 +137,27 @@ fn clip_span(clip: &TimelineSource, start: f64, end: f64) -> Option<ClipSpan> {
     let skip = (start - offset).max(0.0);
     let cuts = output_cut_ranges(config);
     let source = crate::clip_time::source_time(clip, start.max(offset)) - trim_start;
+    // Every cut reached in the window extends the source time needed to fill it.
+    // Later cuts must not inflate a short preview's audio and video expressions.
+    let mut source_end = (end - start.max(offset)).mul_add(clip.speed, source);
+    let mut visible_cuts = Vec::new();
+    for cut in cuts {
+        if cut.end <= source + 1e-9 {
+            continue;
+        }
+        if cut.start >= source_end {
+            break;
+        }
+        source_end += cut.duration();
+        visible_cuts.push(CutRange {
+            start: cut.start - source,
+            end: cut.end - source,
+        });
+    }
     Some(ClipSpan {
         seek: trim_start + source,
         length: (trim_end - trim_start - source).max(0.0),
-        cuts: cuts
-            .into_iter()
-            .filter(|cut| cut.end > source)
-            .map(|cut| CutRange {
-                start: cut.start - source,
-                end: cut.end - source,
-            })
-            .collect(),
+        cuts: visible_cuts,
         skip,
         from: (offset - start).max(0.0),
         to: (offset + length).min(end) - start,
@@ -463,15 +473,38 @@ mod tests {
     }
 
     #[test]
-    fn spans_skip_cuts_before_the_window_and_shift_later_ones() {
+    fn spans_skip_cuts_outside_the_window_and_shift_visible_ones() {
         // Output 0-2 is source 0-2, source 2-4 is cut, output 2-6 is source 4-8, 8-9 is cut.
         let clip = clip(0, None, "12", &[("2", "4"), ("8", "9")]);
-        let span = clip_span(&clip, 3.0, 5.0).unwrap();
+        assert!(clip_span(&clip, 3.0, 5.0).unwrap().cuts.is_empty());
+        let span = clip_span(&clip, 3.0, 7.0).unwrap();
         assert!((span.seek - 5.0).abs() < 1e-9);
         assert!((span.length - 7.0).abs() < 1e-9);
         assert_eq!(span.cuts.len(), 1);
         assert!((span.cuts[0].start - 3.0).abs() < 1e-9);
         assert!((span.cuts[0].end - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn preview_windows_limit_both_filters_to_visible_cuts_at_clip_speed() {
+        let mut source = clip(10_000, Some("5"), "3600", &[]);
+        source.speed = 2.0;
+        source.duration_millis = 3_600_000;
+        source.config.cut_segments = (0..1_261)
+            .map(|i| crate::types::CutSegment {
+                start_time: (6 + i * 2).to_string(),
+                end_time: (7 + i * 2).to_string(),
+            })
+            .collect();
+        // One and a quarter project seconds reach 2.5 retained seconds. Two
+        // removals fall inside that interval, the third starts after it.
+        let mut args = Vec::new();
+        add_graph(&mut args, &[source], &window(10.0, 11.25));
+        let graph = args.last().unwrap();
+        assert_eq!(graph.matches("gte(t,1.000)").count(), 2);
+        assert_eq!(graph.matches("gte(t,3.000)").count(), 2);
+        assert_eq!(graph.matches("clip(T-").count(), 2);
+        assert!(!graph.contains("gte(t,5.000)"));
     }
 
     #[test]
