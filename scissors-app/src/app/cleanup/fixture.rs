@@ -70,6 +70,12 @@ impl ScissorsRoot {
         self.project.library.add_file(video);
         self.source_metadata.mark_ready("library-video", metadata);
         self.add_library_clip("library-video");
+        if stage == 0 {
+            self.add_library_clip("library-video");
+            self.add_library_clip("library-video");
+            let middle = self.project.clips[1].id.clone();
+            self.toggle_cleanup_clip(&middle);
+        }
         self.project.history.clear();
         self.preview_ui.project_timeline_view = None;
         let cleanup = &mut self.project.cleanup;

@@ -1,7 +1,7 @@
 //! The full-screen Clean up speech views: setup, scan progress and review.
 use super::review::{Fate, Kind, Show, THRESHOLD_LABELS, Token, clock, count, minutes, ruler};
 use super::*;
-use crate::material::{ColorScheme, Symbol, shape, spacing, typography};
+use crate::material::{ColorScheme, Symbol, shape, spacing, state, typography};
 use gpui::{AnyElement, Bounds, ElementId, MouseButton, MouseDownEvent, Pixels, SharedString};
 use m3::{
     Button, ButtonSize, ButtonVariant, Chip, ChipKind, IconButton, IconButtonVariant, M3Text,
@@ -10,24 +10,84 @@ use m3::{
 use std::{cell::Cell, ops::Range, rc::Rc};
 
 struct Clip {
+    id: String,
+    selected: bool,
+    has_audio: bool,
     start: f64,
     end: f64,
     name: SharedString,
 }
 
+impl Clip {
+    fn toggle(
+        &self,
+        index: usize,
+        in_strip: bool,
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<ScissorsRoot>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = self.id.clone();
+        let audio = if self.has_audio { "" } else { "No audio · " };
+        let details: SharedString =
+            format!("{}   {audio}{}", clock(self.start, true), self.name).into();
+        let target = if in_strip { "strip" } else { "clip" };
+        let label = if in_strip {
+            self.name.clone()
+        } else {
+            details.clone()
+        };
+        m3::Checkbox::new(format!("cleanup-{target}-{index}"), label, self.selected)
+            .build(scheme, window, cx)
+            .aria_label(details)
+            .debug_selector(move || format!("cleanup-{target}-{index}"))
+            .w_full()
+            .truncate()
+            .on_click(cx.listener(move |root, _, _, cx| {
+                root.toggle_cleanup_clip(&id);
+                if in_strip {
+                    root.project
+                        .cleanup
+                        .clip_scroll
+                        .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+                }
+                cx.notify();
+            }))
+    }
+}
+
 /// The V1 layout shown in the header and along the bottom.
 struct Track {
-    clips: Vec<Clip>,
+    clips: Rc<[Clip]>,
+    selected: usize,
+    selected_duration: f64,
     duration: f64,
 }
 
 impl Track {
     fn subtitle(&self) -> String {
-        let length = clock(self.duration, false);
-        match self.clips.as_slice() {
-            [clip] => format!("{} on V1, {length} long", clip.name),
-            clips => format!("{} clips on V1, {length} long", clips.len()),
+        let length = clock(self.selected_duration, false);
+        if self.clips.len() == 1 && self.selected == 1 {
+            return format!("1 clip on V1 · {length}");
         }
+        format!(
+            "{} of {} clips on V1 selected · {length}",
+            self.selected,
+            self.clips.len()
+        )
+    }
+
+    /// Map progress through the selection back to a position on the full timeline.
+    fn scan_position(&self, fraction: f32) -> f64 {
+        let mut elapsed = f64::from(fraction) * self.selected_duration;
+        for clip in self.clips.iter().filter(|clip| clip.selected) {
+            let length = clip.end - clip.start;
+            if elapsed < length {
+                return clip.start + elapsed;
+            }
+            elapsed -= length;
+        }
+        self.duration
     }
 
     fn fraction(&self, time: f64) -> f32 {
@@ -101,29 +161,31 @@ fn divider(scheme: &ColorScheme) -> gpui::Div {
 impl ScissorsRoot {
     fn cleanup_layout(&self) -> Track {
         let primary = self.project.tracks.primary();
-        let clips = self
-            .project_timeline_clips()
+        let selection = &self.project.cleanup.selection;
+        let clips: Rc<[_]> = main_track(&self.project_timeline_clips(), primary)
             .into_iter()
-            .filter(|(clip, _)| clip.track == primary)
-            .map(|(clip, source)| {
-                let start = Duration::from_millis(clip.offset_millis).as_secs_f64();
-                let length =
-                    Duration::from_millis(scissors_core::clip_time::duration_millis(&source))
-                        .as_secs_f64();
+            .map(|clip| {
+                let start = Duration::from_millis(clip.offset).as_secs_f64();
                 Clip {
+                    selected: selection.as_ref().is_none_or(|ids| ids.contains(&clip.id)),
+                    has_audio: clip.stream.is_some(),
+                    id: clip.id,
                     start,
-                    end: start + length,
-                    name: std::path::Path::new(&source.path)
+                    end: start + Duration::from_millis(clip.length).as_secs_f64(),
+                    name: std::path::Path::new(&clip.path)
                         .file_name()
                         .map_or_else(
-                            || source.path.clone(),
+                            || clip.path.clone(),
                             |name| name.to_string_lossy().into_owned(),
                         )
                         .into(),
                 }
             })
             .collect();
+        let selected = clips.iter().filter(|clip| clip.selected);
         Track {
+            selected: selected.clone().count(),
+            selected_duration: selected.map(|clip| clip.end - clip.start).sum(),
             clips,
             duration: self.project_duration(),
         }
@@ -162,7 +224,7 @@ impl ScissorsRoot {
                     .map(|message| notice_box(&scheme, Symbol::Warning, message.clone())),
             )
             .child(body)
-            .child(self.cleanup_strip(&scheme, &track, cx))
+            .child(self.cleanup_strip(&scheme, &track, window, cx))
     }
 
     #[expect(
@@ -505,6 +567,90 @@ impl ScissorsRoot {
             .w_full()
     }
 
+    fn cleanup_clip_picker(
+        &self,
+        scheme: &ColorScheme,
+        track: &Track,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let timeline = self.timeline_cleanup_selection();
+        let all = track.selected == track.clips.len();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rem(spacing::SPACE_1))
+            .child(
+                Button::new(
+                    "cleanup-all",
+                    if all { "Clear all" } else { "Select all" },
+                    ButtonVariant::Text,
+                )
+                .size(ButtonSize::ExtraSmall)
+                .build(scheme, window, cx)
+                .debug_selector(|| "cleanup-all".into())
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    root.project.cleanup.selection = all.then(HashSet::new);
+                    cx.notify();
+                })),
+            )
+            .child(
+                Button::new(
+                    "cleanup-timeline-selection",
+                    "Use timeline selection",
+                    ButtonVariant::Text,
+                )
+                .size(ButtonSize::ExtraSmall)
+                .enabled(!timeline.is_empty())
+                .build(scheme, window, cx)
+                .debug_selector(|| "cleanup-timeline-selection".into())
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    if !timeline.is_empty() {
+                        root.project.cleanup.selection = Some(timeline.clone());
+                        cx.notify();
+                    }
+                })),
+            );
+        let clips = track.clips.clone();
+        let rows = crate::numeric::usize_to_f32(clips.len());
+        let row_scheme = *scheme;
+        let scroll = &self.project.cleanup.clip_scroll;
+        let list = gpui::uniform_list(
+            "cleanup-clips",
+            clips.len(),
+            cx.processor(move |_, range: Range<usize>, window, cx| {
+                range
+                    .map(|index| {
+                        clips[index]
+                            .toggle(index, false, &row_scheme, window, cx)
+                            .h(rem(48.0))
+                            .px(rem(spacing::SPACE_3))
+                            .hover(move |style| {
+                                style.bg(color(row_scheme.surface_container_highest))
+                            })
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(scroll)
+        .size_full();
+        div().flex().flex_col().gap(rem(spacing::SPACE_2))
+            .child(
+                div().flex().flex_wrap().justify_between().items_center()
+                    .child(label(typography::TITLE_MEDIUM, scheme.on_surface, "Clips to scan"))
+                    .when(rows > 1.0, |row| row.child(actions)),
+            )
+            .child(
+                m3::m3_surface(scheme.surface_container, shape::CORNER_MEDIUM)
+                    .relative().overflow_hidden().h(rem(48.0 * rows.min(5.0)))
+                    .child(list)
+                    .child(m3::uniform_list_scrollbar("cleanup-clips-scroll", scroll, rows * 48.0, scheme)),
+            )
+            .child(label(typography::BODY_SMALL, scheme.on_surface_variant,
+                "Gaps next to skipped clips stay intact. Applying cuts moves later clips on V1 earlier."))
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "The setup screen composes the clip card and the rule cards."
@@ -518,62 +664,22 @@ impl ScissorsRoot {
     ) -> gpui::Div {
         let rules = self.project.cleanup.rules.clone();
         let has_words = !model::phrases(&self.persian_fillers).is_empty();
-        let can_start = rules.pauses || (rules.fillers && has_words);
+        let can_start = track.selected > 0 && (rules.pauses || (rules.fillers && has_words));
         let gpu = self.project.cleanup_gpu;
         let notice = self.project.cleanup.notice;
-        let name = match track.clips.as_slice() {
-            [clip] => clip.name.clone(),
-            clips => format!("{} clips", clips.len()).into(),
-        };
-        let stat = |title: &'static str, value: String| {
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .px(rem(spacing::SPACE_3))
-                .py(rem(spacing::SPACE_2))
-                .bg(color(scheme.surface_container))
-                .child(label(
-                    typography::BODY_SMALL,
-                    scheme.on_surface_variant,
-                    title,
-                ))
-                .child(label(typography::BODY_LARGE, scheme.on_surface, value))
-        };
         let clip_card = div()
             .flex_1()
             .min_w_0()
-            .min_w(rem(320.0))
+            .flex_basis(rem(320.0))
             .flex()
             .flex_col()
             .gap(rem(spacing::SPACE_4))
             .p(rem(spacing::SPACE_4))
             .rounded(rem(shape::CORNER_LARGE))
             .bg(color(scheme.surface_container_low))
-            .child(self.frame(scheme, None))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rem(2.0))
-                    .child(label(typography::TITLE_MEDIUM, scheme.on_surface, name))
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        "Video with sound on track V1",
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(1.0))
-                    .rounded(rem(shape::CORNER_MEDIUM))
-                    .overflow_hidden()
-                    .bg(color(scheme.outline_variant))
-                    .child(stat("Length", clock(track.duration, false)))
-                    .child(stat("Scanning", "All of V1".into())),
-            )
+            .when(track.clips.len() == 1, |card| card.child(self.frame(scheme, None)))
+            .child(self.cleanup_clip_picker(scheme, track, window, cx))
+            .child(divider(scheme))
             .child(
                 div()
                     .flex()
@@ -667,7 +773,12 @@ impl ScissorsRoot {
         if rules.fillers {
             fillers = fillers.child(self.word_chips(scheme, false, window, cx).pl(rem(44.0)));
         }
-        let message = if !rules.pauses && !rules.fillers {
+        let message = if track.selected == 0 {
+            Some((
+                Symbol::Info,
+                "Select at least one clip on V1 to start a scan.",
+            ))
+        } else if !rules.pauses && !rules.fillers {
             Some((
                 Symbol::Info,
                 "Turn on pauses or filler words to start a scan.",
@@ -680,7 +791,7 @@ impl ScissorsRoot {
         let looking_for = div()
             .flex_1()
             .min_w_0()
-            .min_w(rem(420.0))
+            .flex_basis(rem(420.0))
             .flex()
             .flex_col()
             .gap(rem(spacing::SPACE_4))
@@ -737,6 +848,7 @@ impl ScissorsRoot {
                 .pb(rem(spacing::SPACE_4))
                 .child(
                     div()
+                        .w_full()
                         .max_w(rem(1120.0))
                         .mx_auto()
                         .flex()
@@ -954,7 +1066,7 @@ impl ScissorsRoot {
                 div().px(rem(spacing::SPACE_4)).child(transcript_row(
                     0,
                     rtl,
-                    f64::from(fraction) * track.duration,
+                    track.scan_position(fraction),
                     scheme.primary,
                     div()
                         .flex()
@@ -1003,8 +1115,8 @@ impl ScissorsRoot {
             } else if active && index == 1 && status.transcribes {
                 format!(
                     "{} of {}",
-                    clock(f64::from(status.fraction) * track.duration, false),
-                    clock(track.duration, false)
+                    clock(f64::from(status.fraction) * track.selected_duration, false),
+                    clock(track.selected_duration, false)
                 )
             } else if active {
                 detail.to_owned()
@@ -1851,7 +1963,13 @@ impl ScissorsRoot {
         clippy::too_many_lines,
         reason = "The strip draws its legend, ruler, markers, clips and scan overlay."
     )]
-    fn cleanup_strip(&self, scheme: &ColorScheme, track: &Track, cx: &Context<Self>) -> gpui::Div {
+    fn cleanup_strip(
+        &self,
+        scheme: &ColorScheme,
+        track: &Track,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         let cleanup = &self.project.cleanup;
         let ruler_row = div()
             .relative()
@@ -1874,27 +1992,50 @@ impl ScissorsRoot {
             .rounded(rem(6.0))
             .bg(color(scheme.surface_container))
             .overflow_hidden()
-            .children(track.clips.iter().map(|clip| {
+            .children(track.clips.iter().enumerate().map(|(index, clip)| {
                 let left = track.fraction(clip.start);
                 let width = (track.fraction(clip.end) - left).max(0.0);
-                div()
+                let (fill, text) = if clip.selected {
+                    (scheme.secondary_container, scheme.on_secondary_container)
+                } else {
+                    (scheme.surface_container_high, scheme.on_surface_variant)
+                };
+                let block = div()
                     .absolute()
                     .top_0()
                     .bottom_0()
                     .left(gpui::relative(left))
                     .w(gpui::relative(width))
                     .rounded(rem(6.0))
-                    .bg(color(scheme.secondary_container))
+                    .bg(color(fill))
                     .border_1()
                     .border_color(color(scheme.surface_container_low))
-                    .overflow_hidden()
+                    .overflow_hidden();
+                if matches!(cleanup.stage, Stage::Setup) {
+                    let hover = state::state_layer(fill, text, state::HOVER_OPACITY);
+                    return block.child(
+                        clip.toggle(index, true, scheme, window, cx)
+                            .min_h_0()
+                            .h_full()
+                            .px(rem(spacing::SPACE_2))
+                            .gap(rem(spacing::SPACE_2))
+                            .m3_type(typography::LABEL_MEDIUM)
+                            .text_color(color(text))
+                            .hover(move |style| style.bg(color(hover))),
+                    );
+                }
+                block
                     .px(rem(spacing::SPACE_2))
                     .py(rem(spacing::SPACE_1))
                     .child(
                         label(
                             typography::LABEL_MEDIUM,
-                            scheme.on_secondary_container,
-                            clip.name.clone(),
+                            text,
+                            if clip.selected {
+                                clip.name.clone()
+                            } else {
+                                format!("Skipped · {}", clip.name).into()
+                            },
                         )
                         .whitespace_nowrap()
                         .truncate(),
@@ -1939,7 +2080,7 @@ impl ScissorsRoot {
                         .child(label(
                             typography::BODY_SMALL,
                             scheme.on_surface_variant,
-                            "Pauses and filler words will be marked here after the scan",
+                            "Click a clip below to include it in the scan or skip it",
                         )),
                 )
                 .child(clips),
@@ -1950,6 +2091,7 @@ impl ScissorsRoot {
                     1 if status.transcribes => status.fraction,
                     _ => 1.0,
                 };
+                let done = track.fraction(track.scan_position(done));
                 strip.child(ruler_row).child(
                     div()
                         .relative()

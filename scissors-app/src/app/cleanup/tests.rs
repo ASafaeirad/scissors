@@ -821,6 +821,130 @@ impl Render for CleanupScreen {
 }
 
 #[test]
+fn clip_picker_uses_timeline_order_and_scans_only_checked_instances() {
+    let mut app = gpui::TestAppContext::single();
+    let (screen, cx) = app.add_window_view(|_, cx| {
+        CleanupScreen(cx.new(|cx| {
+            let mut root = project();
+            for offset in [25_000, 12_000, 0] {
+                root.add_library_clip_at("source", offset);
+            }
+            root.project.tracks[0].muted = true;
+            root.project.cleanup.rules.fillers = false;
+            root.open_cleanup(cx);
+            root
+        }))
+    });
+    let root = screen.read_with(cx, |screen, _| screen.0.clone());
+    let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    cx.simulate_resize(gpui::size(px(1200.0), px(900.0)));
+    root.read_with(cx, |root, _| assert_eq!(main(root).len(), 3));
+    click(cx, "cleanup-timeline-selection");
+    root.read_with(cx, |root, _| {
+        assert_eq!(main(root).len(), 1);
+        assert_eq!(main(root)[0].offset, 0);
+    });
+    click(cx, "cleanup-all");
+    click(cx, "cleanup-all");
+    click(cx, "cleanup-start");
+    root.read_with(cx, |root, _| {
+        assert!(matches!(root.project.cleanup.stage, Stage::Setup));
+        assert!(root.cleanup_track(&root.project_timeline_clips()).is_none());
+    });
+    click(cx, "cleanup-clip-1");
+    root.read_with(cx, |root, _| assert_eq!(main(root).len(), 1));
+    click(cx, "cleanup-strip-1");
+    root.read_with(cx, |root, _| {
+        assert!(root.cleanup_track(&root.project_timeline_clips()).is_none());
+    });
+    click(cx, "cleanup-strip-1");
+    click(cx, "cleanup-strip-2");
+    root.read_with(cx, |root, _| assert_eq!(main(root).len(), 2));
+    click(cx, "cleanup-start");
+    cx.update(|window, cx| window.draw(cx).clear());
+    assert!(cx.debug_bounds("cleanup-strip-1").is_none());
+    root.update(cx, |root, cx| {
+        let session = &root.review().unwrap().session;
+        assert_eq!(session.scanned.len(), 2);
+        assert_eq!(session.scanned[0].offset, 12_000);
+        assert_eq!(session.entries.len(), 1);
+        assert_eq!(session.entries[0].range, (22.0, 25.0));
+        root.apply_cleanup(cx);
+        let clips = main(root);
+        assert_eq!(clips.len(), 3);
+        assert_eq!(clips[0].offset, 0);
+        assert_eq!(clips[1].offset, 12_000);
+        assert_eq!(clips[2].offset, 22_000);
+        assert!(root.undo_timeline_edit());
+        assert_eq!(main(root)[2].offset, 25_000);
+    });
+}
+
+#[test]
+fn partial_cleanup_keeps_splits_and_skips_repeated_sources_after_reload() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        for offset in [0, 12_000, 24_000] {
+            root.add_library_clip_at("source", offset);
+        }
+        let selected = [
+            root.project.clips[0].id.clone(),
+            root.project.clips[2].id.clone(),
+        ];
+        root.select_project_clip_area(selected.iter(), false);
+        root.open_cleanup(cx);
+        assert_eq!(main(root).len(), 2);
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0), (5.0, 6.0)],
+            words: vec![],
+        };
+        let session = session(root, vec![audio, Audio::default()], "");
+        assert_eq!(session.entries.len(), 2);
+        assert_range(session.entries[0].range, (1.08, 1.92));
+        reviewing(root, session);
+        root.close_cleanup(false, cx);
+        root.remove_suggestion_now(cx);
+        assert_eq!(main(root).len(), 3);
+        assert_eq!(root.review().unwrap().session.entries.len(), 1);
+        assert!(root.undo_timeline_edit());
+        root.sync_cleanup_layout();
+        assert_eq!(root.review().unwrap().session.entries.len(), 2);
+        assert!(root.redo_timeline_edit());
+        root.sync_cleanup_layout();
+
+        let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+        let snapshot = root.project_snapshot();
+        let saved = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        root.replace_project("speech.scissors".into(), saved)
+            .unwrap();
+        for clip in root.project.clips.iter() {
+            root.source_metadata.mark_ready(&clip.id, metadata.clone());
+        }
+        root.sync_cleanup_layout();
+        assert_eq!(root.project_snapshot(), snapshot);
+        let session = &root.review().unwrap().session;
+        assert_eq!(session.entries.len(), 1);
+        assert_range(session.entries[0].range, (4.28, 5.12));
+        root.apply_cleanup(cx);
+        let clips = main(root);
+        assert_eq!(clips.len(), 5);
+        assert_eq!(clips[2].ranges, [(5.9, 10.0)]);
+        assert_eq!(clips[3].offset, 10_400);
+        assert_eq!(clips[3].ranges, [(0.0, 10.0)]);
+        assert_eq!(clips[4].offset, 22_400);
+        assert_eq!(clips[4].ranges, [(0.0, 10.0)]);
+    });
+}
+
+#[test]
 fn filler_word_input_spans_the_space_from_the_chips_to_the_switch() {
     let mut app = gpui::TestAppContext::single();
     let (_, cx) = app.add_window_view(|_, cx| {
@@ -1077,6 +1201,9 @@ fn interrupted_scan_restores_whole_chunks_and_skips_finished_clips() {
     let mut root = project();
     root.add_library_clip("source");
     root.add_library_clip("source");
+    root.add_library_clip("source");
+    let skipped = root.project.clips[1].id.clone();
+    root.toggle_cleanup_clip(&skipped);
     let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
     let mut scan = scan::Checkpoint::new(main(&root), "مثلا".into(), true);
     let active = Arc::new(scan::Progress::new(scan::Status::new(true)));
@@ -1119,7 +1246,9 @@ fn interrupted_scan_restores_whole_chunks_and_skips_finished_clips() {
     assert!(resumed.clips[0].complete);
     assert_eq!(resumed.clips[1].samples, 80_000);
     assert!(!resumed.clips[1].complete);
-    assert_eq!(resumed.track[1].id, root.project.clips[1].id);
+    assert_eq!(resumed.track.len(), 2);
+    assert_eq!(resumed.track[1].id, root.project.clips[2].id);
+    assert!(resumed.track[1].skip_gap);
 
     // A new worker starts numbering files at zero. Append only its new words.
     std::fs::write(

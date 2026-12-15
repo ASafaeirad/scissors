@@ -150,6 +150,7 @@ pub(super) enum TimelineEdit<'a> {
 )]
 pub(super) struct TimelineEditor<'a> {
     clips: &'a mut ProjectClips,
+    cleanup_selection: &'a mut Option<std::collections::HashSet<String>>,
     tracks: &'a mut Tracks,
     history: &'a mut TimelineHistory,
     file_queue: &'a mut FileQueue,
@@ -175,6 +176,7 @@ impl ScissorsRoot {
     pub(super) fn timeline_editor_for_settings(&mut self) -> TimelineEditor<'_> {
         TimelineEditor {
             clips: &mut self.project.clips,
+            cleanup_selection: &mut self.project.cleanup.selection,
             tracks: &mut self.project.tracks,
             history: &mut self.project.history,
             file_queue: &mut self.file_queue,
@@ -748,6 +750,11 @@ impl TimelineEditor<'_> {
         };
         let left_id = right.id.clone();
         file.id = self.next_file_id();
+        if let Some(selection) = &mut self.cleanup_selection
+            && selection.contains(&left_id)
+        {
+            selection.insert(file.id.clone());
+        }
         file.config.start_time = Some(right_start);
         right.offset_millis = offset;
         self.file_queue

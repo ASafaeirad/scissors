@@ -11,6 +11,9 @@ pub(in crate::app) struct MainClip<Id = String> {
     pub path: String,
     pub stream: Option<u32>,
     pub offset: u64,
+    /// The preceding V1 clip is outside this scan. Preserve the entire interval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_gap: bool,
     pub length: u64,
     pub speed: f64,
     pub ranges: Vec<(f64, f64)>,
@@ -24,6 +27,7 @@ impl<Id> MainClip<Id> {
             path: self.path.clone(),
             stream: self.stream,
             offset: self.offset,
+            skip_gap: self.skip_gap,
             length: self.length,
             speed: self.speed,
             ranges: self.ranges.clone(),
@@ -48,6 +52,7 @@ pub(in crate::app) fn main_track(
                 .copied()
                 .filter(|_| !source.muted && source.kind == "video"),
             offset: source.offset_millis,
+            skip_gap: false,
             length: clip_time::duration_millis(source),
             speed: source.speed,
             ranges: clip_time::retained_ranges(source),
@@ -115,6 +120,9 @@ impl Suggestion {
 }
 
 pub(in crate::app) fn gap_start(track: &[MainClip], index: usize) -> u64 {
+    if track[index].skip_gap {
+        return track[index].offset;
+    }
     index
         .checked_sub(1)
         .map_or(0, |i| track[i].offset.saturating_add(track[i].length))
