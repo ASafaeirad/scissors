@@ -14,6 +14,9 @@ pub(in crate::app) struct SavedCleanup {
     /// Scan-time layout, in V1 order. While scanning, the ids index the project's saved clips;
     /// a review refits onto the current V1, so its ids only number the scanned clips.
     track: Vec<MainClip<usize>>,
+    /// Current project clip indices, including pieces created after scanning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<Vec<usize>>,
     vocabulary: String,
     rules: Rules,
     stage: SavedStage,
@@ -53,6 +56,16 @@ impl Cleanup {
             .enumerate()
             .map(|(index, clip)| (clip.id.as_str(), index))
             .collect();
+        let selection = || {
+            self.selection.as_ref().map(|selected| {
+                let mut indices: Vec<_> = selected
+                    .iter()
+                    .filter_map(|id| indices.get(id.as_str()).copied())
+                    .collect();
+                indices.sort_unstable();
+                indices
+            })
+        };
         let layout = |track: &[MainClip]| {
             track
                 .iter()
@@ -62,6 +75,7 @@ impl Cleanup {
         let scan = |checkpoint: &Checkpoint| {
             Some(SavedCleanup {
                 track: layout(&checkpoint.track)?,
+                selection: selection(),
                 vocabulary: checkpoint.vocabulary.clone(),
                 rules: self.rules.clone(),
                 stage: SavedStage::Scan {
@@ -77,6 +91,7 @@ impl Cleanup {
             Stage::Reviewing(review) => {
                 let session = &review.session;
                 Some(SavedCleanup {
+                    selection: selection(),
                     track: session
                         .scanned
                         .iter()
@@ -112,6 +127,15 @@ impl SavedCleanup {
         {
             return None;
         }
+        let selection = match self.selection {
+            Some(indices) => Some(
+                indices
+                    .into_iter()
+                    .map(|index| Some(clips.get(index)?.placement.id.clone()))
+                    .collect::<Option<HashSet<_>>>()?,
+            ),
+            None => None,
+        };
         let stage = match self.stage {
             SavedStage::Scan {
                 transcribes,
@@ -164,6 +188,7 @@ impl SavedCleanup {
         };
         Some(Cleanup {
             stage,
+            selection,
             rules: self.rules,
             ..Cleanup::default()
         })

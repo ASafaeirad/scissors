@@ -14,6 +14,7 @@ use super::{project::ClipPlacement, *};
 use model::{MainClip, main_track};
 use review::{Fate, Session, Show};
 use scissors_core::types::TimelineSource;
+use std::collections::HashSet;
 
 pub(super) use saved::SavedCleanup;
 pub(super) use view::{EdgeDrag, bands, toolbar, toolbar_chip};
@@ -21,6 +22,9 @@ pub(super) use view::{EdgeDrag, bands, toolbar, toolbar_chip};
 #[derive(Default)]
 pub(super) struct Cleanup {
     pub(super) stage: Stage,
+    /// None covers all of V1. An explicit selection follows clip instances through splits.
+    pub(super) selection: Option<HashSet<String>>,
+    clip_scroll: gpui::UniformListScrollHandle,
     /// Shown full screen instead of the editor. A scan or review continues while it's hidden.
     pub(super) open: bool,
     pub(super) rules: review::Rules,
@@ -114,18 +118,56 @@ pub(super) enum View {
 const CHANGED: &str = "V1 changed since the scan. Scan again to update the suggestions.";
 
 impl ScissorsRoot {
+    fn timeline_cleanup_selection(&self) -> HashSet<String> {
+        let primary = self.project.tracks.primary();
+        let selected = self.selected_project_clip_ids();
+        self.project
+            .clips
+            .iter()
+            .filter(|clip| clip.track == primary && selected.contains(&clip.id))
+            .map(|clip| clip.id.clone())
+            .collect()
+    }
+
+    fn toggle_cleanup_clip(&mut self, id: &str) {
+        let primary = self.project.tracks.primary();
+        let selection = self.project.cleanup.selection.get_or_insert_with(|| {
+            self.project
+                .clips
+                .iter()
+                .filter(|clip| clip.track == primary)
+                .map(|clip| clip.id.clone())
+                .collect()
+        });
+        if !selection.remove(id) {
+            selection.insert(id.to_owned());
+        }
+    }
+
     fn cleanup_track(&self, clips: &[(ClipPlacement, TimelineSource)]) -> Option<Vec<MainClip>> {
         let primary = self.project.tracks.primary();
-        let track = main_track(clips, primary);
-        (!track.is_empty()
-            && track.len()
-                == self
-                    .project
-                    .clips
-                    .iter()
-                    .filter(|clip| clip.track == primary)
-                    .count())
-        .then_some(track)
+        let mut track = main_track(clips, primary);
+        if track.len()
+            != self
+                .project
+                .clips
+                .iter()
+                .filter(|clip| clip.track == primary)
+                .count()
+        {
+            return None;
+        }
+        // Keep absolute project times. A skipped clip must never look like empty space
+        // between two selected clips, even after a cut, move or undo.
+        if let Some(selected) = &self.project.cleanup.selection {
+            let mut skipped = false;
+            track.retain_mut(|clip| {
+                clip.skip_gap = skipped;
+                skipped = !selected.contains(&clip.id);
+                !skipped
+            });
+        }
+        (!track.is_empty()).then_some(track)
     }
 
     // A project opens before its clip probes finish. Missing metadata during that
@@ -214,6 +256,11 @@ impl ScissorsRoot {
             return;
         }
         self.stop_cleanup_preview(cx);
+        if matches!(self.project.cleanup.stage, Stage::Setup) {
+            // Playback can select a single clip automatically. Only prefill explicit groups.
+            let selected = self.timeline_cleanup_selection();
+            self.project.cleanup.selection = (selected.len() > 1).then_some(selected);
+        }
         self.project.cleanup.open = true;
         self.project.cleanup.notice = None;
         if self.cleanup_stale() {
@@ -234,6 +281,7 @@ impl ScissorsRoot {
         cleanup.open = false;
         if discard || matches!(cleanup.stage, Stage::Setup) {
             cleanup.stage = Stage::Setup;
+            cleanup.selection = None;
             cleanup.notice = None;
         }
     }
@@ -341,6 +389,15 @@ impl ScissorsRoot {
         let rules = &self.project.cleanup.rules;
         let transcribes = rules.fillers && !model::phrases(&self.persian_fillers).is_empty();
         if !rules.pauses && !transcribes {
+            return;
+        }
+        if self
+            .project
+            .cleanup
+            .selection
+            .as_ref()
+            .is_some_and(HashSet::is_empty)
+        {
             return;
         }
         self.flush_clip_settings();

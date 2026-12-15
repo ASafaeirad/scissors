@@ -48,6 +48,18 @@ default. Audio stays on the computer. The scan uses temporary mono audio files
 (about 115 MB per hour) and deletes them and the temporary transcripts when the
 scan finishes or is cancelled. Gap detection works without a speech model.
 
+### Choose clips for speech cleanup
+
+Open **Clean up speech** and click clips in the bottom V1 strip or check them
+in **Clips to scan**. Both controls update the same selection. The list shows
+their timeline start times so you can pick individual uses of the same file.
+Scissors starts with all of V1 checked unless you selected multiple V1 clips in
+the editor. Choose **Use timeline selection** to scan a single highlighted clip,
+or **Clear all** to start with an empty list.
+
+Skipped clips are excluded from transcription and cuts. Gaps next to them stay
+intact. Applying cuts moves later clips on V1 earlier, including skipped clips.
+
 ### Resume a speech cleanup
 
 **Save project** and autosave include Clean up speech progress. Reopen the project

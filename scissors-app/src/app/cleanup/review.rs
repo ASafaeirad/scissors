@@ -260,10 +260,16 @@ impl Session {
                     .any(|&(start, end)| start - 1e-6 <= from && to <= end + 1e-6)
             })
         };
-        // One source can sit on V1 more than once. Prefer a scanned clip no other clip took,
-        // then one with the same ranges, then the nearest.
+        // A split gives the right piece a new id. Keep adjoining, forward-moving pieces
+        // together before assigning an unused copy of the same recording.
         let mut origins: Vec<usize> = Vec::with_capacity(track.len());
-        for clip in &track {
+        for (position, clip) in track.iter().enumerate() {
+            let continuation = position.checked_sub(1).and_then(|previous| {
+                let left = &track[previous];
+                (left.offset.saturating_add(left.length) == clip.offset
+                    && left.ranges.last()?.1 <= clip.ranges.first()?.0)
+                    .then_some(origins[previous])
+            });
             let Some(origin) = (0..self.scanned.len())
                 .filter(|&index| {
                     let scanned = &self.scanned[index];
@@ -275,8 +281,10 @@ impl Session {
                 .min_by_key(|&index| {
                     let scanned = &self.scanned[index];
                     (
-                        origins.contains(&index),
+                        scanned.id != clip.id,
                         scanned.ranges != clip.ranges,
+                        continuation != Some(index),
+                        origins.contains(&index),
                         scanned.offset.abs_diff(clip.offset),
                     )
                 })
