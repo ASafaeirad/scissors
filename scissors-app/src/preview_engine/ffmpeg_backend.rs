@@ -1503,6 +1503,11 @@ impl Read for WindowedStdout {
                 }
                 return Ok(read);
             }
+            // Even gaps render black frames or silence. An empty window failed
+            // to render. Advancing would present later footage at the wrong time.
+            if self.current_bytes == 0 {
+                return Ok(0);
+            }
             self.prewarm_next();
             let Some(next) = self.next.take() else {
                 return Ok(0);
@@ -2534,6 +2539,23 @@ mod tests {
                 end_seconds,
             })
         })
+    }
+
+    #[test]
+    fn empty_preview_window_does_not_substitute_later_footage() {
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let mut stdout = WindowedStdout::new(
+            Box::new(std::io::empty()),
+            1.0,
+            1,
+            window_spawner(&starts, vec![(b"later", 3.0)]),
+        );
+        let mut frame = [0; 5];
+        assert_eq!(
+            stdout.read_exact(&mut frame).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        assert!(starts.lock().unwrap().is_empty());
     }
 
     #[test]
