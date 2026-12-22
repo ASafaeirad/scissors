@@ -54,19 +54,6 @@ pub(super) fn hover_motion(
         .with_easing(ease_in_out)
 }
 
-pub(super) fn selected_motion(
-    key: impl Into<ElementId>,
-    selected: bool,
-    window: &mut Window,
-    cx: &mut App,
-) -> f32 {
-    let transition = window
-        .use_keyed_transition(key, cx, INTERACTION_MOTION_DURATION, |_window, _cx| 0.0_f32)
-        .with_easing(ease_in_out);
-    set_motion_target(&transition, motion_target(selected), cx);
-    *transition.evaluate(window, cx)
-}
-
 pub(super) fn mix_color(from: theme::RgbaToken, to: theme::RgbaToken, progress: f32) -> Rgba {
     mix_rgba(color(from), color(to), progress)
 }
@@ -95,10 +82,6 @@ pub(super) fn mix_rgba(from: Rgba, to: Rgba, progress: f32) -> Rgba {
         b: premultiplied(from.b, to.b),
         a: alpha,
     }
-}
-
-pub(super) fn mix_scalar(from: f32, to: f32, progress: f32) -> f32 {
-    from.lerp(&to, progress.clamp(0.0, 1.0))
 }
 
 #[cfg(test)]

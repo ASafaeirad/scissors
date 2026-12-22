@@ -1,6 +1,6 @@
 use super::*;
-use crate::app::m3::M3Text;
-use crate::material::{shape, spacing, typography};
+use crate::app::m3;
+use crate::material::ColorScheme;
 use crate::numeric::unit_f64_to_f32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -14,11 +14,22 @@ pub(super) struct PreviewCropDrag {
     pub(super) handle: DragHandle,
 }
 
+/// The crop frame over the picture: everything outside it dimmed, thirds, and grips to resize.
 pub(in crate::app) fn preview_crop_overlay(
     state: &PreviewShellState,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Div {
-    let palette = state.palette;
+    const GRIPS: [DragHandle; 8] = [
+        DragHandle::NorthWest,
+        DragHandle::North,
+        DragHandle::NorthEast,
+        DragHandle::East,
+        DragHandle::SouthEast,
+        DragHandle::South,
+        DragHandle::SouthWest,
+        DragHandle::West,
+    ];
+    let scheme = &state.scheme;
     let rect = preview_crop_visual_rect(&state.crop);
     let x = unit_f64_to_f32(rect.x);
     let y = unit_f64_to_f32(rect.y);
@@ -26,79 +37,37 @@ pub(in crate::app) fn preview_crop_overlay(
     let height = unit_f64_to_f32(rect.height);
     let right = (x + width).min(1.0);
     let bottom = (y + height).min(1.0);
+    let third = |vertical: bool, at: f32| {
+        let line = div()
+            .absolute()
+            .bg(color(scheme.on_media_scrim.with_alpha(0.4)));
+        if vertical {
+            line.top_0().bottom_0().left(relative(at)).w(px(1.0))
+        } else {
+            line.left_0().right_0().top(relative(at)).h(px(1.0))
+        }
+    };
+    let tag = state.crop.draft_size.map(|size| {
+        frame_tag(format!("{} × {}", size.width, size.height), scheme)
+            .debug_selector(|| "preview-crop-size".to_string())
+    });
 
     div()
         .absolute()
         .inset_0()
-        .child(crop_mask_rect(0.0, 0.0, 1.0, y.clamp(0.0, 1.0)))
-        .child(crop_mask_rect(0.0, y, x.clamp(0.0, 1.0), height))
-        .child(crop_mask_rect(right, y, (1.0 - right).max(0.0), height))
-        .child(crop_mask_rect(0.0, bottom, 1.0, (1.0 - bottom).max(0.0)))
-        .child(crop_outline_rect(x, y, width, height, palette, cx))
-        .child(crop_vertical_guide_line(x + width / 3.0, y, height))
-        .child(crop_vertical_guide_line(x + (width * 2.0) / 3.0, y, height))
-        .child(crop_horizontal_guide_line(x, y + height / 3.0, width))
-        .child(crop_horizontal_guide_line(
-            x,
-            y + (height * 2.0) / 3.0,
-            width,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::NorthWest,
-            x,
-            y,
-            palette,
-            cx,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::North,
-            x + width / 2.0,
-            y,
-            palette,
-            cx,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::NorthEast,
-            right,
-            y,
-            palette,
-            cx,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::East,
-            right,
-            y + height / 2.0,
-            palette,
-            cx,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::SouthEast,
-            right,
-            bottom,
-            palette,
-            cx,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::South,
-            x + width / 2.0,
-            bottom,
-            palette,
-            cx,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::SouthWest,
-            x,
-            bottom,
-            palette,
-            cx,
-        ))
-        .child(preview_crop_handle(
-            DragHandle::West,
-            x,
-            y + height / 2.0,
-            palette,
-            cx,
-        ))
+        .child(crop_mask_rect(0.0, 0.0, 1.0, y, scheme))
+        .child(crop_mask_rect(0.0, y, x, height, scheme))
+        .child(crop_mask_rect(right, y, 1.0 - right, height, scheme))
+        .child(crop_mask_rect(0.0, bottom, 1.0, 1.0 - bottom, scheme))
+        .child(
+            crop_frame(x, y, width, height, scheme, cx)
+                .child(third(true, 1.0 / 3.0))
+                .child(third(true, 2.0 / 3.0))
+                .child(third(false, 1.0 / 3.0))
+                .child(third(false, 2.0 / 3.0))
+                .children(tag)
+                .children(GRIPS.map(|handle| preview_crop_handle(handle, scheme, cx))),
+        )
 }
 
 pub(in crate::app) fn preview_crop_visual_rect(state: &PreviewCropRenderState) -> CropRect {
@@ -112,126 +81,150 @@ pub(in crate::app) fn preview_crop_visual_rect(state: &PreviewCropRenderState) -
     ))
 }
 
-pub(in crate::app) fn crop_mask_rect(left: f32, top: f32, width: f32, height: f32) -> gpui::Div {
-    // Media overlay: the mask must remain perceptible over both bright and dark source pixels.
+fn crop_mask_rect(left: f32, top: f32, width: f32, height: f32, scheme: &ColorScheme) -> gpui::Div {
     div()
         .absolute()
         .left(relative(left.clamp(0.0, 1.0)))
         .top(relative(top.clamp(0.0, 1.0)))
         .w(relative(width.clamp(0.0, 1.0)))
         .h(relative(height.clamp(0.0, 1.0)))
-        .bg(hsla(0.0, 0.0, 0.0, 0.55))
+        .bg(color(scheme.media_scrim.with_alpha(0.72)))
 }
 
-pub(in crate::app) fn crop_outline_rect(
+/// The size of a frame on the picture, along its bottom edge.
+pub(super) fn frame_tag(text: String, scheme: &ColorScheme) -> gpui::Div {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom(theme::ui_rem(10.0))
+        .flex()
+        .justify_center()
+        .child(m3::media_tag(text, scheme).flex_none())
+}
+
+/// The mark and pointer target of one grip, inside the frame it resizes.
+pub(super) fn frame_grip(handle: DragHandle, scheme: &ColorScheme) -> gpui::Div {
+    const TARGET: f32 = 28.0;
+    const CORNER: f32 = 18.0;
+    const EDGE: f32 = 22.0;
+    const THICKNESS: f32 = 4.0;
+    let ink = color(scheme.on_media_scrim);
+    let thickness = theme::ui_rem(THICKNESS);
+    let target = div().absolute().size(theme::ui_rem(TARGET));
+    let corner = div()
+        .absolute()
+        .size(theme::ui_rem(CORNER))
+        .border_color(ink);
+    let edge = div().absolute().bg(ink);
+    let middle = theme::ui_rem(-TARGET / 2.0);
+    let inset = theme::ui_rem((TARGET - EDGE) / 2.0);
+    let across = |edge: gpui::Div| edge.left(inset).w(theme::ui_rem(EDGE)).h(thickness);
+    let down = |edge: gpui::Div| edge.top(inset).h(theme::ui_rem(EDGE)).w(thickness);
+    match handle {
+        DragHandle::Move => target,
+        DragHandle::NorthWest => target.left_0().top_0().child(
+            corner
+                .left_0()
+                .top_0()
+                .border_l(thickness)
+                .border_t(thickness),
+        ),
+        DragHandle::NorthEast => target.right_0().top_0().child(
+            corner
+                .right_0()
+                .top_0()
+                .border_r(thickness)
+                .border_t(thickness),
+        ),
+        DragHandle::SouthWest => target.left_0().bottom_0().child(
+            corner
+                .left_0()
+                .bottom_0()
+                .border_l(thickness)
+                .border_b(thickness),
+        ),
+        DragHandle::SouthEast => target.right_0().bottom_0().child(
+            corner
+                .right_0()
+                .bottom_0()
+                .border_r(thickness)
+                .border_b(thickness),
+        ),
+        DragHandle::North => target
+            .top_0()
+            .left(relative(0.5))
+            .ml(middle)
+            .child(across(edge.top_0())),
+        DragHandle::South => target
+            .bottom_0()
+            .left(relative(0.5))
+            .ml(middle)
+            .child(across(edge.bottom_0())),
+        DragHandle::West => target
+            .left_0()
+            .top(relative(0.5))
+            .mt(middle)
+            .child(down(edge.left_0())),
+        DragHandle::East => target
+            .right_0()
+            .top(relative(0.5))
+            .mt(middle)
+            .child(down(edge.right_0())),
+    }
+}
+
+/// The crop rectangle itself. Dragging inside it moves the crop.
+fn crop_frame(
     left: f32,
     top: f32,
     width: f32,
     height: f32,
-    palette: &'static theme::ThemePalette,
+    scheme: &ColorScheme,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
-    let outline = div()
+    let frame = div()
         .id("preview-crop-move-handle")
         .absolute()
         .left(relative(left.clamp(0.0, 1.0)))
         .top(relative(top.clamp(0.0, 1.0)))
         .w(relative(width.clamp(0.0, 1.0)))
         .h(relative(height.clamp(0.0, 1.0)))
-        .border_1()
-        .border_color(preview_selection_line_color())
-        .cursor_grab()
-        .on_drag(
-            PreviewCropDrag {
-                handle: DragHandle::Move,
-            },
-            |_drag, _position, _window, cx| cx.new(|_| PreviewTimelineDragPreview),
+        .cursor_move()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .border_1()
+                .border_color(color(scheme.on_media_scrim)),
         );
-
-    apply_accessible_button(outline, crop_handle_label(DragHandle::Move), true, palette)
-        .aria_description(crop_keyboard_description())
-        .on_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, window, cx| {
-            let key = event.keystroke.key.as_str();
-            let changed = match key {
-                "enter" => {
-                    let changed = root.apply_selected_crop();
-                    root.focus_registered_control("preview-tool-crop", window, cx);
-                    changed
-                }
-                "escape" => {
-                    let changed = root.toggle_selected_crop_mode();
-                    root.focus_registered_control("preview-tool-crop", window, cx);
-                    changed
-                }
-                "delete" | "backspace" => root.reset_preview_crop_selection(),
-                _ => root.adjust_preview_crop_from_keyboard_with_step(
-                    DragHandle::Move,
-                    key,
-                    event.keystroke.modifiers.shift,
-                ),
-            };
-            if changed {
-                cx.notify();
-            }
-            if crop_keyboard_key_is_handled(DragHandle::Move, key)
-                || matches!(key, "enter" | "escape" | "delete" | "backspace")
-            {
-                cx.stop_propagation();
-            }
-        }))
+    crop_control(frame, DragHandle::Move, scheme, cx)
 }
 
-pub(in crate::app) fn crop_vertical_guide_line(left: f32, top: f32, height: f32) -> gpui::Div {
-    div()
-        .absolute()
-        .left(relative(left.clamp(0.0, 1.0)))
-        .top(relative(top.clamp(0.0, 1.0)))
-        .w(px(1.0))
-        .h(relative(height.clamp(0.0, 1.0)))
-        .bg(preview_selection_line_color())
-}
-
-pub(in crate::app) fn crop_horizontal_guide_line(left: f32, top: f32, width: f32) -> gpui::Div {
-    div()
-        .absolute()
-        .left(relative(left.clamp(0.0, 1.0)))
-        .top(relative(top.clamp(0.0, 1.0)))
-        .w(relative(width.clamp(0.0, 1.0)))
-        .h(px(1.0))
-        .bg(preview_selection_line_color())
-}
-
-pub(in crate::app) fn preview_crop_handle(
+fn preview_crop_handle(
     handle: DragHandle,
-    x: f32,
-    y: f32,
-    palette: &'static theme::ThemePalette,
+    scheme: &ColorScheme,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
-    let handle_element = crop_handle_cursor(
-        div()
-            .id(format!("preview-crop-handle-{}", crop_handle_id(handle)))
-            .absolute()
-            .left(relative(x.clamp(0.0, 1.0)))
-            .top(relative(y.clamp(0.0, 1.0)))
-            .ml(theme::ui_rem(-(CROP_HANDLE_SIZE / 2.0)))
-            .mt(theme::ui_rem(-(CROP_HANDLE_SIZE / 2.0)))
-            .w(theme::ui_rem(CROP_HANDLE_SIZE))
-            .h(theme::ui_rem(CROP_HANDLE_SIZE))
-            .rounded_full()
-            .border_1()
-            // Media overlay: the handle outline contrasts with arbitrary source pixels.
-            .border_color(hsla(0.0, 0.0, 0.0, 0.45))
-            .bg(color(preview_handle_color(palette)))
-            .shadow(card_surface_shadows(palette)),
+    let grip = crop_handle_cursor(
+        frame_grip(handle, scheme).id(format!("preview-crop-handle-{}", crop_handle_id(handle))),
         handle,
-    )
-    .on_drag(
+    );
+    crop_control(grip, handle, scheme, cx)
+}
+
+/// Dragging, keys and accessibility shared by the crop frame and its grips.
+fn crop_control(
+    element: gpui::Stateful<gpui::Div>,
+    handle: DragHandle,
+    scheme: &ColorScheme,
+    cx: &Context<ScissorsRoot>,
+) -> gpui::Stateful<gpui::Div> {
+    let element = element.on_drag(
         PreviewCropDrag { handle },
         |_drag, _position, _window, cx| cx.new(|_| PreviewTimelineDragPreview),
     );
-
-    apply_accessible_button(handle_element, crop_handle_label(handle), true, palette)
+    apply_accessible_button(element, crop_handle_label(handle), true, scheme)
         .aria_description(crop_keyboard_description())
         .on_key_down(
             cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
@@ -338,275 +331,4 @@ fn crop_keyboard_key_is_handled(handle: DragHandle, key: &str) -> bool {
 
 const fn crop_keyboard_description() -> &'static str {
     "Use arrow keys to adjust the crop. Hold Shift for a larger step. Press Enter to apply, Escape to exit, or Delete to reset."
-}
-
-pub(in crate::app) fn preview_crop_aspect_bar(
-    state: &PreviewShellState,
-    focuses: PreviewEditToolbarFocus<'_>,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let palette = state.palette;
-    let first_focus = focuses.first.clone();
-    let last_focus = focuses.last.clone();
-    let bar = div()
-        .id("preview-crop-toolbar")
-        .track_focus(focuses.panel)
-        .tab_stop(false)
-        .flex()
-        .items_center()
-        .gap_2()
-        .rounded(theme::ui_rem(theme::RADIUS_MD))
-        .bg(color(palette.surface_elevated))
-        .p(theme::ui_rem(4.0))
-        .shadow(card_surface_shadows(palette))
-        .on_key_down(
-            cx.listener(move |_root, event: &gpui::KeyDownEvent, window, cx| {
-                handle_modal_tab_navigation(event, &first_focus, &last_focus, window, cx);
-            }),
-        );
-
-    let bar = bar.children(crop_aspect_buttons(state, focuses.first, window, cx));
-
-    let bar = bar
-        .child(preview_toolbar_vertical_separator(palette))
-        .child(
-            compact_text_button(
-                "Detect bars",
-                false,
-                state.crop.can_detect_bars,
-                palette,
-                window,
-                cx,
-            )
-            .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                if root.detect_preview_crop_bars(cx) {
-                    cx.notify();
-                }
-            })),
-        )
-        .child(
-            compact_text_button("Reset", false, true, palette, window, cx).on_click(cx.listener(
-                |root, _: &ClickEvent, _window, cx| {
-                    if root.reset_preview_crop_selection() {
-                        cx.notify();
-                    }
-                },
-            )),
-        )
-        .child(
-            compact_text_button_variant_inner(
-                "Apply",
-                ButtonVariant::Default,
-                false,
-                state.crop.has_crop_dimensions,
-                Some(focuses.last),
-                palette,
-                window,
-                cx,
-            )
-            .on_click(cx.listener(|root, _: &ClickEvent, window, cx| {
-                if root.apply_selected_crop() {
-                    root.focus_registered_control("preview-tool-crop", window, cx);
-                    cx.notify();
-                }
-            })),
-        );
-
-    let status = state
-        .crop
-        .status
-        .clone()
-        .map(|status| crop_status_pill(status, palette, cx));
-
-    div()
-        .absolute()
-        .bottom(theme::ui_rem(16.0))
-        .left_0()
-        .right_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .gap(theme::ui_rem(spacing::SPACE_2))
-        .children(status)
-        .child(bar)
-}
-
-fn crop_aspect_buttons(
-    state: &PreviewShellState,
-    first_focus: &FocusHandle,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> Vec<gpui::Stateful<gpui::Div>> {
-    let palette = state.palette;
-    ASPECT_OPTIONS
-        .into_iter()
-        .map(|option| {
-            let id = option.id;
-            let selected = state.crop.crop_aspect == id;
-            let button = if id == "free" {
-                compact_text_button_with_focus(
-                    option.display,
-                    selected,
-                    true,
-                    first_focus,
-                    palette,
-                    window,
-                    cx,
-                )
-            } else {
-                compact_text_button(option.display, selected, true, palette, window, cx)
-            };
-            button.on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-                if root.select_preview_crop_aspect(id) {
-                    cx.notify();
-                }
-            }))
-        })
-        .collect()
-}
-
-/// Shows black-bar detection progress or the crop's output size above the crop toolbar.
-fn crop_status_pill(
-    status: String,
-    palette: &theme::ThemePalette,
-    cx: &Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let scheme = crate::app::m3::scheme(
-        if palette.is_light() {
-            ColorTheme::Light
-        } else {
-            ColorTheme::Dark
-        },
-        cx,
-    );
-    crate::app::m3::m3_surface(scheme.surface_container_high, shape::CORNER_FULL)
-        .id("preview-crop-status")
-        .px(theme::ui_rem(spacing::SPACE_3))
-        .py(theme::ui_rem(spacing::SPACE_1))
-        .m3_type(typography::LABEL_MEDIUM)
-        .text_color(color(scheme.on_surface))
-        .whitespace_nowrap()
-        .child(status)
-}
-
-pub(in crate::app) fn compact_text_button(
-    label: &'static str,
-    selected: bool,
-    enabled: bool,
-    palette: &'static theme::ThemePalette,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let variant = if selected {
-        ButtonVariant::Default
-    } else {
-        ButtonVariant::Ghost
-    };
-
-    compact_text_button_variant(label, variant, selected, enabled, palette, window, cx)
-}
-
-pub(in crate::app) fn compact_text_button_with_focus(
-    label: &'static str,
-    selected: bool,
-    enabled: bool,
-    focus: &FocusHandle,
-    palette: &'static theme::ThemePalette,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let variant = if selected {
-        ButtonVariant::Default
-    } else {
-        ButtonVariant::Ghost
-    };
-
-    compact_text_button_variant_inner(
-        label,
-        variant,
-        selected,
-        enabled,
-        Some(focus),
-        palette,
-        window,
-        cx,
-    )
-}
-
-pub(in crate::app) fn compact_text_button_variant(
-    label: &'static str,
-    variant: ButtonVariant,
-    selected: bool,
-    enabled: bool,
-    palette: &'static theme::ThemePalette,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    compact_text_button_variant_inner(label, variant, selected, enabled, None, palette, window, cx)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "The compact button primitive keeps its state, optional focus, palette, and render context explicit."
-)]
-fn compact_text_button_variant_inner(
-    label: &'static str,
-    variant: ButtonVariant,
-    selected: bool,
-    enabled: bool,
-    focus: Option<&FocusHandle>,
-    palette: &'static theme::ThemePalette,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let colors = button_colors(variant, selected, enabled, palette);
-    let id = format!("preview-crop-action-{}", label.to_ascii_lowercase());
-    let animated = animated_button_colors(id.clone(), colors, window, cx);
-    let background = animated.background;
-    let foreground = animated.foreground;
-    let motion = animated.motion;
-    let highlighted = selected || matches!(variant, ButtonVariant::Default);
-
-    let button = div()
-        .id(id)
-        .h(theme::ui_rem(PREVIEW_TIMELINE_CONTROL_HEIGHT))
-        .px(theme::ui_rem(10.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::ui_rem(theme::RADIUS_SM))
-        .bg(background)
-        .text_size(theme::ui_rem(theme::TEXT_UI_BASE_SIZE))
-        .font_weight(theme::TEXT_WEIGHT_MEDIUM)
-        .text_color(foreground)
-        .opacity(colors.opacity)
-        .when(highlighted, |this| {
-            this.shadow(button_highlight_shadows(palette))
-        })
-        .when(enabled, |this| {
-            this.hover(gpui::Styled::cursor_pointer)
-                .active(move |style| {
-                    style
-                        .bg(color(colors.active_background))
-                        .text_color(color(colors.hover_foreground))
-                })
-        })
-        .when(!enabled, gpui::Styled::cursor_not_allowed)
-        .child(theme::ui_text(label));
-
-    let button = apply_button_motion(button, motion, enabled);
-
-    if let Some(focus) = focus {
-        let button = apply_accessible_button_with_focus(button, label, enabled, focus, palette);
-        if selected {
-            button.aria_toggled(gpui::Toggled::True)
-        } else {
-            button
-        }
-    } else if selected {
-        apply_accessible_toggle_button(button, label, enabled, true, palette)
-    } else {
-        apply_accessible_button(button, label, enabled, palette)
-    }
 }

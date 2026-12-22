@@ -17,6 +17,10 @@ An imported video, audio file, or image that can be reused in the project.
 **Clip**:
 An independently editable instance of a source on the timeline, with its own position, trim, and properties.
 
+**Linked audio**:
+The sound a video clip plays itself. Cuts, trims, and speed changes keep it in sync with the picture. Unlinking moves it to its own clip on an audio track and mutes the video clip; linking puts it back.
+_Avoid_: Detached audio
+
 **Track**:
 A timeline lane containing a clip. Selecting a track selects that clip's properties.
 

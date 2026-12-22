@@ -1,21 +1,23 @@
 use super::{
-    App, ColorScheme, Elevation, Interaction, InteractiveElement, M3Colors, M3Text, PRESSED_CORNER,
-    Styled, Symbol, TypeStyle, Window, apply_accessible, color, div, m3_icon, surface_shadows,
-    theme,
+    App, ColorScheme, Interaction, InteractiveElement, M3Colors, M3Text, Styled, Symbol, TypeStyle,
+    Window, apply_accessible, color, div, m3_icon, theme,
 };
-use crate::material::{shape, state, typography};
+use crate::material::{shape, typography};
 use gpui::{
     FocusHandle, ParentElement, Role, SharedString, StatefulInteractiveElement,
     prelude::FluentBuilder,
 };
 
-/// M3 common button styles, highest to lowest emphasis.
+/// Button styles, highest to lowest emphasis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::app) enum ButtonVariant {
+    /// The one main action of a surface, on the accent.
     Filled,
+    /// The default: a neutral fill.
     Tonal,
-    Elevated,
-    Outlined,
+    /// A neutral fill with a danger label, for actions that throw work away.
+    Danger,
+    /// No fill at rest.
     Text,
 }
 
@@ -26,7 +28,7 @@ pub(in crate::app) enum ButtonSize {
     /// 40px, the default.
     #[default]
     Small,
-    /// 56px.
+    /// 48px.
     Medium,
 }
 
@@ -42,34 +44,32 @@ const fn button_metrics(size: ButtonSize) -> ButtonMetrics {
     match size {
         ButtonSize::ExtraSmall => ButtonMetrics {
             height: 32.0,
-            gap: 4.0,
-            icon: 20.0,
+            gap: 6.0,
+            icon: 18.0,
             type_style: typography::LABEL_LARGE,
         },
         ButtonSize::Small => ButtonMetrics {
             height: 40.0,
             gap: 8.0,
-            icon: 20.0,
+            icon: 18.0,
             type_style: typography::LABEL_LARGE,
         },
         ButtonSize::Medium => ButtonMetrics {
-            height: 56.0,
+            height: 48.0,
             gap: 8.0,
-            icon: 24.0,
-            type_style: typography::TITLE_MEDIUM,
+            icon: 20.0,
+            type_style: typography::LABEL_LARGE,
         },
     }
 }
 
-/// Left and right padding. A leading icon tightens the left side on small buttons.
-const fn button_padding(variant: ButtonVariant, size: ButtonSize, has_icon: bool) -> (f32, f32) {
-    match (size, variant, has_icon) {
-        (ButtonSize::ExtraSmall, _, _) | (ButtonSize::Small, ButtonVariant::Text, false) => {
-            (12.0, 12.0)
-        }
-        (ButtonSize::Medium, _, _) | (ButtonSize::Small, _, false) => (24.0, 24.0),
-        (ButtonSize::Small, ButtonVariant::Text, true) => (12.0, 16.0),
-        (ButtonSize::Small, _, true) => (16.0, 24.0),
+/// Side padding. The main action is wider so it carries more weight.
+const fn button_padding(variant: ButtonVariant, size: ButtonSize) -> f32 {
+    match (size, variant) {
+        (ButtonSize::ExtraSmall, _) => 10.0,
+        (ButtonSize::Small, ButtonVariant::Filled) => 16.0,
+        (ButtonSize::Small, _) => 12.0,
+        (ButtonSize::Medium, _) => 20.0,
     }
 }
 
@@ -78,43 +78,23 @@ pub(in crate::app) const fn button_colors(
     enabled: bool,
     scheme: &ColorScheme,
 ) -> M3Colors {
-    if !enabled {
-        let content = state::disabled_content(scheme.on_surface);
-        return match variant {
-            ButtonVariant::Text => M3Colors::new(scheme.transparent, content),
-            ButtonVariant::Outlined => M3Colors::new(scheme.transparent, content)
-                .outlined(state::disabled_container(scheme.on_surface)),
-            ButtonVariant::Filled | ButtonVariant::Tonal | ButtonVariant::Elevated => {
-                M3Colors::new(state::disabled_container(scheme.on_surface), content)
-            }
-        };
-    }
-
-    match variant {
-        ButtonVariant::Filled => M3Colors::new(scheme.primary, scheme.on_primary),
-        ButtonVariant::Tonal => {
-            M3Colors::new(scheme.secondary_container, scheme.on_secondary_container)
-        }
-        ButtonVariant::Elevated => M3Colors::new(scheme.surface_container_low, scheme.primary),
-        ButtonVariant::Outlined => {
-            M3Colors::new(scheme.transparent, scheme.primary).outlined(scheme.outline)
-        }
-        ButtonVariant::Text => M3Colors::new(scheme.transparent, scheme.primary),
-    }
-}
-
-/// Resting and hovered elevation. Filled and tonal buttons lift on hover.
-const fn button_elevation(variant: ButtonVariant, enabled: bool) -> (Elevation, Elevation) {
     match (variant, enabled) {
-        (ButtonVariant::Filled | ButtonVariant::Tonal, true) => {
-            (Elevation::Level0, Elevation::Level1)
+        (ButtonVariant::Text, false) => {
+            M3Colors::new(scheme.transparent, scheme.on_surface_variant)
         }
-        (ButtonVariant::Elevated, true) => (Elevation::Level1, Elevation::Level2),
-        _ => (Elevation::Level0, Elevation::Level0),
+        (_, false) => M3Colors::disabled(scheme),
+        (ButtonVariant::Filled, true) => M3Colors::accent(scheme),
+        (ButtonVariant::Tonal, true) => M3Colors::fill(scheme),
+        (ButtonVariant::Danger, true) => {
+            let mut colors = M3Colors::fill(scheme);
+            colors.content = scheme.error;
+            colors
+        }
+        (ButtonVariant::Text, true) => M3Colors::bare(scheme.on_surface, scheme),
     }
 }
 
-/// An M3 common button: a pill with a label and an optional leading icon.
+/// A button with a label and an optional leading or trailing icon.
 ///
 /// ```ignore
 /// m3::Button::new("export", "Export", m3::ButtonVariant::Filled)
@@ -128,8 +108,10 @@ pub(in crate::app) struct Button {
     variant: ButtonVariant,
     size: ButtonSize,
     icon: Option<Symbol>,
+    trailing_icon: Option<Symbol>,
     enabled: bool,
     selected: bool,
+    progress: Option<f32>,
     focus: Option<FocusHandle>,
 }
 
@@ -145,14 +127,22 @@ impl Button {
             variant,
             size: ButtonSize::default(),
             icon: None,
+            trailing_icon: None,
             enabled: true,
             selected: false,
+            progress: None,
             focus: None,
         }
     }
 
     pub(in crate::app) const fn icon(mut self, icon: Symbol) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// An icon after the label, such as the caret of a button that opens a menu.
+    pub(in crate::app) const fn trailing_icon(mut self, icon: Symbol) -> Self {
+        self.trailing_icon = Some(icon);
         self
     }
 
@@ -166,9 +156,15 @@ impl Button {
         self
     }
 
-    /// Toggle buttons square their corners while selected.
+    /// Selected buttons take the accent.
     pub(in crate::app) const fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Fills the button from the left while the work behind it runs, `0.0..=1.0`.
+    pub(in crate::app) const fn progress(mut self, progress: f32) -> Self {
+        self.progress = Some(progress);
         self
     }
 
@@ -189,26 +185,23 @@ impl Button {
             variant,
             size,
             icon,
+            trailing_icon,
             enabled,
             selected,
+            progress,
             focus,
         } = self;
-        let colors = button_colors(variant, enabled, scheme);
-        let metrics = button_metrics(size);
-        let (padding_left, padding_right) = button_padding(variant, size, icon.is_some());
-        let (rest_elevation, hover_elevation) = button_elevation(variant, enabled);
-        let corner = if selected {
-            if matches!(size, ButtonSize::Medium) {
-                shape::CORNER_LARGE
-            } else {
-                shape::CORNER_MEDIUM
-            }
+        let colors = if progress.is_some() {
+            M3Colors::new(scheme.progress_track, scheme.on_progress)
+        } else if selected && enabled {
+            M3Colors::accent(scheme)
         } else {
-            metrics.height / 2.0
+            button_colors(variant, enabled, scheme)
         };
+        let metrics = button_metrics(size);
+        let padding = button_padding(variant, size);
         let interaction = Interaction::new(&id, window, cx);
         let content = color(colors.content);
-        let hover_shadows = surface_shadows(hover_elevation, colors.outline, scheme);
         let pressed = colors.pressed();
 
         let button = div()
@@ -219,26 +212,34 @@ impl Button {
             .justify_center()
             .gap(theme::ui_rem(metrics.gap))
             .h(theme::ui_rem(metrics.height))
-            .pl(theme::ui_rem(padding_left))
-            .pr(theme::ui_rem(padding_right))
-            .rounded(theme::ui_rem(corner))
+            .px(theme::ui_rem(padding))
+            .rounded(theme::ui_rem(shape::CORNER_SMALL))
             .bg(interaction.container(colors, enabled))
-            .shadow(surface_shadows(rest_elevation, colors.outline, scheme))
             .text_color(content)
             .m3_type(metrics.type_style)
             .whitespace_nowrap()
+            .when_some(progress, |this, progress| {
+                this.relative().overflow_hidden().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(gpui::relative(progress.clamp(0.0, 1.0)))
+                        .bg(color(scheme.progress)),
+                )
+            })
             .when_some(icon, |this, icon| {
                 this.child(m3_icon(icon, false, metrics.icon, content))
             })
-            .child(label.clone())
+            // Positioned, so it paints over the progress fill.
+            .child(div().relative().child(label.clone()))
+            .when_some(trailing_icon, |this, icon| {
+                this.child(m3_icon(icon, false, 16.0, content))
+            })
             .when(enabled, |this| {
                 this.cursor_pointer()
-                    .hover(move |style| style.shadow(hover_shadows))
-                    .active(move |style| {
-                        style
-                            .bg(color(pressed))
-                            .rounded(theme::ui_rem(PRESSED_CORNER))
-                    })
+                    .active(move |style| style.bg(color(pressed)))
             });
 
         let button = interaction.apply(button, enabled);
@@ -255,80 +256,42 @@ mod tests {
     #[test]
     fn variants_map_to_their_container_roles() {
         let scheme = material::scheme(ColorTheme::Light);
-        let cases = [
+        for (variant, container, content) in [
             (ButtonVariant::Filled, scheme.primary, scheme.on_primary),
             (
                 ButtonVariant::Tonal,
-                scheme.secondary_container,
-                scheme.on_secondary_container,
+                scheme.surface_container,
+                scheme.on_surface,
             ),
             (
-                ButtonVariant::Elevated,
-                scheme.surface_container_low,
-                scheme.primary,
+                ButtonVariant::Danger,
+                scheme.surface_container,
+                scheme.error,
             ),
-            (ButtonVariant::Outlined, scheme.transparent, scheme.primary),
-            (ButtonVariant::Text, scheme.transparent, scheme.primary),
-        ];
-        for (variant, container, content) in cases {
+            (ButtonVariant::Text, scheme.transparent, scheme.on_surface),
+        ] {
             let colors = button_colors(variant, true, scheme);
             assert_eq!(colors.container, container, "{variant:?}");
             assert_eq!(colors.content, content, "{variant:?}");
+            assert_eq!(colors.outline, None, "{variant:?}");
         }
-        assert_eq!(
-            button_colors(ButtonVariant::Outlined, true, scheme).outline,
-            Some(scheme.outline)
-        );
     }
 
     #[test]
-    fn disabled_buttons_use_on_surface_opacities() {
+    fn disabled_buttons_keep_their_fill_and_mute_the_label() {
         let scheme = material::scheme(ColorTheme::Dark);
         let filled = button_colors(ButtonVariant::Filled, false, scheme);
-        assert_eq!(filled.container, scheme.on_surface.with_alpha(0.12));
-        assert_eq!(filled.content, scheme.on_surface.with_alpha(0.38));
-
+        assert_eq!(filled, M3Colors::disabled(scheme));
         let text = button_colors(ButtonVariant::Text, false, scheme);
         assert_eq!(text.container, scheme.transparent);
+        assert_eq!(text.content, scheme.on_surface_variant);
     }
 
     #[test]
-    fn leading_icon_tightens_left_padding_on_small_buttons() {
-        assert_eq!(
-            button_padding(ButtonVariant::Filled, ButtonSize::Small, false),
-            (24.0, 24.0)
-        );
-        assert_eq!(
-            button_padding(ButtonVariant::Filled, ButtonSize::Small, true),
-            (16.0, 24.0)
-        );
-        assert_eq!(
-            button_padding(ButtonVariant::Text, ButtonSize::Small, true),
-            (12.0, 16.0)
-        );
-        assert_eq!(
-            button_padding(ButtonVariant::Tonal, ButtonSize::ExtraSmall, true),
-            (12.0, 12.0)
-        );
-    }
-
-    #[test]
-    fn only_filled_tonal_and_elevated_buttons_cast_shadows() {
-        assert_eq!(
-            button_elevation(ButtonVariant::Elevated, true),
-            (Elevation::Level1, Elevation::Level2)
-        );
-        assert_eq!(
-            button_elevation(ButtonVariant::Filled, true),
-            (Elevation::Level0, Elevation::Level1)
-        );
-        assert_eq!(
-            button_elevation(ButtonVariant::Outlined, true),
-            (Elevation::Level0, Elevation::Level0)
-        );
-        assert_eq!(
-            button_elevation(ButtonVariant::Filled, false),
-            (Elevation::Level0, Elevation::Level0)
+    fn the_main_action_is_wider_than_other_buttons() {
+        assert!(
+            button_padding(ButtonVariant::Filled, ButtonSize::Small)
+                > button_padding(ButtonVariant::Tonal, ButtonSize::Small)
         );
     }
 }

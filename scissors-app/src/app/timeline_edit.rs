@@ -9,6 +9,10 @@ use crate::conversion_runner::core_config_from_gpui;
 use scissors_core::types::TimelineSource;
 use std::{cell::Cell, rc::Rc};
 
+mod audio_link;
+
+pub(super) use audio_link::{AudioLink, UnlinkedAudio, audio_link};
+
 /// A gesture commits its first successful update immediately.
 ///
 /// Dropping/cancelling a drag keeps those updates, as the original pointer paths did. Interleaving
@@ -138,6 +142,10 @@ pub(super) enum TimelineEdit<'a> {
         id: &'a str,
         track: usize,
     },
+    /// Gives a video clip's sound its own clip.
+    UnlinkAudio(&'a str),
+    /// Makes an unlinked picture and sound one clip again.
+    LinkAudio(&'a str),
     AddTrack(TrackKind),
     RemoveTrack(usize),
     ToggleTrack(usize, TrackToggle),
@@ -312,6 +320,8 @@ impl TimelineEditor<'_> {
             } => self.roll_project_boundary(left, right, boundary, time),
             TimelineEdit::Speed { id, speed } => self.set_project_clip_speed(id, speed),
             TimelineEdit::MoveToTrack { id, track } => self.move_project_clip_to_track(id, track),
+            TimelineEdit::UnlinkAudio(id) => self.unlink_audio(id),
+            TimelineEdit::LinkAudio(id) => self.link_audio(id),
             TimelineEdit::AddTrack(kind) => self.add_project_track(kind),
             TimelineEdit::RemoveTrack(index) => self.remove_project_track(index),
             TimelineEdit::ToggleTrack(index, toggle) => self.toggle_project_track(index, toggle),
@@ -683,6 +693,7 @@ impl TimelineEditor<'_> {
                     kind,
                     track,
                     muted: false,
+                    unlinked: None,
                     speed: 1.0,
                 },
                 instance: file,

@@ -55,12 +55,12 @@ impl ColorSwatch {
         let interaction = Interaction::new(&self.id, window, cx);
         let swatch = div()
             .id(self.id)
-            .size(theme::ui_rem(48.0))
+            .size(theme::ui_rem(40.0))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_full()
+            .rounded(theme::ui_rem(crate::material::shape::CORNER_SMALL))
             .cursor_pointer()
             .border(theme::ui_rem(2.0))
             .border_color(color(if self.selected {
@@ -70,8 +70,8 @@ impl ColorSwatch {
             }))
             .child(
                 div()
-                    .size(theme::ui_rem(36.0))
-                    .rounded_full()
+                    .size(theme::ui_rem(30.0))
+                    .rounded(theme::ui_rem(crate::material::shape::CORNER_EXTRA_SMALL))
                     .flex()
                     .items_center()
                     .justify_center()

@@ -286,10 +286,10 @@ pub fn metadata_field_placeholder(
 )]
 pub fn default_presets() -> Vec<PresetDefinition> {
     vec![
-        PresetDefinition::built_in("balanced-mp4", "Balanced MP4", preset_config("mp4")),
+        PresetDefinition::built_in("balanced-mp4", "MP4, plays anywhere", preset_config("mp4")),
         PresetDefinition::built_in(
             "broadcast-m2t",
-            "M2T Broadcast (188-byte TS)",
+            "M2T transport stream",
             ConversionConfig {
                 container: "m2t".to_string(),
                 video_codec: "mpeg2video".to_string(),
@@ -304,7 +304,7 @@ pub fn default_presets() -> Vec<PresetDefinition> {
         ),
         PresetDefinition::built_in(
             "m2ts-h264",
-            "M2TS H.264 (192-byte)",
+            "M2TS for Blu-ray",
             ConversionConfig {
                 container: "m2ts".to_string(),
                 video_codec: "libx264".to_string(),
@@ -318,7 +318,7 @@ pub fn default_presets() -> Vec<PresetDefinition> {
         ),
         PresetDefinition::built_in(
             "archive-hq",
-            "Archive H.265",
+            "H.265 archive",
             ConversionConfig {
                 container: "mkv".to_string(),
                 video_codec: "libx265".to_string(),
@@ -334,7 +334,7 @@ pub fn default_presets() -> Vec<PresetDefinition> {
         ),
         PresetDefinition::built_in(
             "web-share",
-            "Web Share",
+            "WebM for the web",
             ConversionConfig {
                 container: "webm".to_string(),
                 video_codec: "vp9".to_string(),
@@ -350,37 +350,37 @@ pub fn default_presets() -> Vec<PresetDefinition> {
         ),
         PresetDefinition::built_in(
             "gif-web-small",
-            "GIF Web Small",
+            "GIF, small",
             gif_preset_config("custom", Some("640"), Some("360"), "12", 128, "sierra2_4a"),
         ),
         PresetDefinition::built_in(
             "gif-quality",
-            "GIF High Quality",
+            "GIF, high quality",
             gif_preset_config("720p", None, None, "15", 256, "floyd_steinberg"),
         ),
         PresetDefinition::built_in(
             "audio-only",
-            "Audio MP3",
+            "MP3 sound",
             audio_preset_config("mp3", "mp3", "128", "stereo"),
         ),
         PresetDefinition::built_in(
             "audio-flac",
-            "Audio FLAC (Lossless)",
+            "FLAC sound",
             audio_preset_config("flac", "flac", "0", "original"),
         ),
         PresetDefinition::built_in(
             "audio-alac",
-            "Audio ALAC (Apple)",
+            "ALAC sound",
             audio_preset_config("m4a", "alac", "0", "original"),
         ),
         PresetDefinition::built_in(
             "audio-wav",
-            "Audio WAV (Lossless)",
+            "WAV sound",
             audio_preset_config("wav", "pcm_s16le", "0", "original"),
         ),
         PresetDefinition::built_in(
             "social-tiktok",
-            "Social (TikTok/Reels)",
+            "TikTok and Reels",
             social_preset_config("6000", "custom", Some("1080"), Some("1920"), "30", "slow"),
         ),
         PresetDefinition::built_in(
@@ -395,12 +395,12 @@ pub fn default_presets() -> Vec<PresetDefinition> {
         ),
         PresetDefinition::built_in(
             "x-landscape",
-            "X (Landscape)",
+            "X",
             social_preset_config("2500", "720p", None, None, "30", "medium"),
         ),
         PresetDefinition::built_in(
             "x-portrait",
-            "X (Mobile/Portrait)",
+            "X, portrait",
             social_preset_config("2000", "custom", Some("720"), Some("1280"), "30", "medium"),
         ),
         PresetDefinition::built_in(

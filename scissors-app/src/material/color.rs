@@ -1,81 +1,224 @@
-//! Material 3 color: baseline tonal palettes (source color `#6750A4`) and the light and dark
-//! system color schemes built from them.
+//! Solid colors, exposed as Material 3 roles.
 //!
-//! Components read roles from [`ColorScheme`]. They never read the reference palettes directly.
-//! Every fill role has a paired `on_*` role for content drawn on top of it.
+//! The Solid design system defines about twenty values per theme ([`Solid`]). [`Solid::scheme`]
+//! maps them onto the M3 roles that components read from [`ColorScheme`], so components never
+//! see a Solid value directly. Every fill role has a paired `on_*` role for content drawn on it.
+//!
+//! | Solid | Role |
+//! | --- | --- |
+//! | ground | `surface`, `background`, `surface_container_lowest` |
+//! | panel | `surface_container_low` |
+//! | fill, fill-hover, fill-strong | `surface_container`, `_high`, `_highest` |
+//! | ink, muted | `on_surface`, `on_surface_variant` |
+//! | accent | `primary`, `secondary_container` (selected), `inverse_surface` (tooltips, toasts) |
+//! | focus | `secondary` |
+//! | signal | `tertiary` |
+//! | danger | `error` |
 
-use crate::appearance::ColorTheme;
+use crate::appearance::{AccentColor, ColorTheme};
 use crate::theme::RgbaToken;
 
-const fn rgb(red: u8, green: u8, blue: u8) -> RgbaToken {
+const fn rgb(value: u32) -> RgbaToken {
+    let [_, red, green, blue] = value.to_be_bytes();
     RgbaToken::from_rgb(red, green, blue)
 }
 
-/// Baseline reference palettes (`--md-ref-palette-*`). The tone number is the suffix.
-pub mod palette {
-    use super::{RgbaToken, rgb};
+const BLACK: RgbaToken = rgb(0x00_0000);
+const WHITE: RgbaToken = rgb(0xFF_FFFF);
 
-    pub const PRIMARY_10: RgbaToken = rgb(0x21, 0x00, 0x5D);
-    pub const PRIMARY_20: RgbaToken = rgb(0x38, 0x1E, 0x72);
-    pub const PRIMARY_30: RgbaToken = rgb(0x4F, 0x37, 0x8B);
-    pub const PRIMARY_40: RgbaToken = rgb(0x67, 0x50, 0xA4);
-    pub const PRIMARY_80: RgbaToken = rgb(0xD0, 0xBC, 0xFF);
-    pub const PRIMARY_90: RgbaToken = rgb(0xEA, 0xDD, 0xFF);
-    pub const PRIMARY_100: RgbaToken = rgb(0xFF, 0xFF, 0xFF);
-
-    pub const SECONDARY_10: RgbaToken = rgb(0x1D, 0x19, 0x2B);
-    pub const SECONDARY_20: RgbaToken = rgb(0x33, 0x2D, 0x41);
-    pub const SECONDARY_30: RgbaToken = rgb(0x4A, 0x44, 0x58);
-    pub const SECONDARY_40: RgbaToken = rgb(0x62, 0x5B, 0x71);
-    pub const SECONDARY_80: RgbaToken = rgb(0xCC, 0xC2, 0xDC);
-    pub const SECONDARY_90: RgbaToken = rgb(0xE8, 0xDE, 0xF8);
-    pub const SECONDARY_100: RgbaToken = rgb(0xFF, 0xFF, 0xFF);
-
-    pub const TERTIARY_10: RgbaToken = rgb(0x31, 0x11, 0x1D);
-    pub const TERTIARY_20: RgbaToken = rgb(0x49, 0x25, 0x32);
-    pub const TERTIARY_30: RgbaToken = rgb(0x63, 0x3B, 0x48);
-    pub const TERTIARY_40: RgbaToken = rgb(0x7D, 0x52, 0x60);
-    pub const TERTIARY_80: RgbaToken = rgb(0xEF, 0xB8, 0xC8);
-    pub const TERTIARY_90: RgbaToken = rgb(0xFF, 0xD8, 0xE4);
-    pub const TERTIARY_100: RgbaToken = rgb(0xFF, 0xFF, 0xFF);
-
-    pub const ERROR_20: RgbaToken = rgb(0x60, 0x14, 0x10);
-    pub const ERROR_30: RgbaToken = rgb(0x8C, 0x1D, 0x18);
-    pub const ERROR_40: RgbaToken = rgb(0xB3, 0x26, 0x1E);
-    pub const ERROR_80: RgbaToken = rgb(0xF2, 0xB8, 0xB5);
-    pub const ERROR_90: RgbaToken = rgb(0xF9, 0xDE, 0xDC);
-    pub const ERROR_100: RgbaToken = rgb(0xFF, 0xFF, 0xFF);
-
-    pub const NEUTRAL_0: RgbaToken = rgb(0x00, 0x00, 0x00);
-    pub const NEUTRAL_4: RgbaToken = rgb(0x0F, 0x0D, 0x13);
-    pub const NEUTRAL_6: RgbaToken = rgb(0x14, 0x12, 0x18);
-    pub const NEUTRAL_10: RgbaToken = rgb(0x1D, 0x1B, 0x20);
-    pub const NEUTRAL_12: RgbaToken = rgb(0x21, 0x1F, 0x26);
-    pub const NEUTRAL_17: RgbaToken = rgb(0x2B, 0x29, 0x30);
-    pub const NEUTRAL_20: RgbaToken = rgb(0x32, 0x2F, 0x35);
-    pub const NEUTRAL_22: RgbaToken = rgb(0x36, 0x34, 0x3B);
-    pub const NEUTRAL_24: RgbaToken = rgb(0x3B, 0x38, 0x3E);
-    pub const NEUTRAL_87: RgbaToken = rgb(0xDE, 0xD8, 0xE1);
-    pub const NEUTRAL_90: RgbaToken = rgb(0xE6, 0xE0, 0xE9);
-    pub const NEUTRAL_92: RgbaToken = rgb(0xEC, 0xE6, 0xF0);
-    pub const NEUTRAL_94: RgbaToken = rgb(0xF3, 0xED, 0xF7);
-    pub const NEUTRAL_95: RgbaToken = rgb(0xF5, 0xEF, 0xF7);
-    pub const NEUTRAL_96: RgbaToken = rgb(0xF7, 0xF2, 0xFA);
-    pub const NEUTRAL_98: RgbaToken = rgb(0xFE, 0xF7, 0xFF);
-    pub const NEUTRAL_100: RgbaToken = rgb(0xFF, 0xFF, 0xFF);
-
-    pub const NEUTRAL_VARIANT_30: RgbaToken = rgb(0x49, 0x45, 0x4F);
-    pub const NEUTRAL_VARIANT_50: RgbaToken = rgb(0x79, 0x74, 0x7E);
-    pub const NEUTRAL_VARIANT_60: RgbaToken = rgb(0x93, 0x8F, 0x99);
-    pub const NEUTRAL_VARIANT_80: RgbaToken = rgb(0xCA, 0xC4, 0xD0);
-    pub const NEUTRAL_VARIANT_90: RgbaToken = rgb(0xE7, 0xE0, 0xEC);
+/// The Solid values that change with the theme and accent.
+#[derive(Clone, Copy)]
+struct Solid {
+    ground: u32,
+    lane: u32,
+    panel: u32,
+    fill: u32,
+    fill_hover: u32,
+    fill_strong: u32,
+    muted: u32,
+    ink: u32,
+    accent: u32,
+    accent_hover: u32,
+    on_accent: u32,
+    wave: u32,
+    wave_quiet: u32,
+    signal: u32,
+    danger: u32,
+    focus: u32,
 }
+
+const NEUTRAL_DARK: Solid = Solid {
+    ground: 0x06_0606,
+    lane: 0x0F_0F0F,
+    panel: 0x11_1111,
+    fill: 0x1C_1C1C,
+    fill_hover: 0x28_2828,
+    fill_strong: 0x38_3838,
+    muted: 0xA6_A6A6,
+    ink: 0xF4_F4F4,
+    accent: 0xFF_FFFF,
+    accent_hover: 0xD6_D6D6,
+    on_accent: 0x0C_0C0C,
+    wave: 0xB4_B4B4,
+    wave_quiet: 0x62_6262,
+    signal: 0xB4_B4B4,
+    danger: 0xFF_9D92,
+    focus: 0xFF_FFFF,
+};
+
+const NEUTRAL_LIGHT: Solid = Solid {
+    ground: 0xFF_FFFF,
+    lane: 0xF2_F2F2,
+    panel: 0xF5_F5F5,
+    fill: 0xE7_E7E7,
+    fill_hover: 0xD9_D9D9,
+    fill_strong: 0xC8_C8C8,
+    muted: 0x56_5656,
+    ink: 0x14_1414,
+    accent: 0x14_1414,
+    accent_hover: 0x3C_3C3C,
+    on_accent: 0xFF_FFFF,
+    wave: 0x6E_6E6E,
+    wave_quiet: 0xB4_B4B4,
+    signal: 0x6E_6E6E,
+    danger: 0xB3_261E,
+    focus: 0x14_1414,
+};
+
+const BLUE_DARK: Solid = Solid {
+    ground: 0x15_191E,
+    lane: 0x1D_2229,
+    panel: 0x1E_232A,
+    fill: 0x29_2F38,
+    fill_hover: 0x35_3D48,
+    fill_strong: 0x3F_4A58,
+    muted: 0xA9_B0B9,
+    ink: 0xF1_F3F5,
+    accent: 0x8B_BEFF,
+    accent_hover: 0x6A_A7F4,
+    on_accent: 0x10_171F,
+    wave: 0xC6_AD8B,
+    wave_quiet: 0x78_664C,
+    signal: 0xDD_AE6C,
+    danger: 0xFF_9D92,
+    focus: 0xFF_FFFF,
+};
+
+const PURPLE_DARK: Solid = Solid {
+    ground: 0x1A_181E,
+    lane: 0x23_2028,
+    panel: 0x24_2129,
+    fill: 0x30_2D37,
+    fill_hover: 0x3E_3A47,
+    fill_strong: 0x4B_4556,
+    muted: 0xB0_ADB8,
+    ink: 0xF3_F2F5,
+    accent: 0xC7_A8FE,
+    accent_hover: 0xB1_91EA,
+    on_accent: 0x17_141E,
+    wave: 0xAC_B790,
+    wave_quiet: 0x65_6D50,
+    signal: 0xAF_C177,
+    danger: 0xFF_9D92,
+    focus: 0xFF_FFFF,
+};
+
+const TEAL_DARK: Solid = Solid {
+    ground: 0x13_1B1A,
+    lane: 0x1A_2423,
+    panel: 0x1B_2524,
+    fill: 0x24_3231,
+    fill_hover: 0x30_413F,
+    fill_strong: 0x37_4E4C,
+    muted: 0xA4_B3B1,
+    ink: 0xF0_F4F3,
+    accent: 0x43_D3CC,
+    accent_hover: 0x1D_BCB5,
+    on_accent: 0x0B_1918,
+    wave: 0xD1_A3A9,
+    wave_quiet: 0x81_5E63,
+    signal: 0xEF_9CA9,
+    danger: 0xFF_9D92,
+    focus: 0xFF_FFFF,
+};
+
+const GREEN_DARK: Solid = Solid {
+    ground: 0x15_1A16,
+    lane: 0x1D_241E,
+    panel: 0x1E_251F,
+    fill: 0x28_312A,
+    fill_hover: 0x35_4037,
+    fill_strong: 0x3E_4D41,
+    muted: 0xA8_B2AA,
+    ink: 0xF1_F4F1,
+    accent: 0x6B_D586,
+    accent_hover: 0x53_BE70,
+    on_accent: 0x10_1911,
+    wave: 0xC6_A5C2,
+    wave_quiet: 0x78_6075,
+    signal: 0xDC_A0D6,
+    danger: 0xFF_9D92,
+    focus: 0xFF_FFFF,
+};
+
+const ORANGE_DARK: Solid = Solid {
+    ground: 0x1D_1813,
+    lane: 0x27_201B,
+    panel: 0x28_211C,
+    fill: 0x36_2D26,
+    fill_hover: 0x45_3A31,
+    fill_strong: 0x54_4539,
+    muted: 0xB7_ADA5,
+    ink: 0xF5_F2F0,
+    accent: 0xFA_A453,
+    accent_hover: 0xE2_8E3A,
+    on_accent: 0x1D_140D,
+    wave: 0x93_B6D2,
+    wave_quiet: 0x52_6C81,
+    signal: 0x7C_BFF2,
+    danger: 0xFD_7468,
+    focus: 0xFF_FFFF,
+};
+
+const PINK_DARK: Solid = Solid {
+    ground: 0x1D_1719,
+    lane: 0x27_1F22,
+    panel: 0x28_2023,
+    fill: 0x36_2B30,
+    fill_hover: 0x46_383E,
+    fill_strong: 0x55_434A,
+    muted: 0xB8_ABB0,
+    ink: 0xF5_F2F3,
+    accent: 0xFA_96C3,
+    accent_hover: 0xE2_81AD,
+    on_accent: 0x1D_1217,
+    wave: 0x8E_BDAD,
+    wave_quiet: 0x4E_7266,
+    signal: 0x6E_CCB0,
+    danger: 0xFD_7468,
+    focus: 0xFF_FFFF,
+};
 
 /// Resolved M3 system color roles (`--md-sys-color-*`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorScheme {
     /// Timeline hover cursor, distinct from the committed playhead.
     pub preview_axis: RgbaToken,
+    /// Background of an empty timeline lane and of recessed areas such as log output.
+    pub lane: RgbaToken,
+    /// Audio waveform of a clip with speech or picture sound.
+    pub wave: RgbaToken,
+    /// Audio waveform that should recede, such as music under speech.
+    pub wave_quiet: RgbaToken,
+    /// Fill, track and text of a progress bar that sits inside a button.
+    pub progress: RgbaToken,
+    pub progress_track: RgbaToken,
+    pub on_progress: RgbaToken,
+    /// Backing for labels and controls drawn over footage. The same in both themes.
+    pub media_scrim: RgbaToken,
+    pub on_media_scrim: RgbaToken,
+    /// `primary` under the pointer.
+    pub primary_hover: RgbaToken,
     color_theme: ColorTheme,
     pub primary: RgbaToken,
     pub on_primary: RgbaToken,
@@ -93,18 +236,6 @@ pub struct ColorScheme {
     pub on_error: RgbaToken,
     pub error_container: RgbaToken,
     pub on_error_container: RgbaToken,
-    pub primary_fixed: RgbaToken,
-    pub primary_fixed_dim: RgbaToken,
-    pub on_primary_fixed: RgbaToken,
-    pub on_primary_fixed_variant: RgbaToken,
-    pub secondary_fixed: RgbaToken,
-    pub secondary_fixed_dim: RgbaToken,
-    pub on_secondary_fixed: RgbaToken,
-    pub on_secondary_fixed_variant: RgbaToken,
-    pub tertiary_fixed: RgbaToken,
-    pub tertiary_fixed_dim: RgbaToken,
-    pub on_tertiary_fixed: RgbaToken,
-    pub on_tertiary_fixed_variant: RgbaToken,
     pub background: RgbaToken,
     pub on_background: RgbaToken,
     pub surface: RgbaToken,
@@ -144,119 +275,79 @@ impl ColorScheme {
     }
 }
 
-use palette as p;
+impl Solid {
+    const fn scheme(self, color_theme: ColorTheme) -> ColorScheme {
+        ColorScheme {
+            preview_axis: rgb(self.muted),
+            lane: rgb(self.lane),
+            wave: rgb(self.wave),
+            wave_quiet: rgb(self.wave_quiet),
+            progress: rgb(0x6E_6E6E),
+            progress_track: rgb(0x38_3838),
+            on_progress: WHITE,
+            media_scrim: rgb(0x0C_0D10).with_alpha(0.88),
+            on_media_scrim: WHITE,
+            primary_hover: rgb(self.accent_hover),
+            color_theme,
+            primary: rgb(self.accent),
+            on_primary: rgb(self.on_accent),
+            primary_container: rgb(self.fill_strong),
+            on_primary_container: rgb(self.ink),
+            secondary: rgb(self.focus),
+            on_secondary: rgb(self.on_accent),
+            secondary_container: rgb(self.accent),
+            on_secondary_container: rgb(self.on_accent),
+            tertiary: rgb(self.signal),
+            on_tertiary: rgb(self.on_accent),
+            tertiary_container: rgb(self.fill_strong),
+            on_tertiary_container: rgb(self.ink),
+            error: rgb(self.danger),
+            on_error: rgb(self.on_accent),
+            error_container: rgb(self.fill),
+            on_error_container: rgb(self.danger),
+            background: rgb(self.ground),
+            on_background: rgb(self.ink),
+            surface: rgb(self.ground),
+            surface_dim: rgb(self.ground),
+            surface_bright: rgb(self.panel),
+            surface_container_lowest: rgb(self.ground),
+            surface_container_low: rgb(self.panel),
+            surface_container: rgb(self.fill),
+            surface_container_high: rgb(self.fill_hover),
+            surface_container_highest: rgb(self.fill_strong),
+            on_surface: rgb(self.ink),
+            surface_variant: rgb(self.fill),
+            on_surface_variant: rgb(self.muted),
+            inverse_surface: rgb(self.accent),
+            inverse_on_surface: rgb(self.on_accent),
+            inverse_primary: rgb(self.on_accent),
+            outline: rgb(self.muted),
+            outline_variant: rgb(self.fill_strong),
+            surface_tint: rgb(self.accent),
+            shadow: BLACK.with_alpha(match color_theme {
+                ColorTheme::Dark => 0.30,
+                ColorTheme::Light => 0.18,
+            }),
+            scrim: BLACK,
+            transparent: BLACK.with_alpha(0.0),
+        }
+    }
+}
 
-pub static LIGHT: ColorScheme = ColorScheme {
-    preview_axis: rgb(0x82, 0x67, 0x00),
-    color_theme: ColorTheme::Light,
-    primary: p::PRIMARY_40,
-    on_primary: p::PRIMARY_100,
-    primary_container: p::PRIMARY_90,
-    on_primary_container: p::PRIMARY_30,
-    secondary: p::SECONDARY_40,
-    on_secondary: p::SECONDARY_100,
-    secondary_container: p::SECONDARY_90,
-    on_secondary_container: p::SECONDARY_30,
-    tertiary: p::TERTIARY_40,
-    on_tertiary: p::TERTIARY_100,
-    tertiary_container: p::TERTIARY_90,
-    on_tertiary_container: p::TERTIARY_30,
-    error: p::ERROR_40,
-    on_error: p::ERROR_100,
-    error_container: p::ERROR_90,
-    on_error_container: p::ERROR_30,
-    primary_fixed: p::PRIMARY_90,
-    primary_fixed_dim: p::PRIMARY_80,
-    on_primary_fixed: p::PRIMARY_10,
-    on_primary_fixed_variant: p::PRIMARY_30,
-    secondary_fixed: p::SECONDARY_90,
-    secondary_fixed_dim: p::SECONDARY_80,
-    on_secondary_fixed: p::SECONDARY_10,
-    on_secondary_fixed_variant: p::SECONDARY_30,
-    tertiary_fixed: p::TERTIARY_90,
-    tertiary_fixed_dim: p::TERTIARY_80,
-    on_tertiary_fixed: p::TERTIARY_10,
-    on_tertiary_fixed_variant: p::TERTIARY_30,
-    background: p::NEUTRAL_98,
-    on_background: p::NEUTRAL_10,
-    surface: p::NEUTRAL_98,
-    surface_dim: p::NEUTRAL_87,
-    surface_bright: p::NEUTRAL_98,
-    surface_container_lowest: p::NEUTRAL_100,
-    surface_container_low: p::NEUTRAL_96,
-    surface_container: p::NEUTRAL_94,
-    surface_container_high: p::NEUTRAL_92,
-    surface_container_highest: p::NEUTRAL_90,
-    on_surface: p::NEUTRAL_10,
-    surface_variant: p::NEUTRAL_VARIANT_90,
-    on_surface_variant: p::NEUTRAL_VARIANT_30,
-    inverse_surface: p::NEUTRAL_20,
-    inverse_on_surface: p::NEUTRAL_95,
-    inverse_primary: p::PRIMARY_80,
-    outline: p::NEUTRAL_VARIANT_50,
-    outline_variant: p::NEUTRAL_VARIANT_80,
-    surface_tint: p::PRIMARY_40,
-    shadow: p::NEUTRAL_0,
-    scrim: p::NEUTRAL_0,
-    transparent: p::NEUTRAL_0.with_alpha(0.0),
-};
+pub static LIGHT: ColorScheme = NEUTRAL_LIGHT.scheme(ColorTheme::Light);
+pub static DARK: ColorScheme = NEUTRAL_DARK.scheme(ColorTheme::Dark);
 
-pub static DARK: ColorScheme = ColorScheme {
-    preview_axis: rgb(0xF5, 0xD5, 0x47),
-    color_theme: ColorTheme::Dark,
-    primary: p::PRIMARY_80,
-    on_primary: p::PRIMARY_20,
-    primary_container: p::PRIMARY_30,
-    on_primary_container: p::PRIMARY_90,
-    secondary: p::SECONDARY_80,
-    on_secondary: p::SECONDARY_20,
-    secondary_container: p::SECONDARY_30,
-    on_secondary_container: p::SECONDARY_90,
-    tertiary: p::TERTIARY_80,
-    on_tertiary: p::TERTIARY_20,
-    tertiary_container: p::TERTIARY_30,
-    on_tertiary_container: p::TERTIARY_90,
-    error: p::ERROR_80,
-    on_error: p::ERROR_20,
-    error_container: p::ERROR_30,
-    on_error_container: p::ERROR_90,
-    primary_fixed: p::PRIMARY_90,
-    primary_fixed_dim: p::PRIMARY_80,
-    on_primary_fixed: p::PRIMARY_10,
-    on_primary_fixed_variant: p::PRIMARY_30,
-    secondary_fixed: p::SECONDARY_90,
-    secondary_fixed_dim: p::SECONDARY_80,
-    on_secondary_fixed: p::SECONDARY_10,
-    on_secondary_fixed_variant: p::SECONDARY_30,
-    tertiary_fixed: p::TERTIARY_90,
-    tertiary_fixed_dim: p::TERTIARY_80,
-    on_tertiary_fixed: p::TERTIARY_10,
-    on_tertiary_fixed_variant: p::TERTIARY_30,
-    background: p::NEUTRAL_6,
-    on_background: p::NEUTRAL_90,
-    surface: p::NEUTRAL_6,
-    surface_dim: p::NEUTRAL_6,
-    surface_bright: p::NEUTRAL_24,
-    surface_container_lowest: p::NEUTRAL_4,
-    surface_container_low: p::NEUTRAL_10,
-    surface_container: p::NEUTRAL_12,
-    surface_container_high: p::NEUTRAL_17,
-    surface_container_highest: p::NEUTRAL_22,
-    on_surface: p::NEUTRAL_90,
-    surface_variant: p::NEUTRAL_VARIANT_30,
-    on_surface_variant: p::NEUTRAL_VARIANT_80,
-    inverse_surface: p::NEUTRAL_90,
-    inverse_on_surface: p::NEUTRAL_20,
-    inverse_primary: p::PRIMARY_40,
-    outline: p::NEUTRAL_VARIANT_60,
-    outline_variant: p::NEUTRAL_VARIANT_30,
-    surface_tint: p::PRIMARY_80,
-    shadow: p::NEUTRAL_0,
-    scrim: p::NEUTRAL_0,
-    transparent: p::NEUTRAL_0.with_alpha(0.0),
-};
+/// Dark palettes for the accent presets after Neutral, in [`AccentColor::PRESETS`] order.
+const DARK_ACCENTS: [Solid; AccentColor::PRESETS.len() - 1] = [
+    PURPLE_DARK,
+    BLUE_DARK,
+    TEAL_DARK,
+    GREEN_DARK,
+    ORANGE_DARK,
+    PINK_DARK,
+];
 
-/// Returns the M3 color scheme for a user-selected theme.
+/// Returns the neutral color scheme for a user-selected theme.
 #[must_use]
 pub fn scheme(color_theme: ColorTheme) -> &'static ColorScheme {
     match color_theme {
@@ -267,35 +358,44 @@ pub fn scheme(color_theme: ColorTheme) -> &'static ColorScheme {
 
 /// Preset previews are immutable and generated once, rather than on every UI frame.
 #[must_use]
-pub fn accent_preset_schemes(theme: ColorTheme) -> &'static [ColorScheme; 6] {
-    use crate::appearance::AccentColor;
+pub fn accent_preset_schemes(
+    theme: ColorTheme,
+) -> &'static [ColorScheme; AccentColor::PRESETS.len()] {
     use std::sync::LazyLock;
-    static LIGHT_PRESETS: LazyLock<[ColorScheme; 6]> = LazyLock::new(|| {
-        AccentColor::PRESETS.map(|(_, accent)| scheme_from_accent(ColorTheme::Light, accent))
-    });
-    static DARK_PRESETS: LazyLock<[ColorScheme; 6]> = LazyLock::new(|| {
-        AccentColor::PRESETS.map(|(_, accent)| scheme_from_accent(ColorTheme::Dark, accent))
-    });
+    static LIGHT_PRESETS: LazyLock<[ColorScheme; AccentColor::PRESETS.len()]> =
+        LazyLock::new(|| {
+            AccentColor::PRESETS.map(|(_, accent)| scheme_from_accent(ColorTheme::Light, accent))
+        });
+    static DARK_PRESETS: LazyLock<[ColorScheme; AccentColor::PRESETS.len()]> =
+        LazyLock::new(|| {
+            AccentColor::PRESETS.map(|(_, accent)| scheme_from_accent(ColorTheme::Dark, accent))
+        });
     match theme {
         ColorTheme::Light => &LIGHT_PRESETS,
         ColorTheme::Dark => &DARK_PRESETS,
     }
 }
 
-/// Resolves a complete tonal-spot scheme from an opaque accent seed.
-/// The purple preset preserves Scissors' original baseline exactly.
+/// Resolves the scheme for an accent.
+///
+/// Presets use their designed dark palettes. Everything else, including presets in the light
+/// theme, keeps the neutral surfaces and takes a legible accent generated from the seed.
 #[must_use]
-pub fn scheme_from_accent(
-    color_theme: ColorTheme,
-    accent: crate::appearance::AccentColor,
-) -> ColorScheme {
+pub fn scheme_from_accent(color_theme: ColorTheme, accent: AccentColor) -> ColorScheme {
     use material_colors::{
         color::Rgb,
         hct::Hct,
         scheme::{Scheme, variant::SchemeTonalSpot},
     };
-    if accent == crate::appearance::AccentColor::PRESETS[0].1 {
-        return *scheme(color_theme);
+    match AccentColor::PRESETS
+        .iter()
+        .position(|(_, preset)| *preset == accent)
+    {
+        Some(0) => return *scheme(color_theme),
+        Some(index) if color_theme == ColorTheme::Dark => {
+            return DARK_ACCENTS[index - 1].scheme(color_theme);
+        }
+        _ => {}
     }
     let generated = Scheme::from(
         SchemeTonalSpot::new(
@@ -306,59 +406,20 @@ pub fn scheme_from_accent(
         .scheme,
     );
     let token = |value: Rgb| RgbaToken::from_rgb(value.red, value.green, value.blue);
+    let accent = token(generated.primary);
+    let on_accent = token(generated.on_primary);
+    let neutral = scheme(color_theme);
     ColorScheme {
-        preview_axis: scheme(color_theme).preview_axis,
-        color_theme,
-        primary: token(generated.primary),
-        on_primary: token(generated.on_primary),
-        primary_container: token(generated.primary_container),
-        on_primary_container: token(generated.on_primary_container),
-        secondary: token(generated.secondary),
-        on_secondary: token(generated.on_secondary),
-        secondary_container: token(generated.secondary_container),
-        on_secondary_container: token(generated.on_secondary_container),
-        tertiary: token(generated.tertiary),
-        on_tertiary: token(generated.on_tertiary),
-        tertiary_container: token(generated.tertiary_container),
-        on_tertiary_container: token(generated.on_tertiary_container),
-        error: token(generated.error),
-        on_error: token(generated.on_error),
-        error_container: token(generated.error_container),
-        on_error_container: token(generated.on_error_container),
-        primary_fixed: token(generated.primary_fixed),
-        primary_fixed_dim: token(generated.primary_fixed_dim),
-        on_primary_fixed: token(generated.on_primary_fixed),
-        on_primary_fixed_variant: token(generated.on_primary_fixed_variant),
-        secondary_fixed: token(generated.secondary_fixed),
-        secondary_fixed_dim: token(generated.secondary_fixed_dim),
-        on_secondary_fixed: token(generated.on_secondary_fixed),
-        on_secondary_fixed_variant: token(generated.on_secondary_fixed_variant),
-        tertiary_fixed: token(generated.tertiary_fixed),
-        tertiary_fixed_dim: token(generated.tertiary_fixed_dim),
-        on_tertiary_fixed: token(generated.on_tertiary_fixed),
-        on_tertiary_fixed_variant: token(generated.on_tertiary_fixed_variant),
-        background: token(generated.background),
-        on_background: token(generated.on_background),
-        surface: token(generated.surface),
-        surface_dim: token(generated.surface_dim),
-        surface_bright: token(generated.surface_bright),
-        surface_container_lowest: token(generated.surface_container_lowest),
-        surface_container_low: token(generated.surface_container_low),
-        surface_container: token(generated.surface_container),
-        surface_container_high: token(generated.surface_container_high),
-        surface_container_highest: token(generated.surface_container_highest),
-        on_surface: token(generated.on_surface),
-        surface_variant: token(generated.surface_variant),
-        on_surface_variant: token(generated.on_surface_variant),
-        inverse_surface: token(generated.inverse_surface),
-        inverse_on_surface: token(generated.inverse_on_surface),
-        inverse_primary: token(generated.inverse_primary),
-        outline: token(generated.outline),
-        outline_variant: token(generated.outline_variant),
-        surface_tint: token(generated.surface_tint),
-        shadow: token(generated.shadow),
-        scrim: token(generated.scrim),
-        transparent: scheme(color_theme).transparent,
+        primary: accent,
+        on_primary: on_accent,
+        primary_hover: super::state::state_layer(accent, on_accent, 0.16),
+        secondary_container: accent,
+        on_secondary_container: on_accent,
+        inverse_surface: accent,
+        inverse_on_surface: on_accent,
+        inverse_primary: on_accent,
+        surface_tint: accent,
+        ..*neutral
     }
 }
 
@@ -395,10 +456,9 @@ mod tests {
 
     #[test]
     fn custom_accents_keep_content_legible_in_both_themes() {
-        use crate::appearance::AccentColor;
         for hex in [
-            "#000000", "#FFFFFF", "#FF0000", "#00FF00", "#0000FF", "#00FFFF", "#FF00FF", "#FFFF00",
-            "#808080", "#006A60",
+            "#000000", "#FF0000", "#00FF00", "#0000FF", "#00FFFF", "#FF00FF", "#FFFF00", "#808080",
+            "#006A60",
         ] {
             for theme in ColorTheme::ALL {
                 let custom = scheme_from_accent(theme, AccentColor::from_hex(hex).unwrap());
@@ -425,13 +485,28 @@ mod tests {
     }
 
     #[test]
-    fn purple_accent_preserves_the_baseline() {
+    fn neutral_accent_preserves_the_baseline() {
         for theme in ColorTheme::ALL {
             assert_eq!(
-                scheme_from_accent(theme, crate::appearance::AccentColor::PRESETS[0].1),
+                scheme_from_accent(theme, AccentColor::PRESETS[0].1),
                 *scheme(theme)
             );
         }
+    }
+
+    #[test]
+    fn preset_accents_use_their_designed_dark_palettes() {
+        let blue = AccentColor::PRESETS
+            .iter()
+            .position(|(name, _)| *name == "Blue")
+            .unwrap();
+        let dark = accent_preset_schemes(ColorTheme::Dark)[blue];
+        assert_eq!(dark.surface, rgb(0x15_191E));
+        assert_eq!(dark.primary, rgb(0x8B_BEFF));
+        // Light has no designed accent palettes, so only the accent itself changes.
+        let light = accent_preset_schemes(ColorTheme::Light)[blue];
+        assert_eq!(light.surface, LIGHT.surface);
+        assert_ne!(light.primary, LIGHT.primary);
     }
 
     #[test]
@@ -445,20 +520,20 @@ mod tests {
 
     #[test]
     fn baseline_key_roles_match_the_design_system() {
-        assert_eq!(LIGHT.primary, RgbaToken::from_rgb(0x67, 0x50, 0xA4));
-        assert_eq!(LIGHT.surface, RgbaToken::from_rgb(0xFE, 0xF7, 0xFF));
-        assert_eq!(DARK.primary, RgbaToken::from_rgb(0xD0, 0xBC, 0xFF));
-        assert_eq!(DARK.surface, RgbaToken::from_rgb(0x14, 0x12, 0x18));
-        assert_eq!(
-            DARK.surface_container_highest,
-            RgbaToken::from_rgb(0x36, 0x34, 0x3B)
-        );
+        assert_eq!(LIGHT.primary, rgb(0x14_1414));
+        assert_eq!(LIGHT.surface, WHITE);
+        assert_eq!(DARK.primary, WHITE);
+        assert_eq!(DARK.surface, rgb(0x06_0606));
+        assert_eq!(DARK.surface_container_highest, rgb(0x38_3838));
     }
 
     #[test]
     fn content_roles_meet_wcag_aa_on_their_paired_containers() {
-        for color_theme in ColorTheme::ALL {
-            let s = scheme(color_theme);
+        for s in ColorTheme::ALL
+            .iter()
+            .flat_map(|theme| accent_preset_schemes(*theme))
+        {
+            let color_theme = s.color_theme();
             let pairs = [
                 ("on_primary", s.on_primary, s.primary),
                 (
@@ -488,7 +563,7 @@ mod tests {
                 (
                     "on_surface_variant",
                     s.on_surface_variant,
-                    s.surface_container_highest,
+                    s.surface_container_high,
                 ),
                 (
                     "inverse_on_surface",

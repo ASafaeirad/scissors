@@ -1,16 +1,27 @@
 //! The full-screen Clean up speech views: setup, scan progress and review.
-use super::review::{Fate, Kind, Show, THRESHOLD_LABELS, Token, clock, count, minutes, ruler};
+use super::review::{Fate, Kind, Show, THRESHOLD_LABELS, Token, clock, count};
 use super::*;
-use crate::material::{ColorScheme, Symbol, shape, spacing, state, typography};
+use crate::material::{ColorScheme, Symbol, shape, typography};
 use gpui::{AnyElement, Bounds, ElementId, MouseButton, MouseDownEvent, Pixels, SharedString};
-use m3::{
-    Button, ButtonSize, ButtonVariant, Chip, ChipKind, IconButton, IconButtonVariant, M3Text,
-    SegmentedButton, Switch,
-};
+use m3::{Button, ButtonVariant, Chip, M3Text, SegmentedButton, Switch};
 use std::{cell::Cell, ops::Range, rc::Rc};
+
+const PANEL_PADDING: f32 = 20.0;
+const SIDE_WIDTH: f32 = 400.0;
+const CLIP_ROW: f32 = 68.0;
+const CLIP_ROW_GAP: f32 = 6.0;
+const THUMBNAIL: (f32, f32) = (85.0, 48.0);
+const STRIP_HEIGHT: f32 = 64.0;
+/// Pictures of clips the scan skips.
+const SKIPPED_OPACITY: f32 = 0.25;
 
 struct Clip {
     id: String,
+    path: String,
+    image: bool,
+    /// The source's full length, and the parts of it this clip plays, in source seconds.
+    duration: f64,
+    ranges: Vec<(f64, f64)>,
     selected: bool,
     has_audio: bool,
     start: f64,
@@ -19,62 +30,120 @@ struct Clip {
 }
 
 impl Clip {
-    fn toggle(
+    /// Frames of the clip in time order, `height` unscaled pixels tall.
+    fn pictures(
+        &self,
+        height: f32,
+        scheme: &ColorScheme,
+        cx: &mut Context<ScissorsRoot>,
+    ) -> Option<AnyElement> {
+        let divider = color(scheme.media_scrim.with_alpha(0.5));
+        if self.image {
+            return Some(filmstrip::still(
+                std::path::Path::new(&self.path),
+                height,
+                divider,
+            ));
+        }
+        filmstrip::request(&self.path, self.duration, cx).map(|strip| {
+            filmstrip::element(strip, self.ranges.clone(), divider)
+                .top_0()
+                .bottom_0()
+                .into_any_element()
+        })
+    }
+
+    /// A row of the setup list. The whole row checks or unchecks the clip.
+    fn row(
         &self,
         index: usize,
-        in_strip: bool,
+        frame_rate: f64,
         scheme: &ColorScheme,
-        window: &mut Window,
         cx: &mut Context<ScissorsRoot>,
     ) -> gpui::Stateful<gpui::Div> {
         let id = self.id.clone();
-        let audio = if self.has_audio { "" } else { "No audio · " };
-        let details: SharedString =
-            format!("{}   {audio}{}", clock(self.start, true), self.name).into();
-        let target = if in_strip { "strip" } else { "clip" };
-        let label = if in_strip {
-            self.name.clone()
+        let starts = labels::format_timecode(self.start, frame_rate);
+        let note = if self.has_audio {
+            format!("Starts at {starts}")
         } else {
-            details.clone()
+            format!("Starts at {starts}. No sound, so only empty gaps are found")
         };
-        m3::Checkbox::new(format!("cleanup-{target}-{index}"), label, self.selected)
-            .build(scheme, window, cx)
-            .aria_label(details)
-            .debug_selector(move || format!("cleanup-{target}-{index}"))
-            .w_full()
-            .truncate()
+        let hover = scheme.surface_container_high;
+        let pictures = self.pictures(THUMBNAIL.1, scheme, cx);
+        let row = div()
+            .id(format!("cleanup-clip-{index}"))
+            .debug_selector(move || format!("cleanup-clip-{index}"))
+            .flex()
+            .items_center()
+            .gap(rem(14.0))
+            .h(rem(CLIP_ROW))
+            .px(rem(14.0))
+            .rounded(rem(shape::CORNER_SMALL))
+            .bg(color(scheme.surface_container))
+            .hover(move |row| row.bg(color(hover)))
+            .cursor_pointer()
+            .child(m3::checkbox_mark(self.selected, true, scheme))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .w(rem(THUMBNAIL.0))
+                    .h(rem(THUMBNAIL.1))
+                    .rounded(rem(shape::CORNER_EXTRA_SMALL))
+                    .overflow_hidden()
+                    .bg(color(scheme.surface_container_highest))
+                    .children(pictures),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .m3_type(typography::LABEL_LARGE)
+                            .child(self.name.clone()),
+                    )
+                    .child(m3::caption(note.clone(), scheme).truncate()),
+            )
+            .child(div().flex_none().child(length(self.end - self.start)))
             .on_click(cx.listener(move |root, _, _, cx| {
                 root.toggle_cleanup_clip(&id);
-                if in_strip {
-                    root.project
-                        .cleanup
-                        .clip_scroll
-                        .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
-                }
                 cx.notify();
-            }))
+            }));
+        m3::apply_accessible(
+            row,
+            gpui::Role::CheckBox,
+            format!("{}, {note}", self.name),
+            true,
+            None,
+            scheme,
+        )
+        .aria_toggled(gpui::Toggled::from(self.selected))
     }
 }
 
-/// The V1 layout shown in the header and along the bottom.
+/// The V1 layout listed during setup and drawn along the bottom.
 struct Track {
     clips: Rc<[Clip]>,
     selected: usize,
     selected_duration: f64,
     duration: f64,
+    frame_rate: f64,
 }
 
 impl Track {
-    fn subtitle(&self) -> String {
-        let length = clock(self.selected_duration, false);
-        if self.clips.len() == 1 && self.selected == 1 {
-            return format!("1 clip on V1 · {length}");
-        }
+    fn summary(&self) -> String {
         format!(
-            "{} of {} clips on V1 selected · {length}",
-            self.selected,
-            self.clips.len()
+            "{} of {} selected, {}",
+            count(self.selected),
+            count(self.clips.len()),
+            length(self.selected_duration)
         )
+    }
+
+    fn timecode(&self, time: f64) -> String {
+        labels::format_timecode(time, self.frame_rate)
     }
 
     /// Map progress through the selection back to a position on the full timeline.
@@ -91,12 +160,7 @@ impl Track {
     }
 
     fn fraction(&self, time: f64) -> f32 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "A layout fraction needs no more precision than f32."
-        )]
-        let fraction = (time / self.duration.max(0.001)).clamp(0.0, 1.0) as f32;
-        fraction
+        crate::numeric::f64_to_f32((time / self.duration.max(0.001)).clamp(0.0, 1.0))
     }
 }
 
@@ -104,81 +168,68 @@ const fn rem(value: f32) -> gpui::Rems {
     theme::ui_rem(value)
 }
 
-fn label(
-    style: crate::material::TypeStyle,
-    token: theme::RgbaToken,
-    text: impl Into<SharedString>,
-) -> gpui::Div {
-    div()
-        .m3_type(style)
-        .text_color(color(token))
-        .child(text.into())
-}
-
-/// A rounded panel on the screen's surface.
 fn panel(scheme: &ColorScheme) -> gpui::Div {
-    m3::m3_surface(scheme.surface_container_low, shape::CORNER_LARGE)
+    m3::panel(scheme)
         .flex()
         .flex_col()
         .min_h_0()
         .overflow_hidden()
+        .gap(rem(14.0))
+        .p(rem(PANEL_PADDING))
 }
 
-fn badge(
-    symbol: Symbol,
-    container: theme::RgbaToken,
-    content: theme::RgbaToken,
-    size: f32,
-) -> gpui::Div {
+fn heading(text: impl Into<SharedString>) -> gpui::Div {
     div()
-        .flex_none()
-        .size(rem(size))
-        .rounded(rem(if size > 36.0 {
-            shape::CORNER_MEDIUM
-        } else {
-            shape::CORNER_SMALL
-        }))
-        .bg(color(container))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(m3::m3_icon(
-            symbol,
-            false,
-            if size > 36.0 { 24.0 } else { 18.0 },
-            color(content),
-        ))
+        .min_w_0()
+        .truncate()
+        .m3_type(typography::TITLE_MEDIUM)
+        .child(text.into())
 }
 
-fn divider(scheme: &ColorScheme) -> gpui::Div {
-    div()
-        .h(px(1.0))
-        .w_full()
-        .flex_none()
-        .bg(color(scheme.outline_variant))
+/// What the scan's setup still needs before it can start.
+const fn setup_note(
+    selected: usize,
+    rules: &review::Rules,
+    has_words: bool,
+) -> Option<&'static str> {
+    if selected == 0 {
+        Some("Select a clip to scan")
+    } else if rules.pauses || (rules.fillers && has_words) {
+        None
+    } else if rules.fillers {
+        Some("Add a filler word, or turn on pauses")
+    } else {
+        Some("Turn on pauses or filler words")
+    }
 }
 
 impl ScissorsRoot {
     fn cleanup_layout(&self) -> Track {
         let primary = self.project.tracks.primary();
         let selection = &self.project.cleanup.selection;
-        let clips: Rc<[_]> = main_track(&self.project_timeline_clips(), primary)
+        let sources = self.project_timeline_clips();
+        let clips: Rc<[_]> = main_track(&sources, primary)
             .into_iter()
             .map(|clip| {
                 let start = Duration::from_millis(clip.offset).as_secs_f64();
+                let source = sources
+                    .iter()
+                    .find(|(placement, _)| placement.id == clip.id);
                 Clip {
                     selected: selection.as_ref().is_none_or(|ids| ids.contains(&clip.id)),
                     has_audio: clip.stream.is_some(),
+                    image: source.is_some_and(|(placement, _)| placement.kind == SourceKind::Image),
+                    duration: source.map_or(0.0, |(_, source)| {
+                        Duration::from_millis(source.duration_millis).as_secs_f64()
+                    }),
+                    ranges: source.map_or_else(Vec::new, |(_, source)| {
+                        scissors_core::clip_time::retained_ranges(source)
+                    }),
                     id: clip.id,
                     start,
                     end: start + Duration::from_millis(clip.length).as_secs_f64(),
-                    name: std::path::Path::new(&clip.path)
-                        .file_name()
-                        .map_or_else(
-                            || clip.path.clone(),
-                            |name| name.to_string_lossy().into_owned(),
-                        )
-                        .into(),
+                    name: clip_name(&clip.path).into(),
+                    path: clip.path,
                 }
             })
             .collect();
@@ -188,6 +239,7 @@ impl ScissorsRoot {
             selected_duration: selected.map(|clip| clip.end - clip.start).sum(),
             clips,
             duration: self.project_duration(),
+            frame_rate: self.project_frame_rate(),
         }
     }
 
@@ -202,35 +254,60 @@ impl ScissorsRoot {
             Stage::Setup | Stage::Paused(_) => self.cleanup_setup(&scheme, &track, window, cx),
             Stage::Scanning(progress) => {
                 let status = progress.lock().unwrap().clone();
-                self.cleanup_scanning(&scheme, &track, &status, window, cx)
+                self.cleanup_scanning(&scheme, &status, window, cx)
             }
-            Stage::Reviewing(_) if self.cleanup_stale() => changed(&scheme, window, cx),
-            Stage::Reviewing(_) => self.cleanup_review(&scheme, &track, window, cx),
+            Stage::Reviewing(_) if self.cleanup_stale() => changed(&scheme),
+            Stage::Reviewing(_) => self.cleanup_review(&scheme, window, cx),
         };
         div()
             .id("cleanup-screen")
             .size_full()
             .flex()
             .flex_col()
+            .gap(rem(14.0))
+            .p(rem(16.0))
             .overflow_hidden()
             .bg(color(scheme.surface))
             .text_color(color(scheme.on_surface))
             .m3_type(typography::BODY_MEDIUM)
             .child(self.cleanup_header(&scheme, &track, window, cx))
-            .children(
-                self.project
-                    .error
-                    .as_ref()
-                    .map(|message| notice_box(&scheme, Symbol::Warning, message.clone())),
-            )
             .child(body)
-            .child(self.cleanup_strip(&scheme, &track, window, cx))
+            .child(self.cleanup_strip(&scheme, &track, cx))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The header switches its actions for each stage."
-    )]
+    /// The muted line beside the title, and whether it reports a problem.
+    fn cleanup_note(&self, track: &Track) -> (String, bool) {
+        let cleanup = &self.project.cleanup;
+        if let Some(error) = &self.project.error {
+            return (error.clone(), true);
+        }
+        let note = match &cleanup.stage {
+            Stage::Setup | Stage::Paused(_) => {
+                let has_words = !model::phrases(&self.persian_fillers).is_empty();
+                cleanup
+                    .notice
+                    .or_else(|| setup_note(track.selected, &cleanup.rules, has_words))
+                    .unwrap_or_default()
+                    .to_owned()
+            }
+            Stage::Scanning(_) => String::new(),
+            Stage::Reviewing(_) if self.cleanup_stale() => String::new(),
+            Stage::Reviewing(review) => {
+                if review.session.count(&cleanup.rules, Fate::Remove) == 0 {
+                    "No cuts to apply".to_owned()
+                } else {
+                    let saved = review.session.saved(&cleanup.rules);
+                    format!(
+                        "Saves {}, V1 will be {} long",
+                        length(saved),
+                        track.timecode(track.duration - saved)
+                    )
+                }
+            }
+        };
+        (note, false)
+    }
+
     fn cleanup_header(
         &self,
         scheme: &ColorScheme,
@@ -238,302 +315,270 @@ impl ScissorsRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let cleanup = &self.project.cleanup;
-        let back = IconButton::new("cleanup-back", Symbol::ArrowBack, "Back to the editor")
+        let (note, failed) = self.cleanup_note(track);
+        let back = Button::new("cleanup-back", "Back to editor", ButtonVariant::Tonal)
             .build(scheme, window, cx)
             .debug_selector(|| "cleanup-back".into())
             .on_click(cx.listener(|root, _, _, cx| {
                 root.close_cleanup(false, cx);
                 cx.notify();
             }));
-        let cancel = |window: &mut Window, cx: &mut Context<Self>| {
-            Button::new(
-                "cleanup-cancel",
-                if matches!(cleanup.stage, Stage::Reviewing(_)) {
-                    "Discard review"
-                } else {
-                    "Cancel"
-                },
-                ButtonVariant::Text,
-            )
-            .build(scheme, window, cx)
-            .debug_selector(|| "cleanup-cancel".into())
-            .on_click(cx.listener(|root, _, _, cx| {
-                root.close_cleanup(true, cx);
-                cx.notify();
-            }))
-        };
-        let save = |window: &mut Window, cx: &mut Context<Self>| {
-            Button::new("cleanup-save", "Save project", ButtonVariant::Tonal)
-                .build(scheme, window, cx)
-                .debug_selector(|| "cleanup-save".into())
-                .on_click(cx.listener(|root, _, window, cx| {
-                    root.save_project(false, window, cx);
-                }))
-        };
-        let actions = div().flex().items_center().gap(rem(spacing::SPACE_2));
-        let actions = match &cleanup.stage {
-            Stage::Setup | Stage::Paused(_) => actions.child(cancel(window, cx)),
-            Stage::Scanning(progress) => {
-                let fraction = progress.lock().unwrap().overall();
-                actions
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(rem(spacing::SPACE_3))
-                            .child(label(
-                                typography::BODY_MEDIUM,
-                                scheme.on_surface,
-                                format!("Scanning, {:.0}%", (fraction * 100.0).floor()),
-                            ))
-                            .child(
-                                div().w(rem(160.0)).child(
-                                    m3::LinearProgress::new(
-                                        "cleanup-header-progress",
-                                        "Scan progress",
-                                        fraction,
-                                    )
-                                    .build(scheme),
-                                ),
-                            ),
-                    )
-                    .child(save(window, cx))
-            }
-            Stage::Reviewing(review) => {
-                let stale = self.cleanup_stale();
-                let cuts = review.session.count(&cleanup.rules, Fate::Remove);
-                actions
-                    .child(
-                        IconButton::new("cleanup-undo", Symbol::Undo, "Undo last decision")
-                            .enabled(review.session.can_undo() && !stale)
-                            .build(scheme, window, cx)
-                            .debug_selector(|| "cleanup-undo".into())
-                            .on_click(cx.listener(|root, _, _, cx| {
-                                root.undo_decision(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(cancel(window, cx))
-                    .child(save(window, cx))
-                    .child(
-                        Button::new(
-                            "cleanup-apply",
-                            if cuts == 1 {
-                                "Apply 1 cut".to_owned()
-                            } else {
-                                format!("Apply {} cuts", count(cuts))
-                            },
-                            ButtonVariant::Filled,
-                        )
-                        .icon(Symbol::ContentCut)
-                        .enabled(cuts > 0 && !stale && !self.is_processing)
-                        .build(scheme, window, cx)
-                        .debug_selector(|| "cleanup-apply".into())
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            root.apply_cleanup(cx);
-                            cx.notify();
-                        })),
-                    )
-            }
-        };
         div()
             .flex()
             .flex_none()
-            .flex_wrap()
             .items_center()
-            .gap(rem(spacing::SPACE_2))
-            .min_h(rem(64.0))
-            .pl(rem(spacing::SPACE_2))
-            .pr(rem(spacing::SPACE_4))
-            .py(rem(spacing::SPACE_2))
+            .gap(rem(6.0))
+            .when(cfg!(target_os = "macos"), |header| {
+                // The window's own close, minimize, and zoom buttons sit here.
+                header.pl(rem(
+                    crate::TITLEBAR_MACOS_NATIVE_TRAFFIC_LIGHT_PLACEHOLDER_WIDTH,
+                ))
+            })
             .child(back)
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(label(
-                        typography::TITLE_LARGE,
-                        scheme.on_surface,
-                        "Clean up speech",
+                    .flex_none()
+                    .items_center()
+                    .gap(rem(8.0))
+                    .ml(rem(10.0))
+                    .m3_type(typography::PROJECT_TITLE)
+                    .child(m3::m3_icon(
+                        Symbol::Sparkle,
+                        false,
+                        20.0,
+                        color(scheme.on_surface),
                     ))
-                    .child(label(
-                        typography::BODY_SMALL,
-                        scheme.on_surface_variant,
-                        track.subtitle(),
-                    )),
+                    .child("Clean up speech"),
             )
-            .child(div().flex_1())
-            .child(actions)
+            .child(
+                chrome::titlebar_drag_surface(cx)
+                    .flex_1()
+                    .min_w_0()
+                    .h(rem(40.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px(rem(10.0))
+                    .m3_type(typography::BODY_SMALL)
+                    .text_color(color(if failed {
+                        scheme.error
+                    } else {
+                        scheme.on_surface_variant
+                    }))
+                    .child(div().truncate().child(note)),
+            )
+            .children(self.cleanup_actions(scheme, track, window, cx))
     }
 
-    fn rule_header(
+    /// The header's buttons for the current stage, primary last.
+    fn cleanup_actions(
         &self,
         scheme: &ColorScheme,
-        pauses: bool,
-        detail: String,
+        track: &Track,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Stateful<gpui::Div>> {
+        let cleanup = &self.project.cleanup;
+        let rescan = |variant, window: &mut Window, cx: &mut Context<Self>| {
+            Button::new("cleanup-rescan", "Scan again", variant)
+                .build(scheme, window, cx)
+                .debug_selector(|| "cleanup-rescan".into())
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.stop_cleanup_preview(cx);
+                    root.project.cleanup.stage = Stage::Setup;
+                    cx.notify();
+                }))
+        };
+        match &cleanup.stage {
+            Stage::Setup | Stage::Paused(_) => {
+                let has_words = !model::phrases(&self.persian_fillers).is_empty()
+                    || model::is_phrase(cleanup.word_draft.trim());
+                let ready = setup_note(track.selected, &cleanup.rules, has_words).is_none();
+                let label = if self.resumable_scan().is_some() {
+                    "Resume scan"
+                } else {
+                    "Start scan"
+                };
+                vec![
+                    Button::new("cleanup-start", label, ButtonVariant::Filled)
+                        .enabled(ready && !self.is_processing)
+                        .build(scheme, window, cx)
+                        .px(rem(20.0))
+                        .debug_selector(|| "cleanup-start".into())
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.start_cleanup(cx);
+                            cx.notify();
+                        })),
+                ]
+            }
+            Stage::Scanning(_) => vec![
+                Button::new("cleanup-stop", "Stop scan", ButtonVariant::Tonal)
+                    .build(scheme, window, cx)
+                    .debug_selector(|| "cleanup-stop".into())
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.stop_scan();
+                        cx.notify();
+                    })),
+            ],
+            Stage::Reviewing(_) if self.cleanup_stale() => {
+                vec![rescan(ButtonVariant::Filled, window, cx)]
+            }
+            Stage::Reviewing(review) => {
+                let cuts = review.session.count(&cleanup.rules, Fate::Remove);
+                vec![
+                    rescan(ButtonVariant::Tonal, window, cx),
+                    Button::new("cleanup-hide", "Review on V1", ButtonVariant::Tonal)
+                        .build(scheme, window, cx)
+                        .debug_selector(|| "cleanup-hide".into())
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.project.cleanup.timeline_hidden = false;
+                            root.close_cleanup(false, cx);
+                            cx.notify();
+                        })),
+                    Button::new(
+                        "cleanup-apply",
+                        match cuts {
+                            0 => "Apply cuts".to_owned(),
+                            1 => "Apply 1 cut".to_owned(),
+                            _ => format!("Apply {} cuts", count(cuts)),
+                        },
+                        ButtonVariant::Filled,
+                    )
+                    .enabled(cuts > 0 && !self.is_processing)
+                    .build(scheme, window, cx)
+                    .px(rem(20.0))
+                    .debug_selector(|| "cleanup-apply".into())
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.apply_cleanup(cx);
+                        cx.notify();
+                    })),
+                ]
+            }
+        }
+    }
+
+    /// What counts as a pause. The review can also leave a little of each one.
+    fn pause_rules(
+        &self,
+        scheme: &ColorScheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let rules = &self.project.cleanup.rules;
-        let (symbol, container, content, title, checked) = if pauses {
-            (
-                Symbol::Pause,
-                scheme.secondary_container,
-                scheme.on_secondary_container,
-                "Pauses",
-                rules.pauses,
-            )
-        } else {
-            (
-                Symbol::ChatBubble,
-                scheme.tertiary_container,
-                scheme.on_tertiary_container,
-                "Filler words",
-                rules.fillers,
-            )
-        };
-        let id = if pauses {
-            "cleanup-pauses"
-        } else {
-            "cleanup-fillers"
-        };
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(rem(spacing::SPACE_3))
-            .child(badge(symbol, container, content, 32.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(label(typography::BODY_LARGE, scheme.on_surface, title))
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        detail,
-                    )),
-            )
-            .child(
-                Switch::new(id, title, checked)
-                    .build(scheme, window, cx)
-                    .debug_selector(move || id.into())
-                    .on_click(cx.listener(move |root, _, _, cx| {
-                        let rules = &mut root.project.cleanup.rules;
-                        if pauses {
-                            rules.pauses = !rules.pauses;
-                        } else {
-                            rules.fillers = !rules.fillers;
-                        }
-                        cx.notify();
-                    })),
-            )
+        let section = div().flex().flex_col().gap(rem(6.0)).child(rule_switch(
+            "cleanup-pauses",
+            "Pauses",
+            rules.pauses,
+            |rules| rules.pauses = !rules.pauses,
+            scheme,
+            window,
+            cx,
+        ));
+        if !rules.pauses {
+            return section;
+        }
+        let limits =
+            SegmentedButton::new("cleanup-threshold", "Pauses longer than", THRESHOLD_LABELS)
+                .selected(Some(rules.threshold))
+                .on_select(cx.listener(|root, index: &usize, _, cx| {
+                    root.project.cleanup.rules.threshold = (*index).min(THRESHOLD_LABELS.len() - 1);
+                    cx.notify();
+                }))
+                .build(scheme, window, cx);
+        section
+            .child(m3::caption("Longer than", scheme))
+            .child(limits)
+            .when(self.review().is_some(), |section| {
+                section.child(rule_switch(
+                    "cleanup-shorten",
+                    "Leave 0.2 s of each pause",
+                    rules.shorten,
+                    |rules| rules.shorten = !rules.shorten,
+                    scheme,
+                    window,
+                    cx,
+                ))
+            })
     }
 
-    fn threshold_picker(
-        &self,
-        scheme: &ColorScheme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        SegmentedButton::new("cleanup-threshold", "Pause length", THRESHOLD_LABELS)
-            .selected(Some(self.project.cleanup.rules.threshold))
-            .on_select(cx.listener(|root, index: &usize, _, cx| {
-                root.project.cleanup.rules.threshold = (*index).min(THRESHOLD_LABELS.len() - 1);
-                cx.notify();
-            }))
-            .build(scheme, window, cx)
-    }
-
-    /// One input chip per phrase in the user's list, with counts after a scan. Tapping a chip
-    /// turns that word off without losing it; the remove button deletes it.
-    fn word_chips(
+    /// The user's filler words, with counts after a scan. Clicking one turns it off without
+    /// losing it; its remove button takes it off the list.
+    fn filler_rules(
         &mut self,
         scheme: &ColorScheme,
-        counts: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let words = match &self.project.cleanup.stage {
-            Stage::Scanning(progress) => progress
-                .lock()
-                .unwrap()
-                .checkpoint
-                .as_ref()
-                .map(|scan| model::phrases(&scan.vocabulary)),
-            _ => None,
+        let fillers = self.project.cleanup.rules.fillers;
+        let section = div().flex().flex_col().gap(rem(6.0)).child(rule_switch(
+            "cleanup-fillers",
+            "Filler words",
+            fillers,
+            |rules| rules.fillers = !rules.fillers,
+            scheme,
+            window,
+            cx,
+        ));
+        if !fillers {
+            return section;
         }
-        .unwrap_or_else(|| model::phrases(self.cleanup_vocabulary()));
-        let editing = self.project.cleanup.editing_words;
-        let editable = !matches!(self.project.cleanup.stage, Stage::Scanning(_));
-        let mut chips = div().flex().flex_wrap().gap(rem(spacing::SPACE_2));
-        for (index, word) in words.iter().enumerate() {
-            let on = !self.project.cleanup.rules.off_words.contains(word);
-            let text = self.review().filter(|_| counts).map_or_else(
-                || format!("«{word}»"),
-                |review| format!("«{word}» {}", count(review.session.word_count(word))),
+        if self
+            .review()
+            .is_some_and(|review| !review.session.transcribed)
+        {
+            return section.child(m3::caption(
+                "This scan only looked for pauses. Scan again to find filler words.",
+                scheme,
+            ));
+        }
+        let words = model::phrases(self.cleanup_vocabulary());
+        let note = if words.is_empty() {
+            "The list is empty, so no filler words will be found."
+        } else {
+            "Click a word to skip it this time. The list is saved on this computer."
+        };
+        let chips = words.into_iter().enumerate().map(|(index, word)| {
+            let on = !self.project.cleanup.rules.off_words.contains(&word);
+            let text = self.review().map_or_else(
+                || word.clone(),
+                |review| format!("{word}  {}", count(review.session.word_count(&word))),
             );
-            let word = word.clone();
+            let label = format!("Remove {word} from the list");
             let removed = word.clone();
-            let toggled = word.clone();
-            let mut chip =
-                Chip::new(format!("cleanup-word-{index}"), text, ChipKind::Input).selected(on);
-            if editable {
-                chip = chip.on_remove(
-                    format!("Remove «{word}»"),
+            Chip::new(format!("cleanup-word-{index}"), text)
+                .selected(on)
+                .on_remove(
+                    label,
                     cx.listener(move |root, _, _, cx| {
                         root.remove_filler_word(&removed);
                         cx.notify();
                     }),
-                );
-            }
-            chips = chips.child(
-                chip.build(scheme, window, cx)
-                    .debug_selector(move || format!("cleanup-word-{index}"))
-                    .on_click(cx.listener(move |root, _, _, cx| {
-                        root.toggle_word(&toggled);
-                        cx.notify();
-                    })),
-            );
-        }
-        if editable {
-            chips = chips.child(
-                Chip::new(
-                    "cleanup-add-word",
-                    if editing { "Done" } else { "Add a word" },
-                    ChipKind::Assist,
                 )
-                .icon(if editing { Symbol::Check } else { Symbol::Add })
                 .build(scheme, window, cx)
-                .debug_selector(|| "cleanup-add-word".into())
-                .on_click(cx.listener(|root, _, window, cx| {
-                    root.toggle_filler_editor(window, cx);
+                .debug_selector(move || format!("cleanup-word-{index}"))
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    root.toggle_word(&word);
                     cx.notify();
-                })),
-            );
-        }
-        let mut column = div()
-            .flex()
-            .flex_col()
-            .gap(rem(spacing::SPACE_3))
-            .child(chips);
-        if editing && editable {
-            column = column.child(self.words_field(scheme, window, cx));
-        }
-        column
+                }))
+        });
+        let chips: Vec<_> = chips.collect();
+        section
+            .when(!chips.is_empty(), |section| {
+                section.child(div().flex().flex_wrap().gap(rem(6.0)).children(chips))
+            })
+            .child(self.word_field(scheme, window, cx))
+            .child(m3::caption(note, scheme))
     }
 
-    fn words_field(
+    fn word_field(
         &mut self,
         scheme: &ColorScheme,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let focus = self.ensure_text_input_focus(ScissorsTextInputKind::PersianFillers, cx);
+    ) -> gpui::Div {
+        let kind = ScissorsTextInputKind::PersianFillers;
+        let focus = self.ensure_text_input_focus(kind, cx);
         let value = self.project.cleanup.word_draft.clone();
         let focused = focus.is_focused(window);
         let colors = m3::text_field_colors(focused, false, scheme);
@@ -541,10 +586,10 @@ impl ScissorsRoot {
             input::ScissorsTextInputSpec {
                 id: "cleanup-words-input",
                 value: &value,
-                placeholder: "",
-                disabled: false,
+                placeholder: "Word or phrase",
+                disabled: self.is_processing,
                 focus: Some(&focus),
-                kind: ScissorsTextInputKind::PersianFillers,
+                kind,
             },
             input::ScissorsTextInputColors {
                 text: colors.input,
@@ -555,16 +600,42 @@ impl ScissorsRoot {
             cx,
         )
         .debug_selector(|| "cleanup-words-input".into());
-        m3::TextField::new("cleanup-words", "One filler word or phrase")
+        let field = m3::TextField::new("cleanup-words", "Word or phrase to add")
+            .hide_label()
             .input(input)
-            .populated(!value.is_empty())
             .focused(focused)
-            .container(scheme.surface_container)
-            .supporting_text(
-                "Press Enter to add it. Saved on this computer. Matching is whole words only.",
-            )
+            .build(scheme, window, cx);
+        let add = Button::new("cleanup-add-word", "Add", ButtonVariant::Tonal)
+            .enabled(!value.trim().is_empty() && !self.is_processing)
             .build(scheme, window, cx)
-            .w_full()
+            .debug_selector(|| "cleanup-add-word".into())
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.commit_filler_draft();
+                cx.notify();
+            }));
+        div()
+            .flex()
+            .gap(rem(6.0))
+            .child(div().flex_1().min_w_0().child(field))
+            .child(add)
+    }
+
+    fn cleanup_setup(
+        &mut self,
+        scheme: &ColorScheme,
+        track: &Track,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let clips = self.cleanup_clip_picker(scheme, track, window, cx);
+        let pauses = self.pause_rules(scheme, window, cx);
+        let fillers = self.filler_rules(scheme, window, cx);
+        let listening = self.listening(scheme, window, cx);
+        let rules = side_panel("What to find")
+            .child(pauses)
+            .child(fillers)
+            .child(listening);
+        columns(clips, side(scheme, rules))
     }
 
     fn cleanup_clip_picker(
@@ -575,689 +646,233 @@ impl ScissorsRoot {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let timeline = self.timeline_cleanup_selection();
-        let all = track.selected == track.clips.len();
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(rem(spacing::SPACE_1))
-            .child(
-                Button::new(
-                    "cleanup-all",
-                    if all { "Clear all" } else { "Select all" },
-                    ButtonVariant::Text,
-                )
-                .size(ButtonSize::ExtraSmall)
+        let pick = |id: &'static str,
+                    label: &'static str,
+                    enabled: bool,
+                    selection: Option<HashSet<String>>,
+                    window: &mut Window,
+                    cx: &mut Context<Self>| {
+            Button::new(id, label, ButtonVariant::Tonal)
+                .enabled(enabled)
                 .build(scheme, window, cx)
-                .debug_selector(|| "cleanup-all".into())
+                .debug_selector(move || id.into())
                 .on_click(cx.listener(move |root, _, _, cx| {
-                    root.project.cleanup.selection = all.then(HashSet::new);
+                    root.project.cleanup.selection.clone_from(&selection);
                     cx.notify();
-                })),
-            )
-            .child(
-                Button::new(
-                    "cleanup-timeline-selection",
-                    "Use timeline selection",
-                    ButtonVariant::Text,
-                )
-                .size(ButtonSize::ExtraSmall)
-                .enabled(!timeline.is_empty())
-                .build(scheme, window, cx)
-                .debug_selector(|| "cleanup-timeline-selection".into())
-                .on_click(cx.listener(move |root, _, _, cx| {
-                    if !timeline.is_empty() {
-                        root.project.cleanup.selection = Some(timeline.clone());
-                        cx.notify();
-                    }
-                })),
-            );
+                }))
+        };
+        let from_timeline = pick(
+            "cleanup-timeline-selection",
+            "Use timeline selection",
+            !timeline.is_empty(),
+            Some(timeline),
+            window,
+            cx,
+        );
+        let all = pick("cleanup-all", "Select all", true, None, window, cx);
+        let none = pick(
+            "cleanup-none",
+            "Clear all",
+            track.selected > 0,
+            Some(HashSet::new()),
+            window,
+            cx,
+        );
         let clips = track.clips.clone();
         let rows = crate::numeric::usize_to_f32(clips.len());
         let row_scheme = *scheme;
+        let frame_rate = track.frame_rate;
         let scroll = &self.project.cleanup.clip_scroll;
         let list = gpui::uniform_list(
             "cleanup-clips",
             clips.len(),
-            cx.processor(move |_, range: Range<usize>, window, cx| {
+            cx.processor(move |_, range: Range<usize>, _, cx| {
                 range
                     .map(|index| {
-                        clips[index]
-                            .toggle(index, false, &row_scheme, window, cx)
-                            .h(rem(48.0))
-                            .px(rem(spacing::SPACE_3))
-                            .hover(move |style| {
-                                style.bg(color(row_scheme.surface_container_highest))
-                            })
+                        div()
+                            .h(rem(CLIP_ROW + CLIP_ROW_GAP))
+                            .child(clips[index].row(index, frame_rate, &row_scheme, cx))
                     })
                     .collect()
             }),
         )
         .track_scroll(scroll)
         .size_full();
-        div().flex().flex_col().gap(rem(spacing::SPACE_2))
-            .child(
-                div().flex().flex_wrap().justify_between().items_center()
-                    .child(label(typography::TITLE_MEDIUM, scheme.on_surface, "Clips to scan"))
-                    .when(rows > 1.0, |row| row.child(actions)),
-            )
-            .child(
-                m3::m3_surface(scheme.surface_container, shape::CORNER_MEDIUM)
-                    .relative().overflow_hidden().h(rem(48.0 * rows.min(5.0)))
-                    .child(list)
-                    .child(m3::uniform_list_scrollbar("cleanup-clips-scroll", scroll, rows * 48.0, scheme)),
-            )
-            .child(label(typography::BODY_SMALL, scheme.on_surface_variant,
-                "Gaps next to skipped clips stay intact. Applying cuts moves later clips on V1 earlier."))
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The setup screen composes the clip card and the rule cards."
-    )]
-    fn cleanup_setup(
-        &mut self,
-        scheme: &ColorScheme,
-        track: &Track,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let rules = self.project.cleanup.rules.clone();
-        let has_words = !model::phrases(&self.persian_fillers).is_empty();
-        let can_start = track.selected > 0 && (rules.pauses || (rules.fillers && has_words));
-        let gpu = self.project.cleanup_gpu;
-        let notice = self.project.cleanup.notice;
-        let clip_card = div()
+        panel(scheme)
             .flex_1()
             .min_w_0()
-            .flex_basis(rem(320.0))
-            .flex()
-            .flex_col()
-            .gap(rem(spacing::SPACE_4))
-            .p(rem(spacing::SPACE_4))
-            .rounded(rem(shape::CORNER_LARGE))
-            .bg(color(scheme.surface_container_low))
-            .when(track.clips.len() == 1, |card| card.child(self.frame(scheme, None)))
-            .child(self.cleanup_clip_picker(scheme, track, window, cx))
-            .child(divider(scheme))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(rem(spacing::SPACE_2))
-                    .child(label(typography::LABEL_LARGE, scheme.on_surface, "Spoken language"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rem(spacing::SPACE_2))
-                            .child(
-                                Chip::new("cleanup-language", "Persian", ChipKind::Assist)
-                                    .build(scheme, window, cx),
-                            )
-                            .child(label(
-                                typography::BODY_SMALL,
-                                scheme.on_surface_variant,
-                                "Filler words differ by language. Speech is recognized as Persian.",
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
+                    .flex_none()
                     .items_center()
-                    .gap(rem(spacing::SPACE_3))
+                    .gap(rem(6.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(label(typography::BODY_MEDIUM, scheme.on_surface, "Use NVIDIA GPU"))
-                            .child(label(
-                                typography::BODY_SMALL,
-                                scheme.on_surface_variant,
-                                "Faster and more accurate. The first scan downloads Whisper Turbo and CUDA libraries.",
-                            )),
+                            .child(heading("Clips on V1"))
+                            .child(m3::caption(track.summary(), scheme)),
                     )
-                    .child(
-                        Switch::new("cleanup-gpu", "Use NVIDIA GPU", gpu)
-                            .build(scheme, window, cx)
-                            .debug_selector(|| "cleanup-gpu".into())
-                            .on_click(cx.listener(|root, _, _, cx| {
-                                root.project.cleanup_gpu = !root.project.cleanup_gpu;
-                                cx.notify();
-                            })),
-                    ),
-            );
-        let card = |scheme: &ColorScheme| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(rem(spacing::SPACE_3))
-                .p(rem(spacing::SPACE_4))
-                .rounded(rem(shape::CORNER_MEDIUM))
-                .bg(color(scheme.surface_container))
-        };
-        let mut pauses = card(scheme).child(self.rule_header(
-            scheme,
-            true,
-            "Silence between sentences or words".into(),
-            window,
-            cx,
-        ));
-        if rules.pauses {
-            pauses = pauses.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(rem(spacing::SPACE_3))
-                    .pl(rem(44.0))
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        "Longer than",
-                    ))
-                    .child(self.threshold_picker(scheme, window, cx)),
-            );
-        }
-        let mut fillers = card(scheme).child(self.rule_header(
-            scheme,
-            false,
-            "Sounds and words that add nothing".into(),
-            window,
-            cx,
-        ));
-        if rules.fillers {
-            fillers = fillers.child(self.word_chips(scheme, false, window, cx).pl(rem(44.0)));
-        }
-        let message = if track.selected == 0 {
-            Some((
-                Symbol::Info,
-                "Select at least one clip on V1 to start a scan.",
+                    .child(from_timeline)
+                    .child(all)
+                    .child(none),
+            )
+            .child(div().relative().flex_1().min_h_0().child(list).child(
+                m3::uniform_list_scrollbar(
+                    "cleanup-clips-scroll",
+                    scroll,
+                    rows * (CLIP_ROW + CLIP_ROW_GAP),
+                    scheme,
+                ),
             ))
-        } else if !rules.pauses && !rules.fillers {
-            Some((
-                Symbol::Info,
-                "Turn on pauses or filler words to start a scan.",
-            ))
-        } else if !can_start {
-            Some((Symbol::Info, "Add a filler word, or turn on pauses."))
-        } else {
-            notice.map(|notice| (Symbol::Warning, notice))
-        };
-        let looking_for = div()
-            .flex_1()
-            .min_w_0()
-            .flex_basis(rem(420.0))
+    }
+
+    /// How speech is recognized. Pauses alone need none of it.
+    fn listening(
+        &self,
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let section = div()
             .flex()
             .flex_col()
-            .gap(rem(spacing::SPACE_4))
-            .p(rem(spacing::SPACE_6))
-            .rounded(rem(shape::CORNER_LARGE))
-            .bg(color(scheme.surface_container_low))
+            .gap(rem(8.0))
+            .child(m3::section_heading("Listening", scheme));
+        if !self.project.cleanup.rules.fillers {
+            return section.child(m3::caption(
+                "Finding pauses alone needs no speech model and gives no transcript.",
+                scheme,
+            ));
+        }
+        let device = SegmentedButton::new("cleanup-device", "Run on", ["Processor", "NVIDIA GPU"])
+            .selected(Some(usize::from(self.project.cleanup_gpu)))
+            .on_select(cx.listener(|root, index: &usize, _, cx| {
+                root.project.cleanup_gpu = *index == 1;
+                cx.notify();
+            }))
+            .build(scheme, window, cx);
+        section
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(rem(spacing::SPACE_1))
-                    .child(label(typography::HEADLINE_SMALL, scheme.on_surface, "What should we look for?"))
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        "The project saves your scan, transcript and review progress. Nothing is cut until you apply the changes.",
-                    ).max_w(rem(520.0))),
-            )
-            .child(pauses)
-            .child(fillers)
-            .children(message.map(|(symbol, text)| notice_box(scheme, symbol, text)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap(rem(spacing::SPACE_4))
-                    .pt(rem(spacing::SPACE_2))
+                    .justify_between()
+                    .h(rem(40.0))
+                    .px(rem(12.0))
+                    .rounded(rem(shape::CORNER_SMALL))
+                    .bg(color(scheme.surface_container))
+                    .child("Spoken language")
                     .child(
-                        Button::new("cleanup-start", "Start scan", ButtonVariant::Filled)
-                            .icon(Symbol::GraphicEq)
-                            .size(ButtonSize::Medium)
-                            .enabled(can_start && !self.is_processing)
-                            .build(scheme, window, cx)
-                            .debug_selector(|| "cleanup-start".into())
-                            .on_click(cx.listener(|root, _, _, cx| {
-                                root.start_cleanup(cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        "You can keep editing while it runs",
-                    )),
-            );
-        div().flex_1().min_h_0().child(
-            div()
-                .id("cleanup-setup-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .px(rem(spacing::SPACE_4))
-                .pt(rem(spacing::SPACE_2))
-                .pb(rem(spacing::SPACE_4))
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(rem(1120.0))
-                        .mx_auto()
-                        .flex()
-                        .flex_wrap()
-                        .items_start()
-                        .gap(rem(spacing::SPACE_4))
-                        .child(clip_card)
-                        .child(looking_for),
-                ),
-        )
+                        div()
+                            .text_color(color(scheme.on_surface_variant))
+                            .child("Persian"),
+                    ),
+            )
+            .child(device)
+            .child(m3::caption(
+                "Speech is recognized on this computer and never leaves it. The first scan downloads the speech model.",
+                scheme,
+            ))
     }
 
-    /// The preview at the playhead, letterboxed in 16:9, with an optional caption.
-    fn frame(&self, scheme: &ColorScheme, caption: Option<gpui::Div>) -> gpui::Div {
-        let image = self.preview_render_image().and_then(|image| {
-            crate::app::preview_panel::preview_still(image, self.preview_ui.render_presentation)
-        });
-        let stage = div()
-            .relative()
-            .w_full()
-            .aspect_ratio(16.0 / 9.0)
-            .rounded(rem(shape::CORNER_MEDIUM))
-            .overflow_hidden()
-            .bg(color(scheme.surface_container_highest))
-            .flex()
-            .items_center()
-            .justify_center();
-        let stage = match image {
-            Some((image, aspect)) => {
-                let fitted = div().relative().aspect_ratio(aspect);
-                let fitted = if aspect >= 16.0 / 9.0 {
-                    fitted.w_full()
-                } else {
-                    fitted.h_full()
-                };
-                stage.child(fitted.child(image))
-            }
-            None => stage.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(rem(spacing::SPACE_2))
-                    .child(m3::m3_icon(
-                        Symbol::Movie,
-                        false,
-                        36.0,
-                        color(scheme.on_surface_variant),
-                    ))
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        "The frame at the playhead shows here",
-                    )),
-            ),
-        };
-        stage.children(caption.map(|caption| {
-            div()
-                .absolute()
-                .left(rem(spacing::SPACE_3))
-                .right(rem(spacing::SPACE_3))
-                .bottom(rem(spacing::SPACE_3))
-                .px(rem(10.0))
-                .py(rem(6.0))
-                .rounded(rem(shape::CORNER_SMALL))
-                .bg(color(scheme.inverse_surface))
-                .text_color(color(scheme.inverse_on_surface))
-                .m3_type(typography::BODY_MEDIUM)
-                .child(caption)
-        }))
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The scan screen composes its rules, placeholder transcript and progress steps."
-    )]
     fn cleanup_scanning(
         &mut self,
         scheme: &ColorScheme,
-        track: &Track,
         status: &scan::Status,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let rules = self.project.cleanup.rules.clone();
-        let fraction = status.overall();
-        let mut fillers = div()
-            .flex()
-            .flex_col()
-            .gap(rem(spacing::SPACE_3))
-            .p(rem(spacing::SPACE_3))
-            .rounded(rem(shape::CORNER_MEDIUM))
-            .bg(color(scheme.surface_container))
-            .child(self.rule_header(
-                scheme,
-                false,
-                if rules.fillers { "On" } else { "Off" }.into(),
-                window,
-                cx,
-            ));
-        if rules.fillers {
-            fillers = fillers.child(self.word_chips(scheme, false, window, cx));
-        }
-        let aside = panel(scheme).flex_none().w(rem(320.0)).child(
-            div()
-                .id("cleanup-scan-rules")
-                .flex_1()
-                .min_w_0()
-                .overflow_y_scroll()
-                .p(rem(spacing::SPACE_4))
-                .flex()
-                .flex_col()
-                .gap(rem(spacing::SPACE_4))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(rem(spacing::SPACE_1))
-                        .child(label(
-                            typography::TITLE_MEDIUM,
-                            scheme.on_surface,
-                            "What to remove",
-                        ))
-                        .child(label(
-                            typography::BODY_MEDIUM,
-                            scheme.on_surface_variant,
-                            "You can change these now. They apply when you review.",
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .p(rem(spacing::SPACE_3))
-                        .rounded(rem(shape::CORNER_MEDIUM))
-                        .bg(color(scheme.surface_container))
-                        .child(self.rule_header(
-                            scheme,
-                            true,
-                            if rules.pauses {
-                                format!("Over {}", THRESHOLD_LABELS[rules.threshold])
-                            } else {
-                                "Off".into()
-                            },
-                            window,
-                            cx,
-                        )),
-                )
-                .child(fillers),
-        );
-        let (title, text) = match status.step {
-            0 => (
-                "Getting the audio ready",
-                "Reading the sound from the video.",
-            ),
-            1 => (
-                "Transcribing speech",
-                "The transcript appears here when transcription finishes.",
-            ),
-            _ => ("Almost done", "Marking pauses and filler words."),
-        };
-        let rtl = scan::transcript_rtl(status.transcribes);
-        let skeleton = |width: f32| {
-            div()
-                .h(rem(12.0))
-                .w(gpui::relative(width))
-                .rounded(rem(6.0))
-                .bg(color(scheme.surface_container_high))
-        };
-        let transcript = panel(scheme)
-            .flex_1()
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rem(spacing::SPACE_3))
-                    .px(rem(spacing::SPACE_4))
-                    .py(rem(spacing::SPACE_3))
-                    .child(
-                        label(typography::TITLE_MEDIUM, scheme.on_surface, "Transcript").flex_1(),
-                    )
-                    .child(label(
-                        typography::BODY_SMALL,
-                        scheme.on_surface_variant,
-                        if status.transcribes {
-                            "Local Whisper, Persian"
-                        } else {
-                            "Pauses only, no transcript"
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(rem(spacing::SPACE_3))
-                    .px(rem(spacing::SPACE_4))
-                    .py(rem(spacing::SPACE_16))
-                    .child(m3::m3_icon(
-                        Symbol::GraphicEq,
-                        false,
-                        36.0,
-                        color(scheme.on_surface_variant),
-                    ))
-                    .child(label(typography::BODY_LARGE, scheme.on_surface, title))
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        text,
-                    )),
-            )
-            .child(
-                div().px(rem(spacing::SPACE_4)).child(transcript_row(
-                    0,
-                    rtl,
-                    track.scan_position(fraction),
-                    scheme.primary,
-                    div()
-                        .flex()
-                        .flex_col()
-                        .when(rtl, Styled::items_end)
-                        .gap(rem(10.0))
-                        .pt(rem(spacing::SPACE_2))
-                        .child(skeleton(0.92))
-                        .child(skeleton(0.78))
-                        .child(skeleton(0.6)),
-                )),
-            );
-        let steps: Vec<(&str, &str)> = if status.transcribes {
-            vec![
-                ("Prepare the audio", "Reading the sound from the video"),
-                ("Transcribe speech", "Recognizing Persian words locally"),
-                (
-                    "Mark pauses and filler words",
-                    "Checking which words are filler",
-                ),
+        let steps: &[&str] = if status.transcribes {
+            &[
+                "Prepare the sound",
+                "Write down the speech",
+                "Mark suggestions",
             ]
         } else {
-            vec![
-                ("Find pauses", "Measuring silence in the audio"),
-                ("Mark pauses", "Checking gaps between clips"),
-            ]
+            &["Find pauses", "Mark suggestions"]
         };
         let current = if status.transcribes {
             status.step
         } else {
             status.step.min(2) / 2
         };
-        let mut list = div().flex().flex_col().gap(rem(spacing::SPACE_1));
-        for (index, (name, detail)) in steps.into_iter().enumerate() {
-            let done = index < current;
+        let rows = steps.iter().enumerate().map(|(index, &name)| {
             let active = index == current;
-            let (container, content) = if done {
-                (scheme.primary, scheme.on_primary)
-            } else if active {
-                (scheme.primary_container, scheme.on_primary_container)
-            } else {
-                (scheme.surface_container_highest, scheme.on_surface_variant)
-            };
-            let detail = if done {
+            let state = if index < current {
                 "Done".to_owned()
-            } else if active && index == 1 && status.transcribes {
-                format!(
-                    "{} of {}",
-                    clock(f64::from(status.fraction) * track.selected_duration, false),
-                    clock(track.selected_duration, false)
-                )
             } else if active {
-                detail.to_owned()
+                format!("{:.0}%", (status.fraction.clamp(0.0, 1.0) * 100.0).floor())
             } else {
-                "Waiting".to_owned()
+                "Next".to_owned()
             };
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rem(spacing::SPACE_3))
-                    .min_h(rem(48.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(rem(28.0))
-                            .rounded_full()
-                            .bg(color(container))
-                            .text_color(color(content))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .m3_type(typography::LABEL_MEDIUM)
-                            .child(if done {
-                                m3::m3_icon(Symbol::Check, false, 18.0, color(content))
-                                    .into_any_element()
-                            } else {
-                                (index + 1).to_string().into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(label(
-                                if active {
-                                    typography::LABEL_LARGE
-                                } else {
-                                    typography::BODY_MEDIUM
-                                },
-                                scheme.on_surface,
-                                name,
-                            ))
-                            .child(label(
-                                typography::BODY_SMALL,
-                                scheme.on_surface_variant,
-                                detail,
-                            )),
-                    ),
-            );
-        }
-        let remaining = status.remaining().map_or_else(
-            || "Estimating time left".to_owned(),
-            |seconds| {
-                if seconds >= 60.0 {
-                    format!("About {} min left", (seconds / 60.0).ceil())
-                } else {
-                    "Less than a minute left".to_owned()
-                }
-            },
-        );
-        let progress = panel(scheme).flex_none().w(rem(400.0)).child(
             div()
-                .id("cleanup-scan-progress")
-                .flex_1()
-                .min_w_0()
-                .overflow_y_scroll()
-                .p(rem(spacing::SPACE_4))
                 .flex()
-                .flex_col()
-                .gap(rem(spacing::SPACE_4))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(rem(spacing::SPACE_1))
-                        .child(label(
-                            typography::DISPLAY_MEDIUM,
-                            scheme.on_surface,
-                            format!("{:.0}%", (fraction * 100.0).floor()),
-                        ))
-                        .child(label(
-                            typography::BODY_MEDIUM,
-                            scheme.on_surface_variant,
-                            remaining,
-                        )),
-                )
-                .child(
-                    m3::LinearProgress::new("cleanup-scan-bar", "Scan progress", fraction)
-                        .build(scheme),
-                )
-                .child(list)
-                .child(divider(scheme))
-                .child(
-                    Button::new(
-                        "cleanup-hide",
-                        "Keep editing while it scans",
-                        ButtonVariant::Outlined,
+                .items_center()
+                .justify_between()
+                .h(rem(44.0))
+                .px(rem(14.0))
+                .rounded(rem(shape::CORNER_SMALL))
+                .bg(color(if active {
+                    scheme.surface_container_highest
+                } else {
+                    scheme.surface_container
+                }))
+                .text_color(color(if index > current {
+                    scheme.on_surface_variant
+                } else {
+                    scheme.on_surface
+                }))
+                .child(div().m3_type(typography::LABEL_LARGE).child(name))
+                .child(state)
+        });
+        let progress = panel(scheme)
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rem(460.0))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(rem(18.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(rem(12.0))
+                            .child(
+                                div()
+                                    .m3_type(typography::DISPLAY_LARGE)
+                                    .child(format!("{:.0}%", (status.overall() * 100.0).floor())),
+                            )
+                            .child(
+                                div()
+                                    .pb(rem(6.0))
+                                    .text_color(color(scheme.on_surface_variant))
+                                    .child(time_left(status.remaining())),
+                            ),
                     )
-                    .build(scheme, window, cx)
-                    .debug_selector(|| "cleanup-hide".into())
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        root.close_cleanup(false, cx);
-                        cx.notify();
-                    })),
-                )
-                .child(label(
-                    typography::BODY_SMALL,
-                    scheme.on_surface_variant,
-                    if status.transcribes {
-                        "The project saves each completed three-minute section of speech. You can resume from the timeline after reopening."
-                    } else {
-                        "The project saves each completed clip. You can resume from the timeline after reopening."
-                    },
-                ))
-                .child(
-                    div().child(
-                        Button::new("cleanup-stop", "Stop scan", ButtonVariant::Text)
-                            .icon(Symbol::Stop)
-                            .build(scheme, window, cx)
-                            .debug_selector(|| "cleanup-stop".into())
-                            .on_click(cx.listener(|root, _, _, cx| {
-                                root.stop_scan();
-                                cx.notify();
-                            })),
-                    ),
-                ),
-        );
-        columns(aside, transcript, progress)
+                    .child(div().flex().flex_col().gap(rem(6.0)).children(rows))
+                    .child(m3::caption(
+                        "You can go back and keep editing. Finished parts are saved with the project, so a stopped scan picks up where it left off.",
+                        scheme,
+                    )),
+            );
+        let pauses = self.pause_rules(scheme, window, cx);
+        let fillers = self.filler_rules(scheme, window, cx);
+        let rules = side_panel("Rules, change them any time")
+            .child(pauses)
+            .child(fillers);
+        columns(progress, side(scheme, rules))
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The review screen composes its rule panel, transcript and current suggestion."
-    )]
     fn cleanup_review(
         &mut self,
         scheme: &ColorScheme,
-        track: &Track,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -1266,343 +881,85 @@ impl ScissorsRoot {
             return div();
         };
         let session = &review.session;
-        let pause_count = session.pause_count(&rules);
-        let filler_count = session.filler_count(&rules);
-        let unsure = session.unsure_count(&rules);
-        let kept = session.count(&rules, Fate::Keep);
-        let saved = session.saved(&rules);
-        let show = review.show;
-        let transcribed = session.transcribed;
-        let notice = review.notice.clone();
+        let views = [Show::All, Show::Unsure, Show::Kept];
+        let show = SegmentedButton::new(
+            "cleanup-show-filter",
+            "Suggestions to step through",
+            [
+                format!("All {}", count(session.shown(Show::All, &rules).len())),
+                format!("Unsure {}", count(session.unsure_count(&rules))),
+                format!("Kept by you {}", count(session.count(&rules, Fate::Keep))),
+            ],
+        )
+        .fit_labels()
+        .selected(views.iter().position(|&view| view == review.show))
+        .on_select(cx.listener(move |root, index: &usize, _, cx| {
+            root.set_show(views[*index], cx);
+            cx.notify();
+        }))
+        .build(scheme, window, cx);
         let list = review.list.clone();
-        let width = review.width.clone();
-        let first_unsure = session
-            .entries
-            .iter()
-            .position(|entry| entry.kind == Kind::Unsure);
-        let unsure_example = first_unsure.map(|index| session.entries[index].label());
-
-        // What to remove.
-        let mut pauses = div()
-            .flex()
-            .flex_col()
-            .gap(rem(spacing::SPACE_3))
-            .p(rem(spacing::SPACE_3))
-            .rounded(rem(shape::CORNER_MEDIUM))
-            .bg(color(scheme.surface_container))
-            .child(self.rule_header(
-                scheme,
-                true,
-                if rules.pauses {
-                    format!("{} found", count(pause_count))
-                } else {
-                    "Off".into()
-                },
-                window,
-                cx,
-            ));
-        if rules.pauses {
-            pauses = pauses
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(rem(spacing::SPACE_2))
-                        .child(label(
-                            typography::BODY_MEDIUM,
-                            scheme.on_surface_variant,
-                            "Only pauses longer than",
-                        ))
-                        .child(self.threshold_picker(scheme, window, cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rem(spacing::SPACE_3))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(label(
-                                    typography::BODY_MEDIUM,
-                                    scheme.on_surface,
-                                    "Shorten, don't remove",
-                                ))
-                                .child(label(
-                                    typography::BODY_SMALL,
-                                    scheme.on_surface_variant,
-                                    "Leaves 0.2 s so speech doesn't sound rushed",
-                                )),
-                        )
-                        .child(
-                            Switch::new("cleanup-shorten", "Shorten, don't remove", rules.shorten)
-                                .build(scheme, window, cx)
-                                .debug_selector(|| "cleanup-shorten".into())
-                                .on_click(cx.listener(|root, _, _, cx| {
-                                    let rules = &mut root.project.cleanup.rules;
-                                    rules.shorten = !rules.shorten;
-                                    cx.notify();
-                                })),
-                        ),
-                );
-        }
-        let mut fillers = div()
-            .flex()
-            .flex_col()
-            .gap(rem(spacing::SPACE_3))
-            .p(rem(spacing::SPACE_3))
-            .rounded(rem(shape::CORNER_MEDIUM))
-            .bg(color(scheme.surface_container))
-            .child(self.rule_header(
-                scheme,
-                false,
-                if !transcribed {
-                    "Not transcribed".into()
-                } else if rules.fillers {
-                    format!("{} found", count(filler_count))
-                } else {
-                    "Off".into()
-                },
-                window,
-                cx,
-            ));
-        if rules.fillers && transcribed {
-            fillers = fillers
-                .child(label(
-                    typography::BODY_MEDIUM,
-                    scheme.on_surface_variant,
-                    "Pick which words count as filler",
-                ))
-                .child(self.word_chips(scheme, true, window, cx));
-        }
-        let unsure_card = (unsure > 0).then(|| {
-            div()
-                .flex()
-                .gap(rem(spacing::SPACE_3))
-                .p(rem(spacing::SPACE_3))
-                .rounded(rem(shape::CORNER_MEDIUM))
-                .border_1()
-                .border_color(color(scheme.outline_variant))
-                .child(m3::m3_icon(Symbol::Help, false, 24.0, color(scheme.primary)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap(rem(spacing::SPACE_2))
-                        .child(label(
-                            typography::BODY_MEDIUM,
-                            scheme.on_surface,
-                            format!(
-                                "{} suggestions might be real words or noise{}. These are the ones worth checking by hand.",
-                                count(unsure),
-                                unsure_example
-                                    .filter(|example| example != "…")
-                                    .map(|example| format!(", like «{example}»"))
-                                    .unwrap_or_default()
-                            ),
-                        ))
-                        .child(
-                            Button::new("cleanup-review-unsure", format!("Review the {}", count(unsure)), ButtonVariant::Tonal)
-                                .size(ButtonSize::ExtraSmall)
-                                .icon(Symbol::FilterList)
-                                .build(scheme, window, cx)
-                                .on_click(cx.listener(|root, _, _, cx| {
-                                    root.set_show(Show::Unsure, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                )
-        });
-        let stat = |title: &'static str, value: String, token: theme::RgbaToken| {
-            div()
-                .flex()
-                .flex_col()
-                .child(label(
-                    typography::BODY_SMALL,
-                    scheme.on_surface_variant,
-                    title,
-                ))
-                .child(label(typography::HEADLINE_SMALL, token, value))
-        };
-        let aside = panel(scheme)
-            .flex_none()
-            .w(rem(320.0))
-            .child(
-                div()
-                    .id("cleanup-rules")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(rem(spacing::SPACE_4))
-                    .flex()
-                    .flex_col()
-                    .gap(rem(spacing::SPACE_4))
-                    .child(label(
-                        typography::TITLE_MEDIUM,
-                        scheme.on_surface,
-                        "What to remove",
-                    ))
-                    .child(pauses)
-                    .child(fillers)
-                    .children(unsure_card)
-                    .children(notice.map(|notice| notice_box(scheme, Symbol::Warning, notice))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .gap(rem(spacing::SPACE_3))
-                    .p(rem(spacing::SPACE_4))
-                    .border_t_1()
-                    .border_color(color(scheme.outline_variant))
-                    .child(stat("Time saved", minutes(saved), scheme.primary).flex_1())
-                    .child(
-                        stat(
-                            "New length",
-                            clock(track.duration - saved, false),
-                            scheme.on_surface,
-                        )
-                        .flex_1(),
-                    ),
-            );
-
-        // Transcript.
-        let mut views = div().flex().flex_wrap().gap(rem(spacing::SPACE_2));
-        for (index, (name, value)) in [
-            ("All suggestions".to_owned(), Show::All),
-            (format!("Unsure ({unsure})"), Show::Unsure),
-            (format!("Kept by you ({kept})"), Show::Kept),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            views = views.child(
-                Chip::new(format!("cleanup-show-{index}"), name, ChipKind::Filter)
-                    .selected(show == value)
-                    .build(scheme, window, cx)
-                    .debug_selector(move || format!("cleanup-show-{index}"))
-                    .on_click(cx.listener(move |root, _, _, cx| {
-                        root.set_show(value, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        let sample = |text: &'static str| {
-            div()
-                .px(rem(4.0))
-                .rounded(rem(shape::CORNER_EXTRA_SMALL))
-                .child(text)
-        };
-        let legend = div()
-            .flex()
-            .flex_wrap()
-            .gap(rem(spacing::SPACE_4))
-            .px(rem(spacing::SPACE_4))
-            .pb(rem(spacing::SPACE_2))
-            .m3_type(typography::BODY_SMALL)
-            .text_color(color(scheme.on_surface_variant))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rem(6.0))
-                    .child(
-                        sample("مثلا")
-                            .relative()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(rem(4.0))
-                                    .right(rem(4.0))
-                                    .top(gpui::relative(0.55))
-                                    .h(px(1.0))
-                                    .bg(color(scheme.on_tertiary_container)),
-                            )
-                            .bg(color(scheme.tertiary_container))
-                            .text_color(color(scheme.on_tertiary_container)),
-                    )
-                    .child("Will be removed"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rem(6.0))
-                    .child(
-                        sample("مثلا")
-                            .border_1()
-                            .border_dashed()
-                            .border_color(color(scheme.outline)),
-                    )
-                    .child("Kept by you"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rem(6.0))
-                    .child(sample("مثلا").border_2().border_color(color(scheme.primary)))
-                    .child("Reviewing now"),
-            )
-            .child("Click a highlight to review it, or a word to seek");
-        let mut transcript = panel(scheme)
+        let notice = review.notice.clone();
+        let probe = width_probe(&review.width, &list);
+        let transcript = panel(scheme)
             .flex_1()
             .min_w_0()
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
+                    .flex_none()
                     .items_center()
-                    .gap(rem(spacing::SPACE_3))
-                    .px(rem(spacing::SPACE_4))
-                    .py(rem(spacing::SPACE_3))
+                    .gap(rem(12.0))
                     .child(
-                        label(typography::TITLE_MEDIUM, scheme.on_surface, "Transcript").flex_1(),
+                        heading(if session.transcribed {
+                            "Transcript"
+                        } else {
+                            "Pauses by clip"
+                        })
+                        .flex_1(),
                     )
-                    .child(views),
+                    .child(show.w_auto().flex_none()),
             )
-            .child(legend);
-        if !transcribed {
-            transcript = transcript.child(
-                div().px(rem(spacing::SPACE_4)).pb(rem(spacing::SPACE_2)).child(notice_box(
-                    scheme,
-                    Symbol::Info,
-                    "Filler words were off, so the speech wasn't transcribed. Pauses are listed by clip.",
-                )),
+            .child(
+                // The list lays items out at its full bounds, so its rows pad themselves.
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(probe)
+                    .child(
+                        gpui::list(
+                            list,
+                            cx.processor(|root: &mut Self, index: usize, window, cx| {
+                                root.render_paragraph(index, window, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .h_full(),
+                    ),
             );
-        }
-        transcript = transcript.child(
-            // The list lays items out at its full bounds, so pad a wrapper instead.
+        let current = self.current_card(scheme, window, cx);
+        let pauses = self.pause_rules(scheme, window, cx);
+        let fillers = self.filler_rules(scheme, window, cx);
+        let rules = scroll_column()
+            .gap(rem(14.0))
+            .children(notice.map(|notice| m3::caption(notice, scheme)))
+            .child(pauses)
+            .child(fillers);
+        columns(
+            transcript,
             div()
-                .flex_1()
+                .w(rem(SIDE_WIDTH))
+                .flex_none()
                 .min_h_0()
                 .flex()
-                .relative()
-                .px(rem(spacing::SPACE_4))
-                .pt(rem(spacing::SPACE_2))
-                .child(width_probe(&width, &list))
-                .child(
-                    gpui::list(
-                        list,
-                        cx.processor(|root: &mut Self, index: usize, window, cx| {
-                            root.render_paragraph(index, window, cx)
-                        }),
-                    )
-                    .flex_1()
-                    .min_w_0()
-                    .h_full(),
-                ),
-        );
-
-        let current = self.current_card(scheme, window, cx);
-        columns(aside, transcript, current)
+                .flex_col()
+                .gap(rem(14.0))
+                .child(current)
+                .child(panel(scheme).flex_1().child(rules)),
+        )
     }
 
     fn render_paragraph(&self, index: usize, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -1614,618 +971,387 @@ impl ScissorsRoot {
         let Some(paragraph) = review.session.paragraphs.get(index) else {
             return div().into_any_element();
         };
-        // The list's width less the timestamp column and the gap beside it.
-        let rem_size = window.rem_size();
-        let width =
-            review.width.get() - rem(TIMESTAMP_WIDTH + spacing::SPACE_3).to_pixels(rem_size);
-        let words = paragraph_text(&scheme, review, rules, index, width, window, cx);
-        transcript_row(
-            index,
-            paragraph.rtl,
-            paragraph.time,
-            scheme.on_surface_variant,
-            words,
-        )
-        .pb(rem(spacing::SPACE_5))
-        .into_any_element()
+        let width = review.width.get() - rem(2.0 * PARAGRAPH_INSET).to_pixels(window.rem_size());
+        let heard = (review.preview.is_some() && self.preview_ui.playback.is_playing())
+            .then(|| heard_token(&paragraph.tokens, self.preview_ui.playback.current_time()))
+            .flatten();
+        let words = paragraph_text(&scheme, review, rules, index, width, heard, window, cx);
+        let time = labels::format_timecode(paragraph.time, self.project_frame_rate());
+        let clip = review.session.track.iter().rfind(|clip| {
+            Duration::from_millis(clip.offset).as_secs_f64() <= paragraph.time + 1e-6
+        });
+        let caption = clip.map_or_else(
+            || time.clone(),
+            |clip| format!("{}, {time}", clip_name(&clip.path)),
+        );
+        // List items otherwise shrink to their longest line.
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .px(rem(PARAGRAPH_INSET))
+            .pb(rem(26.0))
+            .child(
+                div()
+                    .flex()
+                    .mb(rem(6.0))
+                    .when(paragraph.rtl, Styled::justify_end)
+                    .child(
+                        m3::caption(caption, &scheme)
+                            .debug_selector(|| format!("cleanup-timestamp-{index}")),
+                    ),
+            )
+            .child(words)
+            .into_any_element()
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The suggestion card lays out its frame, details and decision controls."
-    )]
+    /// The current suggestion: its frame, stepping and listening, and the decision.
     fn current_card(
         &self,
         scheme: &ColorScheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let rules = &self.project.cleanup.rules;
-        let card = panel(scheme).flex_none().w(rem(400.0));
+        let card = panel(scheme).flex_none();
         let Some(review) = self.review() else {
             return card;
         };
         let session = &review.session;
+        let rules = &self.project.cleanup.rules;
         let shown = session.shown(review.show, rules);
-        let Some(index) = review
+        let current = review
             .current
-            .filter(|&index| index < session.entries.len())
-        else {
-            return card.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rem(spacing::SPACE_3))
-                    .p(rem(spacing::SPACE_4))
-                    .child(self.frame(scheme, None))
-                    .child(label(
-                        typography::TITLE_MEDIUM,
-                        scheme.on_surface,
-                        "Nothing to review",
-                    ))
-                    .child(label(
-                        typography::BODY_MEDIUM,
-                        scheme.on_surface_variant,
-                        "The scan found no pauses or filler words that match your settings.",
-                    )),
-            );
-        };
-        let entry = &session.entries[index];
-        let fate = session.fate(index, rules);
-        let playing = review.preview.map(|preview| preview.cut);
-        let (container, content, symbol) = match entry.kind {
-            Kind::Pause => (
-                scheme.secondary_container,
-                scheme.on_secondary_container,
-                Symbol::Pause,
-            ),
-            Kind::Filler | Kind::Unsure => (
-                scheme.tertiary_container,
-                scheme.on_tertiary_container,
-                Symbol::ChatBubble,
-            ),
-        };
-        let position = shown
-            .iter()
-            .position(|&other| other == index)
-            .map(|at| format!("{} of {} shown", count(at + 1), count(shown.len())))
-            .unwrap_or_default();
-        let status = match fate {
-            Fate::Keep => "You're keeping this one.",
-            Fate::Remove if entry.kind == Kind::Pause && rules.shorten => {
-                "Will be shortened to 0.2 s."
-            }
-            Fate::Remove => "Will be removed.",
-            Fate::Off => "Not selected by your settings.",
-        };
-        let caption = session.context(index).map(|(_, tokens)| {
-            div()
-                .w_full()
-                .text_center()
-                .line_clamp(2)
-                .child(join(&pieces(review, rules, &tokens, true)))
-        });
-        let word = entry.word.clone();
-        let listen = Button::new(
-            "cleanup-listen",
-            if playing == Some(false) {
-                "Stop"
-            } else {
-                "Listen"
-            },
-            ButtonVariant::Tonal,
-        )
-        .icon(if playing == Some(false) {
-            Symbol::Stop
+            .filter(|&index| index < session.entries.len() && !shown.is_empty());
+        let card = if let Some(index) = current {
+            card.children(self.current_suggestion(index, &shown, scheme, window, cx))
         } else {
-            Symbol::PlayArrow
-        })
-        .build(scheme, window, cx)
-        .debug_selector(|| "cleanup-listen".into())
-        .on_click(cx.listener(|root, _, _, cx| {
-            root.toggle_listen(false, cx);
-            cx.notify();
-        }));
-        let hear_cut = Button::new(
-            "cleanup-hear-cut",
-            if playing == Some(true) {
-                "Stop"
-            } else {
-                "Hear it cut"
-            },
-            ButtonVariant::Text,
-        )
-        .icon(if playing == Some(true) {
-            Symbol::Stop
-        } else {
-            Symbol::ContentCut
-        })
-        .build(scheme, window, cx)
-        .debug_selector(|| "cleanup-hear-cut".into())
-        .on_click(cx.listener(|root, _, _, cx| {
-            root.toggle_listen(true, cx);
-            cx.notify();
-        }));
-        let decide = |id: &'static str,
-                      text: &'static str,
-                      symbol: Symbol,
-                      chosen: bool,
-                      value: Fate,
-                      window: &mut Window,
-                      cx: &mut Context<Self>| {
-            div().flex_1().child(
-                Button::new(
-                    id,
-                    text,
-                    if chosen {
-                        ButtonVariant::Filled
-                    } else {
-                        ButtonVariant::Outlined
-                    },
-                )
-                .icon(symbol)
-                .selected(chosen)
-                .build(scheme, window, cx)
-                .w_full()
-                .debug_selector(move || id.into())
-                .on_click(cx.listener(move |root, _, _, cx| {
-                    root.decide_entry(value, cx);
-                    cx.notify();
-                })),
-            )
+            card.child(div().text_color(color(scheme.on_surface_variant)).child(
+                match review.show {
+                    _ if !shown.is_empty() => "Choose a mark in the transcript to review it.",
+                    Show::Unsure => "Nothing here needs a second listen.",
+                    Show::Kept => "Nothing kept yet. Suggestions you keep show up here.",
+                    Show::All => "Nothing to remove. Try a shorter pause or add a filler word.",
+                },
+            ))
         };
-        let step = |id: &'static str,
-                    symbol: Symbol,
-                    text: &'static str,
-                    forward: bool,
-                    window: &mut Window,
-                    cx: &mut Context<Self>| {
-            IconButton::new(id, symbol, text)
-                .variant(IconButtonVariant::Outlined)
-                .build(scheme, window, cx)
-                .debug_selector(move || id.into())
-                .on_click(cx.listener(move |root, _, _, cx| {
-                    root.step_entry(forward, cx);
-                    cx.notify();
-                }))
-        };
-        let row = || div().flex().items_center().gap(rem(spacing::SPACE_2));
         card.child(
             div()
-                .id("cleanup-current")
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(rem(spacing::SPACE_3))
                 .flex()
-                .flex_col()
-                .gap(rem(spacing::SPACE_3))
-                .child(self.frame(scheme, caption))
+                .items_center()
+                .gap(rem(12.0))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rem(spacing::SPACE_3))
-                        .child(badge(symbol, container, content, 40.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(label(
-                                    typography::TITLE_MEDIUM,
-                                    scheme.on_surface,
-                                    entry.title(),
-                                ))
-                                .child(label(
-                                    typography::BODY_MEDIUM,
-                                    scheme.on_surface_variant,
-                                    format!(
-                                        "{}, {:.1} s long",
-                                        clock(entry.range.0, true),
-                                        entry.range.1 - entry.range.0
-                                    ),
-                                )),
+                    div().flex_1().min_w_0().child(
+                        m3::Checkbox::new(
+                            "cleanup-auto",
+                            "Go to the next one after deciding",
+                            review.auto,
                         )
-                        .child(label(
-                            typography::BODY_SMALL,
-                            scheme.on_surface_variant,
-                            position,
-                        )),
-                )
-                .children((entry.kind == Kind::Unsure).then(|| {
-                    notice_box(
-                        scheme,
-                        Symbol::Help,
-                        "This might be a real word or background noise. Listen before deciding.",
-                    )
-                }))
-                .child(row().child(listen).child(hear_cut))
-                .child(
-                    row()
-                        .child(step(
-                            "cleanup-prev",
-                            Symbol::ChevronLeft,
-                            "Previous suggestion",
-                            false,
-                            window,
-                            cx,
-                        ))
-                        .child(decide(
-                            "cleanup-keep",
-                            "Keep",
-                            Symbol::Check,
-                            fate == Fate::Keep,
-                            Fate::Keep,
-                            window,
-                            cx,
-                        ))
-                        .child(decide(
-                            "cleanup-remove",
-                            "Remove",
-                            Symbol::ContentCut,
-                            fate == Fate::Remove,
-                            Fate::Remove,
-                            window,
-                            cx,
-                        ))
-                        .child(step(
-                            "cleanup-next",
-                            Symbol::ChevronRight,
-                            "Next suggestion",
-                            true,
-                            window,
-                            cx,
-                        )),
-                )
-                .child(label(
-                    typography::BODY_MEDIUM,
-                    scheme.on_surface_variant,
-                    status,
-                ))
-                .child(label(
-                    typography::BODY_SMALL,
-                    scheme.on_surface_variant,
-                    "Space listens. Left and right step. K keeps, X removes.",
-                ))
-                .child(divider(scheme))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rem(spacing::SPACE_3))
-                        .min_h(rem(48.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(label(
-                                    typography::BODY_MEDIUM,
-                                    scheme.on_surface,
-                                    "Jump to the next one",
-                                ))
-                                .child(label(
-                                    typography::BODY_SMALL,
-                                    scheme.on_surface_variant,
-                                    "After you keep or remove",
-                                )),
-                        )
-                        .child(
-                            Switch::new("cleanup-auto", "Jump to the next one", review.auto)
-                                .build(scheme, window, cx)
-                                .debug_selector(|| "cleanup-auto".into())
-                                .on_click(cx.listener(|root, _, _, cx| {
-                                    if let Some(review) = root.review_mut() {
-                                        review.auto = !review.auto;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
+                        .build(scheme, window, cx)
+                        .debug_selector(|| "cleanup-auto".into())
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            if let Some(review) = root.review_mut() {
+                                review.auto = !review.auto;
+                            }
+                            cx.notify();
+                        })),
+                    ),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rem(spacing::SPACE_3))
-                        .min_h(rem(48.0))
-                        .child(
-                            label(
-                                typography::BODY_MEDIUM,
-                                scheme.on_surface,
-                                word.as_ref().map_or_else(
-                                    || "Every match of this kind".to_owned(),
-                                    |word| format!("Every «{word}» in this video"),
-                                ),
-                            )
-                            .flex_1(),
-                        )
-                        .child(
-                            Button::new("cleanup-keep-all", "Keep all", ButtonVariant::Outlined)
-                                .size(ButtonSize::ExtraSmall)
-                                .enabled(word.is_some())
-                                .build(scheme, window, cx)
-                                .debug_selector(|| "cleanup-keep-all".into())
-                                .on_click(cx.listener(|root, _, _, cx| {
-                                    root.keep_every_word();
-                                    cx.notify();
-                                })),
-                        ),
+                    Button::new("cleanup-undo", "Undo", ButtonVariant::Tonal)
+                        .enabled(session.can_undo())
+                        .build(scheme, window, cx)
+                        .debug_selector(|| "cleanup-undo".into())
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.undo_decision(cx);
+                            cx.notify();
+                        })),
                 ),
         )
     }
 
-    /// The V1 overview along the bottom: a ruler, the suggestions and the clips.
     #[expect(
         clippy::too_many_lines,
-        reason = "The strip draws its legend, ruler, markers, clips and scan overlay."
+        reason = "The card shows one suggestion with everything that can be done to it."
     )]
+    fn current_suggestion(
+        &self,
+        index: usize,
+        shown: &[usize],
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Div> {
+        let Some(review) = self.review() else {
+            return Vec::new();
+        };
+        let entry = &review.session.entries[index];
+        let fate = review.session.fate(index, &self.project.cleanup.rules);
+        let playing = review.preview.map(|preview| preview.cut);
+        let at = shown.iter().position(|&other| other == index);
+        let button = |id: &'static str,
+                      label: SharedString,
+                      enabled: bool,
+                      selected: Option<bool>,
+                      act: fn(&mut Self, &mut Context<Self>),
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+            Button::new(id, label, ButtonVariant::Tonal)
+                .enabled(enabled)
+                .selected(selected == Some(true))
+                .build(scheme, window, cx)
+                .when_some(selected, |button, selected| {
+                    button.aria_toggled(gpui::Toggled::from(selected))
+                })
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    act(root, cx);
+                    cx.notify();
+                }))
+        };
+        let listen_label = |cut: bool, label: &'static str| {
+            if playing == Some(cut) { "Stop" } else { label }.into()
+        };
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(rem(6.0))
+            .child(view::mark(entry.kind, fate == Fate::Keep, scheme))
+            .child(heading(entry.title()).flex_1())
+            .children(at.map(|at| {
+                m3::caption(
+                    format!("{} of {}", count(at + 1), count(shown.len())),
+                    scheme,
+                )
+                .flex_none()
+            }));
+        let time = format!(
+            "{}, {}",
+            labels::format_timecode(entry.range.0, self.project_frame_rate()),
+            labels::format_length(entry.range.1 - entry.range.0)
+        );
+        let step = |forward: bool| {
+            at.is_none_or(|at| {
+                if forward {
+                    at + 1 < shown.len()
+                } else {
+                    at > 0
+                }
+            })
+        };
+        let listen = div()
+            .flex()
+            .gap(rem(6.0))
+            .child(button(
+                "cleanup-prev",
+                "Previous".into(),
+                step(false),
+                None,
+                |root, cx| root.step_entry(false, cx),
+                window,
+                cx,
+            ))
+            .child(
+                button(
+                    "cleanup-listen",
+                    listen_label(false, "Listen"),
+                    true,
+                    None,
+                    |root, cx| root.toggle_listen(false, cx),
+                    window,
+                    cx,
+                )
+                .flex_1()
+                .px_0(),
+            )
+            .child(
+                button(
+                    "cleanup-hear-cut",
+                    listen_label(true, "Hear it cut"),
+                    true,
+                    None,
+                    |root, cx| root.toggle_listen(true, cx),
+                    window,
+                    cx,
+                )
+                .flex_1()
+                .px_0(),
+            )
+            .child(button(
+                "cleanup-next",
+                "Next".into(),
+                step(true),
+                None,
+                |root, cx| root.step_entry(true, cx),
+                window,
+                cx,
+            ));
+        let decide = div()
+            .flex()
+            .gap(rem(6.0))
+            .child(
+                button(
+                    "cleanup-keep",
+                    "Keep".into(),
+                    true,
+                    Some(fate == Fate::Keep),
+                    |root, cx| root.decide_entry(Fate::Keep, cx),
+                    window,
+                    cx,
+                )
+                .flex_1(),
+            )
+            .child(
+                button(
+                    "cleanup-remove",
+                    "Remove".into(),
+                    true,
+                    Some(fate == Fate::Remove),
+                    |root, cx| root.decide_entry(Fate::Remove, cx),
+                    window,
+                    cx,
+                )
+                .flex_1(),
+            );
+        let mut rows = vec![title, self.frame(scheme, time), listen, decide];
+        if let Some(word) = &entry.word {
+            // Isolate the word, which can read right to left inside the label.
+            rows.push(
+                div().flex().child(
+                    button(
+                        "cleanup-keep-all",
+                        format!("Keep every \u{2068}{word}\u{2069}").into(),
+                        true,
+                        None,
+                        |root, _| root.keep_every_word(),
+                        window,
+                        cx,
+                    )
+                    .flex_1(),
+                ),
+            );
+        }
+        rows
+    }
+
+    /// The preview at the playhead, filling a wide still, with the suggestion's time over it.
+    fn frame(&self, scheme: &ColorScheme, time: String) -> gpui::Div {
+        const ASPECT: f32 = 16.0 / 6.6;
+        let image = self.preview_render_image().and_then(|image| {
+            crate::app::preview_panel::preview_still(image, self.preview_ui.render_presentation)
+        });
+        div()
+            .relative()
+            .flex_none()
+            .w_full()
+            .aspect_ratio(ASPECT)
+            .overflow_hidden()
+            .bg(color(scheme.surface_container))
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(image.map(|(image, aspect)| {
+                let cover = div().relative().flex_none().aspect_ratio(aspect);
+                if aspect < ASPECT {
+                    cover.w_full()
+                } else {
+                    cover.h_full()
+                }
+                .child(image)
+            }))
+            .child(filmstrip::corner_mask(
+                color(scheme.surface_container_low),
+                shape::CORNER_SMALL,
+                true,
+            ))
+            .child(
+                m3::media_tag(time, scheme)
+                    .absolute()
+                    .left(rem(8.0))
+                    .bottom(rem(8.0)),
+            )
+    }
+
+    /// V1 along the bottom: its pictures, how far a scan got, or where the suggestions are.
     fn cleanup_strip(
         &self,
         scheme: &ColorScheme,
         track: &Track,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let cleanup = &self.project.cleanup;
-        let ruler_row = div()
+        let picking = matches!(cleanup.stage, Stage::Setup | Stage::Paused(_));
+        let clips: Vec<_> = track
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| strip_clip(track, clip, index, picking, scheme, cx))
+            .collect();
+        let lane = div()
+            .id("cleanup-lane")
+            .debug_selector(|| "cleanup-lane".into())
             .relative()
-            .h(rem(16.0))
-            .m3_type(typography::LABEL_SMALL)
-            .text_color(color(scheme.on_surface_variant))
-            .children(ruler(track.duration).into_iter().map(|time| {
-                div()
-                    .absolute()
-                    .left(gpui::relative(track.fraction(time)))
-                    .child(if time == 0.0 {
-                        "0:00".to_owned()
-                    } else {
-                        clock(time, false)
-                    })
-            }));
-        let clips = div()
-            .relative()
-            .h(rem(48.0))
-            .rounded(rem(6.0))
-            .bg(color(scheme.surface_container))
-            .overflow_hidden()
-            .children(track.clips.iter().enumerate().map(|(index, clip)| {
-                let left = track.fraction(clip.start);
-                let width = (track.fraction(clip.end) - left).max(0.0);
-                let (fill, text) = if clip.selected {
-                    (scheme.secondary_container, scheme.on_secondary_container)
-                } else {
-                    (scheme.surface_container_high, scheme.on_surface_variant)
-                };
-                let block = div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(gpui::relative(left))
-                    .w(gpui::relative(width))
-                    .rounded(rem(6.0))
-                    .bg(color(fill))
-                    .border_1()
-                    .border_color(color(scheme.surface_container_low))
-                    .overflow_hidden();
-                if matches!(cleanup.stage, Stage::Setup) {
-                    let hover = state::state_layer(fill, text, state::HOVER_OPACITY);
-                    return block.child(
-                        clip.toggle(index, true, scheme, window, cx)
-                            .min_h_0()
-                            .h_full()
-                            .px(rem(spacing::SPACE_2))
-                            .gap(rem(spacing::SPACE_2))
-                            .m3_type(typography::LABEL_MEDIUM)
-                            .text_color(color(text))
-                            .hover(move |style| style.bg(color(hover))),
-                    );
-                }
-                block
-                    .px(rem(spacing::SPACE_2))
-                    .py(rem(spacing::SPACE_1))
-                    .child(
-                        label(
-                            typography::LABEL_MEDIUM,
-                            text,
-                            if clip.selected {
-                                clip.name.clone()
-                            } else {
-                                format!("Skipped · {}", clip.name).into()
-                            },
-                        )
-                        .whitespace_nowrap()
-                        .truncate(),
-                    )
-            }));
-        let strip = div()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(rem(6.0))
-            .mx(rem(spacing::SPACE_4))
-            .mt(rem(spacing::SPACE_2))
-            .mb(rem(spacing::SPACE_4))
-            .px(rem(spacing::SPACE_4))
-            .pt(rem(spacing::SPACE_2))
-            .pb(rem(spacing::SPACE_3))
-            .rounded(rem(shape::CORNER_LARGE))
-            .bg(color(scheme.surface_container_low));
-        let legend = |token: theme::RgbaToken, text: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(rem(6.0))
-                .m3_type(typography::BODY_SMALL)
-                .text_color(color(scheme.on_surface_variant))
-                .child(div().size(rem(10.0)).rounded(rem(2.0)).bg(color(token)))
-                .child(text)
-        };
-        match &cleanup.stage {
-            Stage::Setup | Stage::Paused(_) => strip
-                .child(ruler_row)
-                .child(
-                    div()
-                        .h(rem(28.0))
-                        .rounded(rem(6.0))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(color(scheme.outline_variant))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(label(
-                            typography::BODY_SMALL,
-                            scheme.on_surface_variant,
-                            "Click a clip below to include it in the scan or skip it",
-                        )),
-                )
-                .child(clips),
+            .h(rem(STRIP_HEIGHT))
+            .children(clips);
+        let (note, time, lane) = match &cleanup.stage {
+            Stage::Setup | Stage::Paused(_) => (
+                "V1. Click a clip to include or skip it.".to_owned(),
+                track.duration,
+                lane,
+            ),
             Stage::Scanning(progress) => {
                 let status = progress.lock().unwrap().clone();
                 let done = match status.step {
-                    0 => 0.0,
-                    1 if status.transcribes => status.fraction,
+                    0 if status.transcribes => 0.0,
+                    0 | 1 => status.fraction,
                     _ => 1.0,
                 };
-                let done = track.fraction(track.scan_position(done));
-                strip.child(ruler_row).child(
-                    div()
-                        .relative()
-                        .flex()
-                        .flex_col()
-                        .gap(rem(spacing::SPACE_1))
-                        .child(
+                let reached = track.scan_position(done);
+                (
+                    format!("Scanned up to {}", track.timecode(reached)),
+                    track.duration,
+                    lane.when(done < 1.0, |lane| {
+                        lane.child(
                             div()
-                                .h(rem(28.0))
-                                .rounded(rem(6.0))
-                                .bg(color(scheme.surface_container)),
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .left(gpui::relative(track.fraction(reached)))
+                                .bg(color(scheme.media_scrim.with_alpha(0.72)))
+                                .rounded_r(rem(shape::CORNER_SMALL))
+                                .border_l(rem(3.0))
+                                .border_color(color(scheme.on_media_scrim)),
                         )
-                        .child(clips)
-                        .when(done < 1.0, |area| {
-                            area.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .right_0()
-                                    .left(gpui::relative(done))
-                                    .rounded(rem(6.0))
-                                    .bg(color(scheme.surface.with_alpha(0.72)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .overflow_hidden()
-                                    .child(
-                                        label(
-                                            typography::BODY_SMALL,
-                                            scheme.on_surface_variant,
-                                            "Not scanned yet",
-                                        )
-                                        .whitespace_nowrap(),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(rem(-4.0))
-                                    .bottom(rem(-4.0))
-                                    .left(gpui::relative(done))
-                                    .w(px(2.0))
-                                    .bg(color(scheme.primary)),
-                            )
-                        }),
+                    }),
                 )
             }
             Stage::Reviewing(review) => {
-                let rules = &cleanup.rules;
-                let session = &review.session;
-                let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::clone(&review_lane(review));
-                let markers = (0..session.entries.len()).filter_map(|index| {
-                    let fate = session.fate(index, rules);
-                    if fate == Fate::Off {
-                        return None;
-                    }
-                    let entry = &session.entries[index];
-                    let token = match (fate, entry.kind) {
-                        (Fate::Keep, _) => scheme.outline,
-                        (_, Kind::Pause) => scheme.secondary,
-                        _ => scheme.tertiary,
-                    };
-                    let current = review.current == Some(index);
-                    Some(
-                        div()
-                            .absolute()
-                            .top(rem(if current { 0.0 } else { 4.0 }))
-                            .bottom(rem(if current { 0.0 } else { 4.0 }))
-                            .left(gpui::relative(track.fraction(entry.range.0)))
-                            .w(rem(if current { 6.0 } else { 3.0 }))
-                            .rounded(rem(1.0))
-                            .bg(color(if current { scheme.primary } else { token })),
-                    )
-                });
-                let lane_bounds = Rc::clone(&bounds);
-                let duration = track.duration;
-                let lane = div()
-                    .id("cleanup-lane")
-                    .relative()
-                    .h(rem(28.0))
-                    .rounded(rem(6.0))
-                    .bg(color(scheme.surface_container))
-                    .cursor_pointer()
-                    .child(
-                        gpui::canvas(
-                            move |area, _, _| lane_bounds.set(Some(area)),
-                            |_, (), _, _| {},
-                        )
-                        .absolute()
-                        .size_full(),
-                    )
-                    .children(markers)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |root, event: &MouseDownEvent, _, cx| {
-                            let Some(area) = bounds.get() else {
-                                return;
-                            };
-                            let width = area.size.width.as_f32();
-                            if width <= 0.0 {
-                                return;
-                            }
-                            let fraction = ((event.position.x - area.origin.x).as_f32() / width)
-                                .clamp(0.0, 1.0);
-                            root.select_nearest(f64::from(fraction) * duration, cx);
-                            cx.notify();
-                        }),
-                    );
-                strip
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rem(spacing::SPACE_4))
-                            .min_h(rem(32.0))
-                            .child(
-                                label(
-                                    typography::TITLE_SMALL,
-                                    scheme.on_surface,
-                                    "Where the cuts are",
-                                )
-                                .flex_1(),
-                            )
-                            .child(legend(scheme.secondary, "Pause"))
-                            .child(legend(scheme.tertiary, "Filler word"))
-                            .child(legend(scheme.outline, "Kept")),
-                    )
-                    .child(ruler_row)
-                    .child(lane)
-                    .child(clips)
+                let now = self.preview_ui.playback.current_time();
+                (
+                    "Striped is a pause, solid a filler word, dotted unsure, dashed kept"
+                        .to_owned(),
+                    now,
+                    review_lane(lane, review, &cleanup.rules, track, now, scheme, cx),
+                )
             }
-        }
+        };
+        m3::panel(scheme)
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(rem(8.0))
+            .px(rem(20.0))
+            .py(rem(16.0))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(rem(12.0))
+                    .child(m3::caption(note, scheme).min_w_0().truncate())
+                    .child(m3::caption(track.timecode(time), scheme).flex_none()),
+            )
+            .child(lane)
     }
 
     /// Selects the shown suggestion nearest a project time, from a click on the overview.
@@ -2264,86 +1390,276 @@ impl ScissorsRoot {
     }
 }
 
-fn review_lane(review: &Review) -> Rc<Cell<Option<Bounds<Pixels>>>> {
-    Rc::clone(&review.lane)
-}
-
-fn columns(left: gpui::Div, middle: gpui::Div, right: gpui::Div) -> gpui::Div {
-    div()
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .gap(rem(spacing::SPACE_2))
-        .px(rem(spacing::SPACE_4))
-        .overflow_hidden()
-        .child(left)
-        .child(middle)
-        .child(right)
-}
-
-fn notice_box(scheme: &ColorScheme, symbol: Symbol, text: impl Into<SharedString>) -> gpui::Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(rem(spacing::SPACE_2))
-        .px(rem(spacing::SPACE_3))
-        .py(rem(spacing::SPACE_2))
-        .rounded(rem(shape::CORNER_MEDIUM))
-        .bg(color(scheme.surface_container_high))
-        .child(m3::m3_icon(symbol, false, 18.0, color(scheme.primary)))
-        .child(label(typography::BODY_MEDIUM, scheme.on_surface, text).flex_1())
-}
-
-fn changed(scheme: &ColorScheme, window: &mut Window, cx: &mut Context<ScissorsRoot>) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(rem(spacing::SPACE_4))
-        .child(label(typography::TITLE_MEDIUM, scheme.on_surface, CHANGED))
+/// A clip on the overview. Clicking it during setup includes or skips it.
+fn strip_clip(
+    track: &Track,
+    clip: &Clip,
+    index: usize,
+    picking: bool,
+    scheme: &ColorScheme,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Stateful<gpui::Div> {
+    let left = track.fraction(clip.start);
+    let width = (track.fraction(clip.end) - left).max(0.0);
+    let pictures = clip.pictures(STRIP_HEIGHT, scheme, cx);
+    let tag: SharedString = if clip.selected {
+        clip.name.clone()
+    } else {
+        "Skipped".into()
+    };
+    let block = div()
+        .id(("cleanup-strip", index))
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(gpui::relative(left))
+        .w(gpui::relative(width))
         .child(
-            Button::new("cleanup-rescan", "Scan again", ButtonVariant::Filled)
-                .icon(Symbol::GraphicEq)
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .right(px(2.0))
+                .overflow_hidden()
+                .bg(color(scheme.lane))
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(!clip.selected, |pictures| pictures.opacity(SKIPPED_OPACITY))
+                        .children(pictures),
+                )
+                .child(filmstrip::corner_mask(
+                    color(scheme.surface_container_low),
+                    shape::CORNER_SMALL,
+                    true,
+                ))
+                .child(
+                    m3::media_tag(tag, scheme)
+                        .absolute()
+                        .left(rem(6.0))
+                        .top(rem(6.0)),
+                ),
+        );
+    if !picking {
+        return block;
+    }
+    let id = clip.id.clone();
+    m3::apply_accessible(
+        block
+            .debug_selector(move || format!("cleanup-strip-{index}"))
+            .cursor_pointer()
+            .on_click(cx.listener(move |root, _, _, cx| {
+                root.toggle_cleanup_clip(&id);
+                root.project
+                    .cleanup
+                    .clip_scroll
+                    .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+                cx.notify();
+            })),
+        gpui::Role::CheckBox,
+        clip.name.clone(),
+        true,
+        None,
+        scheme,
+    )
+    .aria_toggled(gpui::Toggled::from(clip.selected))
+}
+
+/// Suggestions and the playhead over the overview. A click selects the nearest suggestion.
+fn review_lane(
+    lane: gpui::Stateful<gpui::Div>,
+    review: &Review,
+    rules: &review::Rules,
+    track: &Track,
+    now: f64,
+    scheme: &ColorScheme,
+    cx: &Context<ScissorsRoot>,
+) -> gpui::Stateful<gpui::Div> {
+    let session = &review.session;
+    let bands = (0..session.entries.len())
+        // The current band draws last, over any neighbour it touches.
+        .filter(|&index| review.current != Some(index))
+        .chain(
+            review
+                .current
+                .filter(|&index| index < session.entries.len()),
+        )
+        .filter(|&index| session.fate(index, rules) != Fate::Off)
+        .map(|index| {
+            let entry = &session.entries[index];
+            let left = track.fraction(entry.range.0);
+            view::band_shape(
+                entry.kind,
+                session.fate(index, rules) == Fate::Keep,
+                review.current == Some(index),
+                scheme,
+            )
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(gpui::relative(left))
+            .w(gpui::relative(track.fraction(entry.range.1) - left))
+            .min_w(rem(if review.current == Some(index) {
+                10.0
+            } else {
+                6.0
+            }))
+        });
+    let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::clone(&review.lane);
+    let painted = Rc::clone(&bounds);
+    let duration = track.duration;
+    lane.cursor_pointer()
+        .child(
+            gpui::canvas(move |area, _, _| painted.set(Some(area)), |_, (), _, _| {})
+                .absolute()
+                .size_full(),
+        )
+        .children(bands)
+        .child(
+            div()
+                .absolute()
+                .top(rem(-4.0))
+                .bottom(rem(-4.0))
+                .left(gpui::relative(track.fraction(now)))
+                .ml(rem(-1.5))
+                .w(rem(3.0))
+                .rounded(rem(2.0))
+                .bg(color(scheme.on_surface)),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, event: &MouseDownEvent, _, cx| {
+                let Some(area) = bounds.get() else {
+                    return;
+                };
+                let width = area.size.width.as_f32();
+                if width <= 0.0 {
+                    return;
+                }
+                let fraction =
+                    ((event.position.x - area.origin.x).as_f32() / width).clamp(0.0, 1.0);
+                root.select_nearest(f64::from(fraction) * duration, cx);
+                cx.notify();
+            }),
+        )
+}
+
+/// A 40px row with a rule's name and its switch.
+fn rule_switch(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    flip: fn(&mut review::Rules),
+    scheme: &ColorScheme,
+    window: &mut Window,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .min_h(rem(40.0))
+        .m3_type(typography::LABEL_LARGE)
+        .child(label)
+        .child(
+            Switch::new(id, label, checked)
                 .build(scheme, window, cx)
-                .debug_selector(|| "cleanup-rescan".into())
-                .on_click(cx.listener(|root, _, _, cx| {
-                    root.project.cleanup.stage = Stage::Setup;
+                .debug_selector(move || id.into())
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    flip(&mut root.project.cleanup.rules);
                     cx.notify();
                 })),
         )
 }
 
-/// The timestamp column beside each paragraph, in rems.
-const TIMESTAMP_WIDTH: f32 = 72.0;
-
-/// List items otherwise shrink to their longest line. Give the timestamp the
-/// same fixed column at the reading edge during loading and review.
-fn transcript_row(
-    index: usize,
-    rtl: bool,
-    time: f64,
-    ink: theme::RgbaToken,
-    content: gpui::Div,
-) -> gpui::Div {
-    let timestamp = label(typography::BODY_SMALL, ink, clock(time, false))
-        .debug_selector(|| format!("cleanup-timestamp-{index}"))
-        .flex_none()
-        .w(rem(TIMESTAMP_WIDTH))
-        .whitespace_nowrap()
-        .line_height(rem(28.0))
-        .when(rtl, Styled::text_right);
+fn columns(main: gpui::Div, side: gpui::Div) -> gpui::Div {
     div()
-        .w_full()
-        .min_w_0()
         .flex()
-        .when(rtl, Styled::flex_row_reverse)
-        .gap(rem(spacing::SPACE_3))
-        .child(timestamp)
-        .child(content.flex_1().min_w_0())
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .gap(rem(14.0))
+        .child(main)
+        .child(side)
+}
+
+fn side(scheme: &ColorScheme, content: gpui::Stateful<gpui::Div>) -> gpui::Div {
+    panel(scheme).flex_none().w(rem(SIDE_WIDTH)).child(content)
+}
+
+fn scroll_column() -> gpui::Stateful<gpui::Div> {
+    div()
+        .id("cleanup-rules")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+}
+
+fn side_panel(title: &'static str) -> gpui::Stateful<gpui::Div> {
+    scroll_column().gap(rem(20.0)).child(heading(title))
+}
+
+fn clip_name(path: &str) -> String {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map_or_else(|| path.into(), std::ffi::OsStr::to_string_lossy);
+    labels::display_name(&name).to_owned()
+}
+
+/// `8.4 s`, or `0:02:10` once seconds stop being readable.
+pub(super) fn length(seconds: f64) -> String {
+    if seconds < 60.0 {
+        labels::format_length(seconds)
+    } else {
+        clock(seconds, false)
+    }
+}
+
+fn time_left(seconds: Option<f64>) -> String {
+    match seconds {
+        None => "Working out the time left".to_owned(),
+        Some(seconds) if seconds >= 60.0 => {
+            format!("About {:.0} min left", (seconds / 60.0).ceil())
+        }
+        Some(seconds) => format!("About {:.0} s left", seconds.max(1.0).ceil()),
+    }
+}
+
+fn changed(scheme: &ColorScheme) -> gpui::Div {
+    panel(scheme)
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .child(heading("V1 changed since the scan"))
+        .child(m3::caption(
+            "Scan again to update the suggestions, or go back and undo the change.",
+            scheme,
+        ))
+}
+
+/// Room for the outline of the current suggestion at the transcript's edges.
+const PARAGRAPH_INSET: f32 = 6.0;
+/// A transcript line, as tall as the marks in it.
+const LINE_HEIGHT: f32 = 46.0;
+
+/// The token being spoken at `time`, if the paragraph is playing.
+fn heard_token(tokens: &[Token], time: f64) -> Option<usize> {
+    /// How long the last word of a paragraph can stay lit.
+    const LAST_WORD: f64 = 1.0;
+    let starts = |token: &Token| match token {
+        Token::Word { time, .. } => Some(*time),
+        Token::Mark { .. } => None,
+    };
+    let index = tokens
+        .iter()
+        .rposition(|token| starts(token).is_some_and(|start| start <= time))?;
+    let next = tokens[index + 1..].iter().find_map(starts);
+    let from = starts(&tokens[index])?;
+    (time < next.unwrap_or(f64::INFINITY).min(from + LAST_WORD)).then_some(index)
 }
 
 /// What a click on part of a paragraph does.
@@ -2379,9 +1695,8 @@ enum Look {
     },
 }
 
-/// A paragraph's tokens as pieces. Pauses turned off by the rules drop out; in a caption
-/// every pause is an ellipsis.
-fn pieces(review: &Review, rules: &review::Rules, tokens: &[Token], caption: bool) -> Vec<Piece> {
+/// A paragraph's tokens as pieces. Pauses turned off by the rules drop out.
+fn pieces(review: &Review, rules: &review::Rules, tokens: &[Token]) -> Vec<Piece> {
     let session = &review.session;
     let mut out = Vec::new();
     for (position, token) in tokens.iter().enumerate() {
@@ -2394,40 +1709,22 @@ fn pieces(review: &Review, rules: &review::Rules, tokens: &[Token], caption: boo
             },
             Token::Mark { entry, text } => {
                 let index = *entry;
-                let item = &session.entries[index];
                 let fate = session.fate(index, rules);
                 let current = review.current == Some(index);
-                let target = Target::Select(index);
-                match (item.kind, caption) {
-                    (Kind::Pause, true) => Piece {
-                        token: position,
-                        text: "…".to_owned(),
-                        look: Look::Word,
-                        target,
+                let look = match session.entries[index].kind {
+                    Kind::Pause if fate == Fate::Off => continue,
+                    Kind::Pause => Look::Pause { fate, current },
+                    kind => Look::Mark {
+                        fate,
+                        unsure: kind == Kind::Unsure,
+                        current,
                     },
-                    (Kind::Pause, false) if fate == Fate::Off => continue,
-                    (Kind::Pause, false) => Piece {
-                        token: position,
-                        text: text.clone(),
-                        look: Look::Pause { fate, current },
-                        target,
-                    },
-                    (_, true) => Piece {
-                        token: position,
-                        text: text.clone(),
-                        look: Look::Word,
-                        target,
-                    },
-                    (kind, false) => Piece {
-                        token: position,
-                        text: text.clone(),
-                        look: Look::Mark {
-                            fate,
-                            unsure: kind == Kind::Unsure,
-                            current,
-                        },
-                        target,
-                    },
+                };
+                Piece {
+                    token: position,
+                    text: text.clone(),
+                    look,
+                    target: Target::Select(index),
                 }
             }
         };
@@ -2436,32 +1733,38 @@ fn pieces(review: &Review, rules: &review::Rules, tokens: &[Token], caption: boo
     out
 }
 
-/// Horizontal room a piece's decoration takes beyond its text, in rems.
-const fn decoration(look: Look) -> f32 {
+/// Padding on either side of a piece, and the margin outside it.
+const fn piece_spacing(look: Look) -> (f32, f32) {
     match look {
-        Look::Word => 0.0,
-        // Padding, borders, the pause icon and the gap after it.
-        Look::Pause { .. } => 2.0 * 6.0 + 4.0 + 14.0 + 3.0,
-        // Padding, borders and the question mark's gap.
-        Look::Mark { unsure: true, .. } => 2.0 * 4.0 + 4.0 + 3.0,
-        Look::Mark { .. } => 2.0 * 4.0 + 4.0,
+        Look::Word => (5.0, 1.0),
+        Look::Pause { .. } => (12.0, 4.0),
+        Look::Mark { .. } => (10.0, 4.0),
     }
 }
 
-/// Draws one piece: a clickable word, a pause pill or a highlighted filler.
+/// Draws one piece: a clickable word, a pause's length or a marked word. Kinds differ by
+/// pattern, like the bands on V1.
 fn piece_element(
     scheme: &ColorScheme,
     piece: &Piece,
+    heard: bool,
     id: ElementId,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
     let target = piece.target;
+    let (padding, margin) = piece_spacing(piece.look);
+    let corner = rem(shape::CORNER_EXTRA_SMALL);
     let base = div()
         .id(id)
+        .relative()
         .flex_none()
         .flex()
         .items_center()
         .whitespace_nowrap()
+        .px(rem(padding))
+        .when(!matches!(piece.look, Look::Pause { .. }), Styled::h_full)
+        .mx(rem(margin))
+        .rounded(corner)
         .cursor_pointer()
         .on_click(cx.listener(move |root, _, _, cx| {
             match target {
@@ -2470,96 +1773,68 @@ fn piece_element(
             }
             cx.notify();
         }));
-    let outline = |element: gpui::Stateful<gpui::Div>, fate: Fate, current: bool| {
-        if current {
-            element.border_2().border_color(color(scheme.primary))
-        } else if fate == Fate::Keep {
-            element
-                .border_1()
-                .border_dashed()
-                .border_color(color(scheme.outline))
-        } else {
-            element.border_1().border_color(gpui::transparent_black())
+    let muted = color(scheme.on_surface_variant);
+    let strong = color(scheme.surface_container_highest);
+    let layer = || div().absolute().inset_0().rounded(corner);
+    let (fate, current) = match piece.look {
+        Look::Word => {
+            let hover = color(scheme.surface_container_high);
+            return base
+                .when(heard, |word| word.bg(strong))
+                .hover(move |word| word.bg(hover))
+                .child(piece.text.clone());
         }
+        Look::Pause { fate, current } | Look::Mark { fate, current, .. } => (fate, current),
     };
-    match piece.look {
-        Look::Word => base
-            .text_color(color(scheme.on_surface))
-            .hover(|word| word.text_color(color(scheme.primary)))
-            .child(piece.text.clone()),
-        Look::Pause { fate, current } => {
-            let (fill, ink) = if fate == Fate::Remove {
-                (scheme.secondary_container, scheme.on_secondary_container)
-            } else {
-                (scheme.surface_container_highest, scheme.on_surface_variant)
-            };
-            outline(base, fate, current)
-                .gap(rem(3.0))
-                .h(rem(22.0))
-                .px(rem(6.0))
-                .rounded(rem(11.0))
-                .bg(color(fill))
-                .text_color(color(ink))
-                .m3_type(typography::LABEL_MEDIUM)
-                .child(m3::m3_icon(Symbol::Pause, false, 14.0, color(ink)))
-                .child(piece.text.clone())
-        }
-        Look::Mark {
-            fate,
-            unsure,
-            current,
-        } => {
-            let element = outline(base, fate, current)
-                .gap(rem(3.0))
-                .px(rem(4.0))
-                .rounded(rem(4.0));
-            let element = if fate == Fate::Remove {
-                element
-                    .bg(color(scheme.tertiary_container))
-                    .text_color(color(scheme.on_tertiary_container))
-            } else {
-                element.text_color(color(scheme.on_surface))
-            };
-            // GPUI draws strikethroughs past the end of right-to-left words, so draw a bar.
-            let text =
+    let marked = match (fate, piece.look) {
+        (Fate::Keep, _) => base.child(layer().border_2().border_dashed().border_color(muted)),
+        (Fate::Off, _) => base,
+        (Fate::Remove, Look::Pause { .. }) => base
+            .child(layer().bg(gpui::pattern_slash(strong, 2.0, 5.0)))
+            .child(layer().border_1().border_color(muted)),
+        (Fate::Remove, Look::Mark { unsure: true, .. }) => base
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| view::dots(bounds, muted, window),
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(layer().border_1().border_color(muted)),
+        (Fate::Remove, _) => base.bg(strong),
+    };
+    let struck = fate == Fate::Remove && matches!(piece.look, Look::Mark { unsure: false, .. });
+    // GPUI draws strikethroughs past the end of right-to-left words, so draw a bar.
+    let text = div()
+        .relative()
+        .child(piece.text.clone())
+        .when(struck, |text| {
+            text.child(
                 div()
-                    .relative()
-                    .child(piece.text.clone())
-                    .when(fate == Fate::Remove, |text| {
-                        text.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .top(gpui::relative(0.55))
-                                .h(px(1.0))
-                                .bg(color(scheme.on_tertiary_container)),
-                        )
-                    });
-            element
-                .when(current, |element| {
-                    element.font_weight(gpui::FontWeight::MEDIUM)
-                })
-                .child(text)
-                .when(unsure, |element| {
-                    element.child(
-                        div()
-                            .m3_type(typography::LABEL_SMALL)
-                            .text_color(color(scheme.tertiary))
-                            .child("?"),
-                    )
-                })
-        }
-    }
-}
-
-/// Pieces joined by spaces into plain text.
-fn join(pieces: &[Piece]) -> String {
-    pieces
-        .iter()
-        .map(|piece| piece.text.as_str())
-        .collect::<Vec<_>>()
-        .join(" ")
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(gpui::relative(0.52))
+                    .h(rem(2.0))
+                    .bg(color(scheme.on_surface)),
+            )
+        });
+    marked
+        .when(matches!(piece.look, Look::Pause { .. }), |pause| {
+            pause.py(rem(7.0)).m3_type(typography::LABEL_MEDIUM)
+        })
+        .child(text)
+        .when(current, |element| {
+            element.child(
+                div()
+                    .absolute()
+                    .inset(rem(-5.0))
+                    .rounded(rem(8.0))
+                    .border(rem(3.0))
+                    .border_color(color(scheme.on_surface)),
+            )
+        })
 }
 
 /// Breaks pieces into lines no wider than `width`, given each piece's width and a space's.
@@ -2603,15 +1878,12 @@ fn width_probe(width: &Rc<Cell<Pixels>>, list: &gpui::ListState) -> impl IntoEle
         |_, (), _, _| {},
     )
     .absolute()
-    .top_0()
-    .bottom_0()
-    .left(rem(spacing::SPACE_4))
-    .right(rem(spacing::SPACE_4))
+    .inset_0()
 }
 
 /// GPUI shapes each clickable word separately. Resolve their visual order
 /// together so an English phrase inside Persian keeps its left-to-right order.
-/// Pause pills belong to the timeline, independent of the digits inside them.
+/// Pauses belong to the timeline, independent of the digits inside them.
 fn visual_order(line: &[Piece], rtl: bool) -> Vec<usize> {
     use unicode_bidi::{Level, ParagraphBidiInfo};
 
@@ -2634,28 +1906,30 @@ fn visual_order(line: &[Piece], rtl: bool) -> Vec<usize> {
 
 /// One paragraph as rows of words and marks, right to left for Persian: click a mark to
 /// review it, or a word to seek to it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Laying a paragraph out needs its review, its width and what is playing."
+)]
 fn paragraph_text(
     scheme: &ColorScheme,
     review: &Review,
     rules: &review::Rules,
     paragraph_index: usize,
     width: Pixels,
+    heard: Option<usize>,
     window: &Window,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Div {
     let paragraph = &review.session.paragraphs[paragraph_index];
-    let pieces = pieces(review, rules, &paragraph.tokens, false);
+    let pieces = pieces(review, rules, &paragraph.tokens);
     let rem_size = window.rem_size();
     let measure = |piece: &Piece| -> f32 {
         let style = match piece.look {
             Look::Pause { .. } => typography::LABEL_MEDIUM,
-            _ => typography::BODY_LARGE,
+            _ => typography::TRANSCRIPT,
         };
         let mut font = gpui::font(typography::TYPEFACE);
-        font.weight = match piece.look {
-            Look::Mark { current: true, .. } => gpui::FontWeight::MEDIUM,
-            _ => style.weight,
-        };
+        font.weight = style.weight;
         let run = gpui::TextRun {
             len: piece.text.len(),
             font,
@@ -2670,36 +1944,34 @@ fn paragraph_text(
             &[run],
             None,
         );
-        f32::from(line.width + rem(decoration(piece.look)).to_pixels(rem_size))
+        let (padding, margin) = piece_spacing(piece.look);
+        f32::from(line.width + rem(2.0 * (padding + margin)).to_pixels(rem_size))
     };
     let widths: Vec<f32> = pieces.iter().map(measure).collect();
-    let gap = rem(5.0);
     // Before the first paint the width is unknown: keep each paragraph on one line.
     let limit = if width > px(0.0) {
         f32::from(width) - 2.0
     } else {
         f32::INFINITY
     };
-    let lines = break_lines(&widths, f32::from(gap.to_pixels(rem_size)), limit);
     let mut block = div()
         .flex()
         .flex_col()
-        .m3_type(typography::BODY_LARGE)
+        .m3_type(typography::TRANSCRIPT)
         .text_color(color(scheme.on_surface));
-    for range in lines {
+    for range in break_lines(&widths, 0.0, limit) {
         let row = div()
             .w_full()
             .flex()
             .items_center()
-            .gap(gap)
-            .h(rem(28.0))
+            .h(rem(LINE_HEIGHT))
             .when(paragraph.rtl, Styled::justify_end);
         let line = &pieces[range];
         block = block.child(
             row.children(visual_order(line, paragraph.rtl).into_iter().map(|index| {
                 let piece = &line[index];
                 let id = ("cleanup-token", (paragraph_index << 16) | piece.token);
-                piece_element(scheme, piece, id.into(), cx)
+                piece_element(scheme, piece, heard == Some(piece.token), id.into(), cx)
             })),
         );
     }
@@ -2742,5 +2014,44 @@ mod tests {
             break_lines(&[], 5.0, 50.0),
             Vec::<std::ops::Range<usize>>::new()
         );
+    }
+
+    #[test]
+    fn the_spoken_word_stays_lit_until_the_next_one() {
+        let word = |time: f64| Token::Word {
+            text: "word".into(),
+            time,
+        };
+        let tokens = [
+            word(1.0),
+            Token::Mark {
+                entry: 0,
+                text: "1.2 s".into(),
+            },
+            word(1.5),
+        ];
+        assert_eq!(heard_token(&tokens, 0.5), None);
+        assert_eq!(heard_token(&tokens, 1.2), Some(0));
+        assert_eq!(heard_token(&tokens, 1.6), Some(2));
+        assert_eq!(heard_token(&tokens, 9.0), None);
+    }
+
+    #[test]
+    fn setup_says_what_a_scan_still_needs() {
+        let mut rules = review::Rules::default();
+        assert_eq!(setup_note(1, &rules, true), None);
+        assert!(setup_note(0, &rules, true).is_some());
+        rules.pauses = false;
+        assert_eq!(setup_note(1, &rules, true), None);
+        assert!(setup_note(1, &rules, false).is_some());
+        rules.fillers = false;
+        assert!(setup_note(1, &rules, true).is_some());
+    }
+
+    #[test]
+    fn time_left_rounds_up_to_whole_units() {
+        assert_eq!(time_left(None), "Working out the time left");
+        assert_eq!(time_left(Some(26.2)), "About 27 s left");
+        assert_eq!(time_left(Some(61.0)), "About 2 min left");
     }
 }

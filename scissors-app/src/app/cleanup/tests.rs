@@ -488,15 +488,21 @@ fn rules_select_suggestions_and_decisions_override_them() {
             Kind::Pause
         ]
     );
+    let found = |rules: &Rules, pauses: bool| {
+        (0..session.entries.len())
+            .filter(|&index| session.fate(index, rules) != Fate::Off)
+            .filter(|&index| (session.entries[index].kind == Kind::Pause) == pauses)
+            .count()
+    };
     let mut rules = Rules::default();
     assert_eq!(session.count(&rules, Fate::Remove), 7);
-    assert_eq!(session.pause_count(&rules), 4);
+    assert_eq!(found(&rules, true), 4);
     rules.threshold = 1;
-    assert_eq!(session.pause_count(&rules), 1);
+    assert_eq!(found(&rules, true), 1);
     assert_eq!(session.fate(0, &rules), Fate::Off);
     rules.off_words.insert("مثلا".into());
     assert_eq!(session.fate(1, &rules), Fate::Off);
-    assert_eq!(session.filler_count(&rules), 2);
+    assert_eq!(found(&rules, false), 2);
     assert_eq!(session.word_count("مثلا"), 1);
     rules.fillers = false;
     assert_eq!(session.shown(Show::All, &rules), [3]);
@@ -588,8 +594,6 @@ fn transcript_keeps_persian_text_marks_fillers_and_skips_cut_words() {
     };
     assert!((time - 6.2).abs() < 1e-9);
     assert!(session.entry_paragraph.iter().all(Option::is_some));
-    let (rtl, context) = session.context(1).unwrap();
-    assert!(rtl && context.len() == 6);
 }
 
 #[test]
@@ -852,7 +856,8 @@ fn clip_picker_uses_timeline_order_and_scans_only_checked_instances() {
         assert_eq!(main(root)[0].offset, 0);
     });
     click(cx, "cleanup-all");
-    click(cx, "cleanup-all");
+    root.read_with(cx, |root, _| assert_eq!(main(root).len(), 3));
+    click(cx, "cleanup-none");
     click(cx, "cleanup-start");
     root.read_with(cx, |root, _| {
         assert!(matches!(root.project.cleanup.stage, Stage::Setup));
@@ -945,7 +950,7 @@ fn partial_cleanup_keeps_splits_and_skips_repeated_sources_after_reload() {
 }
 
 #[test]
-fn filler_word_input_spans_the_space_from_the_chips_to_the_switch() {
+fn the_word_field_fills_the_side_panel_beside_its_button() {
     let mut app = gpui::TestAppContext::single();
     let (_, cx) = app.add_window_view(|_, cx| {
         CleanupScreen(cx.new(|_| {
@@ -953,57 +958,111 @@ fn filler_word_input_spans_the_space_from_the_chips_to_the_switch() {
             root.apply_cleanup_fixture(0);
             root.persian_fillers.clear();
             root.project.cleanup.rules.fillers = true;
-            root.project.cleanup.editing_words = true;
             root
         }))
     });
     for width in [1200.0, 1800.0] {
         cx.simulate_resize(gpui::size(px(width), px(900.0)));
         cx.update(|window, cx| window.draw(cx).clear());
-        let chip = cx.debug_bounds("cleanup-add-word").unwrap();
+        let add = cx.debug_bounds("cleanup-add-word").unwrap();
         let switch = cx.debug_bounds("cleanup-fillers").unwrap();
         let input = cx.debug_bounds("cleanup-words-input").unwrap();
-        let left_inset = input.left() - chip.left();
-        let right_inset = switch.right() - input.right();
-        assert!(left_inset > px(0.0) && left_inset < px(24.0), "{input:?}");
-        assert_eq!(left_inset, right_inset);
+        assert_eq!(add.right(), switch.right());
+        assert!(input.right() < add.left());
+        assert!(input.size.width > px(200.0), "{input:?}");
     }
 }
 
 #[test]
-fn transcript_timestamps_share_the_reading_edge_during_scan_and_review() {
+fn transcript_paragraphs_start_at_the_reading_edge() {
     let mut app = gpui::TestAppContext::single();
-    let (screen, cx) = app.add_window_view(|_, cx| {
+    let (_, cx) = app.add_window_view(|_, cx| {
         CleanupScreen(cx.new(|_| {
             let mut root = ScissorsRoot::new();
             root.apply_cleanup_fixture(2);
             root
         }))
     });
-    let root = screen.read_with(cx, |view, _| view.0.clone());
     cx.simulate_resize(gpui::size(px(2100.0), px(1000.0)));
     cx.update(|window, cx| window.draw(cx).clear());
     cx.update(|window, cx| window.draw(cx).clear());
     let first = cx.debug_bounds("cleanup-timestamp-0").unwrap();
-    for selector in ["cleanup-timestamp-1", "cleanup-timestamp-2"] {
-        let timestamp = cx.debug_bounds(selector).unwrap();
-        assert_eq!(timestamp.right(), first.right());
-    }
-    for transcribes in [true, false] {
-        root.update(cx, |root, cx| {
-            root.project.cleanup.stage = Stage::Scanning(Arc::new(scan::Progress::new(
-                scan::Status::new(transcribes),
-            )));
-            cx.notify();
-        });
-        cx.update(|window, cx| window.draw(cx).clear());
-        let loading = cx.debug_bounds("cleanup-timestamp-0").unwrap();
-        if transcribes {
-            assert_eq!(loading.right(), first.right());
-        } else {
-            assert!(loading.right() < first.left());
-        }
-    }
+    let second = cx.debug_bounds("cleanup-timestamp-1").unwrap();
+    assert_eq!(second.right(), first.right());
+    assert!(second.top() > first.bottom());
+}
+
+#[test]
+fn a_stopped_scan_resumes_only_while_it_covers_the_same_clips_and_words() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 0);
+        root.add_library_clip_at("source", 12_000);
+        root.persian_fillers = "مثلا".to_owned();
+        root.project.cleanup.open = true;
+        let mut scan = scan::Checkpoint::new(main(root), root.persian_fillers.clone(), true);
+        let scanning = |scan: &scan::Checkpoint| {
+            let mut status = scan::Status::new(true);
+            status.checkpoint = Some(Arc::new(scan.clone()));
+            Stage::Scanning(Arc::new(scan::Progress::new(status)))
+        };
+
+        // Nothing finished yet, so there is nothing to resume.
+        root.project.cleanup.stage = scanning(&scan);
+        root.stop_scan();
+        assert!(matches!(root.project.cleanup.stage, Stage::Setup));
+
+        Arc::make_mut(&mut scan.clips[0]).complete = true;
+        root.project.cleanup.stage = scanning(&scan);
+        root.stop_scan();
+        assert!(root.resumable_scan().is_some());
+
+        let second = root.project.clips[1].id.clone();
+        root.toggle_cleanup_clip(&second);
+        assert!(root.resumable_scan().is_none());
+        root.toggle_cleanup_clip(&second);
+        assert!(root.resumable_scan().is_some());
+        root.project.cleanup.rules.fillers = false;
+        assert!(root.resumable_scan().is_none());
+        root.project.cleanup.rules.fillers = true;
+
+        // Clips picked but never scanned don't replace the stopped scan in the editor.
+        root.toggle_cleanup_clip(&second);
+        root.close_cleanup(false, cx);
+        assert!(matches!(
+            root.cleanup_view(&root.project_timeline_clips()),
+            View::Paused
+        ));
+    });
+}
+
+#[test]
+fn applied_cuts_offer_undo_until_the_timeline_changes_again() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip("source");
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0)],
+            words: vec![],
+        };
+        let session = session(root, vec![audio], "");
+        reviewing(root, session);
+        root.apply_cleanup(cx);
+        let scheme = *crate::material::scheme(crate::appearance::ColorTheme::Dark);
+        assert_eq!(root.project.cleanup.applied.as_ref().unwrap().cuts, 1);
+        assert!(root.applied_cuts_toast(&scheme, cx).is_some());
+        assert!(root.undo_timeline_edit());
+        assert!(root.applied_cuts_toast(&scheme, cx).is_none());
+        assert!(root.redo_timeline_edit());
+        root.apply_cleanup(cx);
+    });
+    app.executor().advance_clock(APPLIED_WINDOW);
+    app.run_until_parked();
+    root.read_with(&app, |root, _| {
+        assert!(root.project.cleanup.applied.is_none());
+    });
 }
 
 #[test]
@@ -1312,7 +1371,6 @@ fn whisper_resumes_at_the_next_chunk_without_repeating_the_first() {
 fn the_word_field_holds_one_phrase_and_each_word_is_added_on_its_own() {
     let mut root = project();
     root.persian_fillers = "مثلا، درواقع".to_owned();
-    root.project.cleanup.editing_words = true;
 
     // Typing stays in the field until a separator or Enter ends the word.
     assert_eq!(root.edit_filler_draft("اوکی"), "اوکی");

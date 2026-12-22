@@ -183,8 +183,10 @@ mod scissors_assets {
             [
                 SharedString::from("OverusedGrotesk-Roman.ttf"),
                 SharedString::from("OverusedGrotesk-Medium.ttf"),
-                SharedString::from("Roboto-Regular.ttf"),
-                SharedString::from("Roboto-Medium.ttf"),
+                SharedString::from("Inter-Regular.ttf"),
+                SharedString::from("Inter-Medium.ttf"),
+                SharedString::from("Inter-SemiBold.ttf"),
+                SharedString::from("Inter-Bold.ttf"),
                 SharedString::from("RobotoMono-Regular.ttf"),
             ]
         );
@@ -195,8 +197,10 @@ mod scissors_assets {
         for path in [
             SCISSORS_FONT_REGULAR_PATH,
             SCISSORS_FONT_MEDIUM_PATH,
-            ROBOTO_REGULAR_PATH,
-            ROBOTO_MEDIUM_PATH,
+            INTER_REGULAR_PATH,
+            INTER_MEDIUM_PATH,
+            INTER_SEMIBOLD_PATH,
+            INTER_BOLD_PATH,
             ROBOTO_MONO_REGULAR_PATH,
         ] {
             assert!(

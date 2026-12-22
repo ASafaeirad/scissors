@@ -1,4 +1,4 @@
-use super::{super::accessibility::apply_accessible_text_input, text::clamp_text_range, *};
+use super::{text::clamp_text_range, *};
 
 pub(super) struct ScissorsTextInputElement {
     owner: Entity<ScissorsRoot>,
@@ -16,17 +16,6 @@ pub(in crate::app) struct ScissorsTextInputColors {
     pub(in crate::app) placeholder: theme::RgbaToken,
     pub(in crate::app) caret: theme::RgbaToken,
     pub(in crate::app) selection: theme::RgbaToken,
-}
-
-impl ScissorsTextInputColors {
-    pub(in crate::app) const fn from_palette(palette: &theme::ThemePalette) -> Self {
-        Self {
-            text: palette.text_primary,
-            placeholder: palette.text_muted,
-            caret: palette.text_primary,
-            selection: palette.accent.with_alpha(0.30),
-        }
-    }
 }
 
 pub(super) struct ScissorsTextInputPrepaintState {
@@ -254,61 +243,6 @@ pub(in crate::app) struct ScissorsTextInputSpec<'a> {
     pub(in crate::app) disabled: bool,
     pub(in crate::app) focus: Option<&'a FocusHandle>,
     pub(in crate::app) kind: ScissorsTextInputKind,
-}
-
-pub(in crate::app) fn scissors_text_input(
-    spec: ScissorsTextInputSpec<'_>,
-    palette: &'static theme::ThemePalette,
-    _window: &Window,
-    cx: &Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let ScissorsTextInputSpec {
-        id,
-        value,
-        placeholder,
-        disabled,
-        focus,
-        kind,
-    } = spec;
-    let is_placeholder = value.is_empty();
-    let label = if is_placeholder {
-        theme::ui_text(placeholder)
-    } else {
-        value.to_string()
-    };
-    let label_color = if disabled || is_placeholder {
-        palette.text_muted
-    } else {
-        palette.text_primary
-    };
-
-    let field = div()
-        .id(id)
-        .min_h(theme::ui_rem(SETTINGS_CONTROL_HEIGHT))
-        .w_full()
-        .flex()
-        .items_center()
-        .min_w_0()
-        .rounded(theme::ui_rem(theme::RADIUS_SM))
-        .bg(color(palette.canvas))
-        .px(theme::ui_rem(10.0))
-        .text_size(theme::ui_rem(theme::TEXT_UI_BASE_SIZE))
-        .text_color(color(label_color))
-        .opacity(if disabled { 0.5 } else { 1.0 })
-        .shadow(input_highlight_shadows(palette));
-    let field = text_input_editable(
-        field,
-        spec,
-        ScissorsTextInputColors::from_palette(palette),
-        cx,
-    );
-    let field = if focus.is_some() {
-        field
-    } else {
-        field.child(div().w_full().min_w_0().truncate().child(label))
-    };
-
-    apply_accessible_text_input(field, kind.accessibility_label(), !disabled, value, palette)
 }
 
 /// The bare editable text for an M3 text field (`m3::TextField::input`): no box, padding or

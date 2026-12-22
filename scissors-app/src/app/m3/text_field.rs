@@ -1,27 +1,21 @@
 use super::{
-    App, ColorScheme, Interaction, InteractiveElement, M3Text, Styled, Window, color, div,
-    mix_color, theme,
+    App, ColorScheme, Interaction, InteractiveElement, M3Text, Styled, Symbol, Window, color, div,
+    m3_icon, mix_color, theme,
 };
 use crate::material::{shape, state, typography};
 use gpui::{AnyElement, IntoElement, ParentElement, SharedString, prelude::FluentBuilder, px};
 
-const FIELD_HEIGHT: f32 = 56.0;
-const FIELD_PADDING: f32 = 16.0;
-/// The raised label sits on the outline, inset from the corner with a little padding so the
-/// outline appears to break around it.
-const RAISED_LABEL_LEFT: f32 = 12.0;
-const RAISED_LABEL_PADDING: f32 = 4.0;
-const RAISED_LABEL_TOP: f32 = -8.0;
-const SUPPORTING_TOP: f32 = 4.0;
-const OUTLINE: f32 = 1.0;
-const OUTLINE_FOCUSED: f32 = 2.0;
+const FIELD_HEIGHT: f32 = 40.0;
+const FIELD_PADDING: f32 = 12.0;
+const FIELD_GAP: f32 = 6.0;
 /// Selected text is highlighted with the caret color at this opacity.
 const SELECTION_OPACITY: f32 = 0.30;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) struct TextFieldColors {
-    pub(in crate::app) outline: theme::RgbaToken,
-    pub(in crate::app) outline_hovered: theme::RgbaToken,
+    pub(in crate::app) container: theme::RgbaToken,
+    /// The 2px ring. A field at rest has none.
+    pub(in crate::app) outline: Option<theme::RgbaToken>,
     pub(in crate::app) label: theme::RgbaToken,
     pub(in crate::app) input: theme::RgbaToken,
     pub(in crate::app) affix: theme::RgbaToken,
@@ -30,33 +24,22 @@ pub(in crate::app) struct TextFieldColors {
     pub(in crate::app) selection: theme::RgbaToken,
 }
 
-/// Colors for an outlined text field. Error wins over focus; focus draws in `primary`.
+/// Colors for a text field. Error wins over focus.
 pub(in crate::app) const fn text_field_colors(
     focused: bool,
     error: bool,
     scheme: &ColorScheme,
 ) -> TextFieldColors {
-    let accent = if error {
-        Some(scheme.error)
-    } else if focused {
-        Some(scheme.primary)
-    } else {
-        None
-    };
-    let outline = match accent {
-        Some(accent) => accent,
-        None => scheme.outline,
-    };
     TextFieldColors {
-        outline,
-        outline_hovered: match accent {
-            Some(accent) => accent,
-            None => scheme.on_surface,
+        container: scheme.surface_container,
+        outline: if error {
+            Some(scheme.error)
+        } else if focused {
+            Some(scheme.secondary)
+        } else {
+            None
         },
-        label: match accent {
-            Some(accent) => accent,
-            None => scheme.on_surface_variant,
-        },
+        label: scheme.on_surface,
         input: scheme.on_surface,
         affix: scheme.on_surface_variant,
         supporting: if error {
@@ -64,28 +47,26 @@ pub(in crate::app) const fn text_field_colors(
         } else {
             scheme.on_surface_variant
         },
-        caret: if error { scheme.error } else { scheme.primary },
-        selection: if error { scheme.error } else { scheme.primary }.with_alpha(SELECTION_OPACITY),
+        caret: scheme.on_surface,
+        selection: scheme.secondary.with_alpha(SELECTION_OPACITY),
     }
 }
 
-/// An M3 outlined text field: a 56px box with a 1px outline that thickens to 2px `primary` while
-/// focused, a label that rises onto the outline once the field has a value or focus, an optional
-/// suffix, and supporting or error text below.
+/// A text field: a label over a 40px filled box, an optional suffix, and supporting or error
+/// text below. Focus and errors draw a 2px ring inside the box.
 ///
 /// The field only draws decoration. Pass the editable element with [`TextField::input`]; in
 /// Scissors that is `input::m3_text_input`, which owns focus, the caret and IME.
 pub(in crate::app) struct TextField {
     id: SharedString,
     label: SharedString,
+    show_label: bool,
     input: Option<AnyElement>,
-    populated: bool,
     focused: bool,
     enabled: bool,
     suffix: Option<SharedString>,
     supporting: Option<SharedString>,
     error: Option<SharedString>,
-    container: Option<theme::RgbaToken>,
 }
 
 impl TextField {
@@ -93,14 +74,13 @@ impl TextField {
         Self {
             id: id.into(),
             label: label.into(),
+            show_label: true,
             input: None,
-            populated: false,
             focused: false,
             enabled: true,
             suffix: None,
             supporting: None,
             error: None,
-            container: None,
         }
     }
 
@@ -109,9 +89,9 @@ impl TextField {
         self
     }
 
-    /// Whether the field has a value. A populated or focused field raises its label.
-    pub(in crate::app) const fn populated(mut self, populated: bool) -> Self {
-        self.populated = populated;
+    /// Leaves out the visible label where a heading or a placeholder already names the field.
+    pub(in crate::app) const fn hide_label(mut self) -> Self {
+        self.show_label = false;
         self
     }
 
@@ -142,13 +122,6 @@ impl TextField {
         self
     }
 
-    /// The surface the field sits on. The raised label paints it behind itself to break the
-    /// outline. Defaults to `surface`.
-    pub(in crate::app) const fn container(mut self, container: theme::RgbaToken) -> Self {
-        self.container = Some(container);
-        self
-    }
-
     pub(in crate::app) fn build(
         self,
         scheme: &ColorScheme,
@@ -158,58 +131,40 @@ impl TextField {
         let Self {
             id,
             label,
+            show_label,
             input,
-            populated,
             focused,
             enabled,
             suffix,
             supporting,
             error,
-            container,
         } = self;
         let colors = text_field_colors(focused, error.is_some(), scheme);
         let interaction = Interaction::new(&id, window, cx);
         let hover = if enabled { interaction.hover } else { 0.0 };
-        let outline = mix_color(colors.outline, colors.outline_hovered, hover);
-        let outline_width = if focused { OUTLINE_FOCUSED } else { OUTLINE };
-        let raised = populated || focused;
-        let container = container.unwrap_or(scheme.surface);
-
-        let label = if raised {
-            div()
-                .absolute()
-                .top(theme::ui_rem(RAISED_LABEL_TOP))
-                .left(theme::ui_rem(RAISED_LABEL_LEFT))
-                .px(theme::ui_rem(RAISED_LABEL_PADDING))
-                .bg(color(container))
-                .m3_type(typography::BODY_SMALL)
-        } else {
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(theme::ui_rem(FIELD_PADDING))
-                .flex()
-                .items_center()
-                .m3_type(typography::BODY_LARGE)
-        }
-        .text_color(color(colors.label))
-        .whitespace_nowrap()
-        .child(label);
+        let failed = error.is_some();
+        let content = if enabled { colors.input } else { colors.affix };
 
         let field_box = div()
-            .relative()
             .h(theme::ui_rem(FIELD_HEIGHT))
             .flex()
             .items_center()
-            .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-            .border(px(outline_width))
-            .border_color(outline)
-            // Keep the content still when the outline thickens.
-            .px(theme::ui_rem(FIELD_PADDING - (outline_width - OUTLINE)))
-            .gap(theme::ui_rem(RAISED_LABEL_PADDING))
-            .m3_type(typography::BODY_LARGE)
-            .text_color(color(colors.input))
+            .rounded(theme::ui_rem(shape::CORNER_SMALL))
+            .bg(mix_color(
+                colors.container,
+                scheme.surface_container_high,
+                hover,
+            ))
+            .when_some(colors.outline, |this, outline| {
+                this.shadow(vec![super::BoxShadow {
+                    spread_radius: px(state::FOCUS_INDICATOR_THICKNESS),
+                    ..super::outline_shadow(outline)
+                }])
+            })
+            .px(theme::ui_rem(FIELD_PADDING))
+            .gap(theme::ui_rem(FIELD_GAP))
+            .m3_type(typography::BODY_MEDIUM)
+            .text_color(color(content))
             .when_some(input, |this, input| {
                 this.child(
                     div()
@@ -221,7 +176,7 @@ impl TextField {
                         .child(input),
                 )
             })
-            .when_some(suffix.filter(|_| raised), |this, suffix| {
+            .when_some(suffix, |this, suffix| {
                 this.child(
                     div()
                         .flex_none()
@@ -232,32 +187,35 @@ impl TextField {
 
         let field = div()
             .id(id)
-            .relative()
             .flex()
             .flex_col()
             .min_w_0()
-            .when(!enabled, |this| {
-                this.opacity(state::DISABLED_CONTENT_OPACITY)
+            .gap(theme::ui_rem(FIELD_GAP))
+            .when(show_label, |this| {
+                this.child(
+                    div()
+                        .m3_type(typography::BODY_MEDIUM)
+                        .text_color(color(colors.label))
+                        .child(label),
+                )
             })
-            // GPUI paints a div's border after its children. Paint the floating label as a
-            // sibling of the bordered box so its background actually cuts the outline.
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .items_stretch()
-                    .child(field_box)
-                    .child(label),
-            )
+            .child(field_box)
             .when_some(error.or(supporting), |this, supporting| {
                 this.child(
                     div()
-                        .pt(theme::ui_rem(SUPPORTING_TOP))
-                        .px(theme::ui_rem(FIELD_PADDING))
+                        .flex()
+                        .gap(theme::ui_rem(FIELD_GAP))
                         .m3_type(typography::BODY_SMALL)
                         .text_color(color(colors.supporting))
-                        .child(supporting),
+                        .when(failed, |row| {
+                            row.child(m3_icon(
+                                Symbol::Error,
+                                false,
+                                16.0,
+                                color(colors.supporting),
+                            ))
+                        })
+                        .child(div().min_w_0().child(supporting)),
                 )
             });
         interaction.apply(field, enabled)
@@ -271,33 +229,28 @@ mod tests {
     use crate::material;
 
     #[test]
-    fn resting_field_uses_outline_and_variant_label() {
+    fn a_field_at_rest_is_a_plain_fill() {
         let scheme = material::scheme(ColorTheme::Dark);
         let colors = text_field_colors(false, false, scheme);
-        assert_eq!(colors.outline, scheme.outline);
-        assert_eq!(colors.outline_hovered, scheme.on_surface);
-        assert_eq!(colors.label, scheme.on_surface_variant);
-        assert_eq!(colors.input, scheme.on_surface);
-        assert_eq!(colors.caret, scheme.primary);
+        assert_eq!(colors.container, scheme.surface_container);
+        assert_eq!(colors.outline, None);
+        assert_eq!(colors.supporting, scheme.on_surface_variant);
     }
 
     #[test]
-    fn focus_draws_in_primary() {
+    fn focus_draws_the_focus_ring() {
         let scheme = material::scheme(ColorTheme::Light);
-        let colors = text_field_colors(true, false, scheme);
-        assert_eq!(colors.outline, scheme.primary);
-        assert_eq!(colors.label, scheme.primary);
-        assert_eq!(colors.supporting, scheme.on_surface_variant);
+        assert_eq!(
+            text_field_colors(true, false, scheme).outline,
+            Some(scheme.secondary)
+        );
     }
 
     #[test]
     fn error_overrides_focus() {
         let scheme = material::scheme(ColorTheme::Dark);
         let colors = text_field_colors(true, true, scheme);
-        assert_eq!(colors.outline, scheme.error);
-        assert_eq!(colors.outline_hovered, scheme.error);
-        assert_eq!(colors.label, scheme.error);
+        assert_eq!(colors.outline, Some(scheme.error));
         assert_eq!(colors.supporting, scheme.error);
-        assert_eq!(colors.caret, scheme.error);
     }
 }

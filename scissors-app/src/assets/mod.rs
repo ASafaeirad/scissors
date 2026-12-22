@@ -11,8 +11,10 @@ pub const SCISSORS_FONT_FAMILY: &str = "Overused Grotesk";
 pub const SCISSORS_FONT_ALIAS: &str = "OverusedGrotesk";
 pub const SCISSORS_FONT_REGULAR_PATH: &str = "fonts/OverusedGrotesk-Roman.ttf";
 pub const SCISSORS_FONT_MEDIUM_PATH: &str = "fonts/OverusedGrotesk-Medium.ttf";
-pub const ROBOTO_REGULAR_PATH: &str = "fonts/Roboto-Regular.ttf";
-pub const ROBOTO_MEDIUM_PATH: &str = "fonts/Roboto-Medium.ttf";
+pub const INTER_REGULAR_PATH: &str = "fonts/Inter-Regular.ttf";
+pub const INTER_MEDIUM_PATH: &str = "fonts/Inter-Medium.ttf";
+pub const INTER_SEMIBOLD_PATH: &str = "fonts/Inter-SemiBold.ttf";
+pub const INTER_BOLD_PATH: &str = "fonts/Inter-Bold.ttf";
 pub const ROBOTO_MONO_REGULAR_PATH: &str = "fonts/RobotoMono-Regular.ttf";
 pub const SCISSORS_FONT_FEATURE_TAGS: [(&str, u32); 1] = [("kern", 1)];
 pub const SCISSORS_TABULAR_NUMBER_FONT_FEATURE_TAG: (&str, u32) = ("tnum", 1);
@@ -58,8 +60,10 @@ const SCISSORS_FONT_REGULAR_BYTES: &[u8] =
     include_bytes!("../../assets/fonts/OverusedGrotesk-Roman.ttf");
 const SCISSORS_FONT_MEDIUM_BYTES: &[u8] =
     include_bytes!("../../assets/fonts/OverusedGrotesk-Medium.ttf");
-const ROBOTO_REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Roboto-Regular.ttf");
-const ROBOTO_MEDIUM_BYTES: &[u8] = include_bytes!("../../assets/fonts/Roboto-Medium.ttf");
+const INTER_REGULAR_BYTES: &[u8] = include_bytes!("../../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM_BYTES: &[u8] = include_bytes!("../../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD_BYTES: &[u8] = include_bytes!("../../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD_BYTES: &[u8] = include_bytes!("../../assets/fonts/Inter-Bold.ttf");
 const ROBOTO_MONO_REGULAR_BYTES: &[u8] =
     include_bytes!("../../assets/fonts/RobotoMono-Regular.ttf");
 
@@ -107,8 +111,10 @@ impl AssetSource for ScissorsAssets {
         let asset = match path {
             SCISSORS_FONT_REGULAR_PATH => Cow::Borrowed(SCISSORS_FONT_REGULAR_BYTES),
             SCISSORS_FONT_MEDIUM_PATH => Cow::Borrowed(SCISSORS_FONT_MEDIUM_BYTES),
-            ROBOTO_REGULAR_PATH => Cow::Borrowed(ROBOTO_REGULAR_BYTES),
-            ROBOTO_MEDIUM_PATH => Cow::Borrowed(ROBOTO_MEDIUM_BYTES),
+            INTER_REGULAR_PATH => Cow::Borrowed(INTER_REGULAR_BYTES),
+            INTER_MEDIUM_PATH => Cow::Borrowed(INTER_MEDIUM_BYTES),
+            INTER_SEMIBOLD_PATH => Cow::Borrowed(INTER_SEMIBOLD_BYTES),
+            INTER_BOLD_PATH => Cow::Borrowed(INTER_BOLD_BYTES),
             ROBOTO_MONO_REGULAR_PATH => Cow::Borrowed(ROBOTO_MONO_REGULAR_BYTES),
             ICON_APP => Cow::Borrowed(SCISSORS_ICON_SVG.as_bytes()),
             ICON_ARROW_DOWN => Cow::Borrowed(ARROW_DOWN_SVG.as_bytes()),
@@ -157,8 +163,10 @@ impl AssetSource for ScissorsAssets {
             "fonts" => vec![
                 SharedString::from("OverusedGrotesk-Roman.ttf"),
                 SharedString::from("OverusedGrotesk-Medium.ttf"),
-                SharedString::from("Roboto-Regular.ttf"),
-                SharedString::from("Roboto-Medium.ttf"),
+                SharedString::from("Inter-Regular.ttf"),
+                SharedString::from("Inter-Medium.ttf"),
+                SharedString::from("Inter-SemiBold.ttf"),
+                SharedString::from("Inter-Bold.ttf"),
                 SharedString::from("RobotoMono-Regular.ttf"),
             ],
             "icons/material" => crate::material::icons::list()
@@ -223,8 +231,10 @@ pub fn scissors_font_bytes() -> Vec<Cow<'static, [u8]>> {
     vec![
         Cow::Borrowed(SCISSORS_FONT_REGULAR_BYTES),
         Cow::Borrowed(SCISSORS_FONT_MEDIUM_BYTES),
-        Cow::Borrowed(ROBOTO_REGULAR_BYTES),
-        Cow::Borrowed(ROBOTO_MEDIUM_BYTES),
+        Cow::Borrowed(INTER_REGULAR_BYTES),
+        Cow::Borrowed(INTER_MEDIUM_BYTES),
+        Cow::Borrowed(INTER_SEMIBOLD_BYTES),
+        Cow::Borrowed(INTER_BOLD_BYTES),
         Cow::Borrowed(ROBOTO_MONO_REGULAR_BYTES),
     ]
 }

@@ -430,6 +430,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn project_time_undoes_source_time_around_trims_cuts_and_speed() {
+        use crate::clip_time::{project_time, source_time};
+
+        let mut clip = clip(5_000, Some("2.000"), "18.000", &[("6.000", "10.000")]);
+        clip.speed = 2.0;
+        for time in [5.0, 6.0, 8.0, 10.5] {
+            let there_and_back = project_time(&clip, source_time(&clip, time));
+            assert!(
+                (there_and_back - time).abs() < 1e-6,
+                "{time}: {there_and_back}"
+            );
+        }
+        // Every removed instant lands on the edge of its cut.
+        assert!((project_time(&clip, 7.0) - project_time(&clip, 9.0)).abs() < 1e-6);
+    }
+
     fn window(start: f64, end: f64) -> RenderWindow {
         RenderWindow {
             width: 64,

@@ -5,13 +5,11 @@
 //! Metadata and thumbnails are probed again on open, so a moved or deleted source shows up as
 //! an error clip.
 use super::cleanup::{Cleanup, SavedCleanup};
-use super::m3::M3Text;
 use super::project::{ClipPlacement, ClipState, Project};
 use super::project_tracks::{Track, TrackKind, Tracks};
 use super::workspace::LIBRARY_TOOL;
 use super::*;
 use crate::app_persistence::write_bytes_atomically;
-use crate::material::typography;
 use futures_util::future::{FutureExt, Shared};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -103,9 +101,19 @@ struct SavedClip {
     track: Option<usize>,
     offset_millis: u64,
     muted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlinked: Option<SavedUnlinkedAudio>,
     speed: f64,
     output_name: String,
     config: ConversionConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SavedUnlinkedAudio {
+    /// Index into `clips`. `None` when the sound clip was deleted.
+    clip: Option<usize>,
+    added_track: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -170,6 +178,12 @@ impl ProjectFile {
             .enumerate()
             .map(|(index, source)| (source.id.as_str(), index))
             .collect();
+        let clip_indices: HashMap<_, _> = project
+            .clips
+            .with_instances(instances)
+            .enumerate()
+            .map(|(index, (clip, _))| (clip.id.as_str(), index))
+            .collect();
         let clips = project
             .clips
             .with_instances(instances)
@@ -180,6 +194,10 @@ impl ProjectFile {
                 track: Some(clip.track),
                 offset_millis: clip.offset_millis,
                 muted: clip.muted,
+                unlinked: clip.unlinked.as_ref().map(|link| SavedUnlinkedAudio {
+                    clip: clip_indices.get(link.clip.as_str()).copied(),
+                    added_track: link.added_track,
+                }),
                 speed: clip.speed,
                 output_name: file.output_name.clone(),
                 config: file.config.clone(),
@@ -256,7 +274,8 @@ impl ProjectFile {
                 })
                 .collect(),
         );
-        let mut clips = Vec::with_capacity(self.clips.len());
+        let mut clips: Vec<ClipState> = Vec::with_capacity(self.clips.len());
+        let unlinked: Vec<_> = self.clips.iter().map(|clip| clip.unlinked).collect();
         for clip in self.clips {
             let kind = SourceKind::from(clip.kind);
             let track_kind = TrackKind::of(kind);
@@ -283,6 +302,7 @@ impl ProjectFile {
                 kind,
                 track,
                 muted: clip.muted,
+                unlinked: None,
                 speed: clip.speed,
             };
             clips.push(ClipState {
@@ -290,6 +310,20 @@ impl ProjectFile {
                 instance: file,
                 metadata: None,
             });
+        }
+
+        // Sound clips can come after their video clip, so link once every clip has its id.
+        for (index, link) in unlinked.into_iter().enumerate() {
+            clips[index].placement.unlinked =
+                link.map(|link| super::timeline_edit::UnlinkedAudio {
+                    // An empty id never matches, like a deleted sound clip.
+                    clip: link
+                        .clip
+                        .and_then(|clip| clips.get(clip))
+                        .map(|clip| clip.placement.id.clone())
+                        .unwrap_or_default(),
+                    added_track: link.added_track,
+                });
         }
 
         let selected = self
@@ -414,10 +448,23 @@ pub(super) struct ProjectAutosave {
     failed: bool,
 }
 
+fn project_note(media: usize, unsaved: bool) -> String {
+    if media == 0 {
+        return "No media yet".to_string();
+    }
+    format!(
+        "{media} media {}, {}",
+        if media == 1 { "file" } else { "files" },
+        if unsaved { "not saved" } else { "saved" }
+    )
+}
+
 /// What the project header shows.
 pub(super) struct ProjectHeaderProps {
     pub(super) title: SharedString,
     pub(super) error: Option<SharedString>,
+    /// `7 media files, saved`.
+    pub(super) note: String,
 }
 
 impl ScissorsRoot {
@@ -433,6 +480,10 @@ impl ScissorsRoot {
                     |stem| stem.to_string_lossy().into_owned().into(),
                 ),
             error: self.project.error.clone().map(Into::into),
+            note: project_note(
+                self.project.library.files().len(),
+                self.project_has_unsaved_changes(),
+            ),
         }
     }
 
@@ -1032,6 +1083,7 @@ impl ScissorsRoot {
         for (id, path) in probe_targets {
             self.queue_restored_source_metadata_probe(id, path, cx);
         }
+        self.look_for_missing_media(cx);
         true
     }
 
@@ -1093,10 +1145,12 @@ impl ScissorsRoot {
         self.project.path = path;
         self.project.error = None;
         self.project.confirm_discard = None;
+        self.project.missing.clear();
+        self.project.missing_dialog = false;
         self.export_ui.open = false;
         self.export_ui.task_ids.clear();
         self.media_assets.thumbnails.clear();
-        self.media_assets.menu = None;
+        self.media_assets.removed = None;
         self.conversion_events = ConversionEventState::new();
         self.active_conversion_task_ids.clear();
         self.active_view = ActiveView::Workspace;
@@ -1114,24 +1168,73 @@ impl ScissorsRoot {
     }
 
     /// Headline, supporting text, and confirm label for the discard dialog.
-    const fn discard_project_copy(&self) -> (&'static str, &'static str, &'static str) {
+    fn discard_project_copy(&self) -> (&'static str, String, &'static str) {
+        let changes = self
+            .project
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or_else(
+                || "Your latest changes are in autosave but not in a project file.".to_string(),
+                |name| {
+                    format!(
+                        "Your latest changes to {} couldn't be saved to its project file.",
+                        name.to_string_lossy()
+                    )
+                },
+            );
         match self.project.confirm_discard {
-            Some(ProjectReplacement::New) if self.project.path.is_none() => (
-                "Discard untitled project?",
-                "This project hasn't been saved to a file. Starting a new project discards it.",
-                "Discard and start new",
-            ),
             Some(ProjectReplacement::New) => (
-                "Discard unsaved changes?",
-                "Starting a new project closes this one. Changes you haven't saved will be lost.",
+                "Start a new project?",
+                format!("{changes} Starting over discards them."),
                 "Discard and start new",
             ),
             _ => (
-                "Discard unsaved changes?",
-                "Opening another project closes this one. Changes you haven't saved will be lost.",
+                "Open another project?",
+                format!("{changes} Opening another project discards them."),
                 "Discard and open",
             ),
         }
+    }
+
+    /// Saves the current project, asking where if it has no file yet, then replaces it. The
+    /// question stays open when that is cancelled or fails.
+    fn save_and_replace(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(replacement) = self.project.confirm_discard.take() else {
+            return;
+        };
+        let dialog = self.project.path.is_none().then(|| {
+            project_save_dialog(
+                window,
+                format!("{UNTITLED_PROJECT}.{PROJECT_FILE_EXTENSION}"),
+            )
+        });
+        self.project.autosave.transition = ProjectTransition::Prompting;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let named_path = match dialog {
+                Some(dialog) => pick_project_save_path(dialog)
+                    .await
+                    .map(with_project_extension),
+                None => None,
+            };
+            let ready = this
+                .update(cx, |root, _| {
+                    root.project.autosave.transition = ProjectTransition::Flushing;
+                    root.project.path.is_some() || named_path.is_some()
+                })
+                .unwrap_or(false);
+            let saved = ready && Self::flush_project(&this, cx, named_path).await;
+            this.update(cx, |root, cx| {
+                root.project.confirm_discard = Some(replacement);
+                root.end_project_transition(cx);
+                if saved {
+                    root.confirm_discard_and_replace(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(super) fn render_discard_project_dialog(
@@ -1139,72 +1242,62 @@ impl ScissorsRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let scheme = &crate::app::m3::scheme(self.appearance.color_theme, cx);
-        let colors = m3::dialog_colors(scheme, 1.0);
-        let cancel_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("discard-project-cancel".to_string()),
-            true,
-            cx,
-        );
-        let confirm_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("discard-project-confirm".to_string()),
-            true,
-            cx,
-        );
-        if !cancel_focus.contains_focused(window, cx) && !confirm_focus.contains_focused(window, cx)
+        let scheme = &m3::scheme(self.appearance.color_theme, cx);
+        let [cancel_focus, confirm_focus, save_focus] =
+            ["cancel", "confirm", "save"].map(|control| {
+                self.ensure_focus(
+                    ScissorsFocusKey::Control(format!("discard-project-{control}")),
+                    true,
+                    cx,
+                )
+            });
+        if ![&cancel_focus, &confirm_focus, &save_focus]
+            .iter()
+            .any(|focus| focus.contains_focused(window, cx))
         {
             cancel_focus.focus(window, cx);
         }
         let (headline, body, confirm) = self.discard_project_copy();
-        let dialog = m3::Dialog::new("discard-project-dialog", headline)
-            .build(scheme)
-            .w(theme::ui_rem(360.0))
-            .max_w(relative(1.0))
-            .p(theme::ui_rem(24.0))
-            .gap(theme::ui_rem(16.0))
-            .child(
-                div()
-                    .m3_type(typography::HEADLINE_SMALL)
-                    .text_color(color(colors.headline))
-                    .child(headline),
-            )
-            .child(div().m3_type(typography::BODY_MEDIUM).child(body))
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(theme::ui_rem(8.0))
-                    .pt(theme::ui_rem(8.0))
-                    .child(
-                        m3::Button::new(
-                            "discard-project-cancel",
-                            "Cancel",
-                            m3::ButtonVariant::Text,
-                        )
+        let dialog = m3::message_dialog("discard-project-dialog", headline, body, scheme).child(
+            m3::dialog_actions()
+                .child(
+                    m3::Button::new("discard-project-cancel", "Cancel", m3::ButtonVariant::Tonal)
                         .focus(&cancel_focus)
                         .build(scheme, window, cx)
-                        .on_click(cx.listener(
-                            |root, _: &ClickEvent, _window, cx| {
-                                root.project.confirm_discard = None;
-                                cx.notify();
-                            },
-                        )),
+                        .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
+                            root.project.confirm_discard = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    m3::Button::new(
+                        "discard-project-confirm",
+                        confirm,
+                        m3::ButtonVariant::Danger,
                     )
-                    .child(
-                        m3::Button::new(
-                            "discard-project-confirm",
-                            confirm,
-                            m3::ButtonVariant::Text,
-                        )
-                        .focus(&confirm_focus)
-                        .build(scheme, window, cx)
-                        .on_click(cx.listener(
-                            |root, _: &ClickEvent, _window, cx| {
-                                root.confirm_discard_and_replace(cx);
-                            },
-                        )),
-                    ),
-            );
+                    .focus(&confirm_focus)
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(
+                        |root, _: &ClickEvent, _window, cx| {
+                            root.confirm_discard_and_replace(cx);
+                        },
+                    )),
+                )
+                .child(
+                    m3::Button::new(
+                        "discard-project-save",
+                        "Save first",
+                        m3::ButtonVariant::Filled,
+                    )
+                    .focus(&save_focus)
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(
+                        |root, _: &ClickEvent, window, cx| {
+                            root.save_and_replace(window, cx);
+                        },
+                    )),
+                ),
+        );
 
         m3::scrim("discard-project-scrim", 1.0, scheme)
             .on_key_down(
@@ -1218,7 +1311,7 @@ impl ScissorsRoot {
                     accessibility::handle_modal_tab_navigation(
                         event,
                         &cancel_focus,
-                        &confirm_focus,
+                        &save_focus,
                         window,
                         cx,
                     );
@@ -1790,6 +1883,42 @@ mod tests {
                 .iter()
                 .all(|clip| clip.source_id.is_empty())
         );
+    }
+
+    #[test]
+    fn unlinked_audio_still_links_back_after_a_round_trip() {
+        let mut root = edited_project();
+        let video = root.project.clips[0].id.clone();
+        root.file_queue
+            .file_by_id_mut(&video)
+            .unwrap()
+            .config
+            .selected_audio_tracks = vec![1];
+        assert!(root.toggle_audio_link(&video));
+        let link = root.project.clips[0].unlinked.clone().unwrap();
+        let sound = root
+            .project
+            .clips
+            .iter()
+            .position(|clip| clip.id == link.clip)
+            .unwrap();
+        let restored = root.project_snapshot().restore({
+            let mut next = 0;
+            move || {
+                next += 1;
+                format!("restored-{next}")
+            }
+        });
+        let saved = restored.clips[0].placement.unlinked.as_ref().unwrap();
+        assert_eq!(saved.clip, restored.clips[sound].placement.id);
+        assert_eq!(saved.added_track, link.added_track);
+    }
+
+    #[test]
+    fn the_header_counts_media_and_says_if_it_is_saved() {
+        assert_eq!(project_note(0, true), "No media yet");
+        assert_eq!(project_note(1, true), "1 media file, not saved");
+        assert_eq!(project_note(7, false), "7 media files, saved");
     }
 
     #[test]

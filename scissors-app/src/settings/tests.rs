@@ -437,7 +437,7 @@ mod preset_options {
             .iter()
             .find(|preset| preset.id == "m2ts-h264")
             .expect("M2TS H.264 preset should exist");
-        assert_eq!(m2ts.name, "M2TS H.264 (192-byte)");
+        assert_eq!(m2ts.name, "M2TS for Blu-ray");
         let m2t = presets
             .iter()
             .find(|preset| preset.id == "broadcast-m2t")

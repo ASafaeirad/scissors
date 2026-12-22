@@ -116,13 +116,17 @@ impl Waveform {
     }
 }
 
+/// Distance between bars, as a multiple of their width.
+const BAR_SPACING: f32 = 1.75;
+
 /// Source ranges concatenate after cuts. Their lengths also account for playback speed.
-/// Bars rise from a shared bottom baseline.
+/// Bars `bar` unscaled pixels wide are centered on the middle of the strip.
 /// The canvas is absolutely positioned across its parent; callers set its top and bottom.
 pub(super) fn element(
     waveform: Arc<Waveform>,
     ranges: Vec<(f64, f64)>,
     tint: Rgba,
+    bar: f32,
 ) -> gpui::Canvas<()> {
     gpui::canvas(
         |_, _, _| (),
@@ -133,7 +137,8 @@ pub(super) fn element(
                 return;
             }
             let scale = window.rem_size().as_f32() / crate::appearance::BASE_REM_PX;
-            let step = 3.0 * scale;
+            let bar_width = bar * scale;
+            let step = bar_width * BAR_SPACING;
             let visible = bounds.intersect(&window.content_mask().bounds);
             let first_bar = crate::numeric::f64_to_u32(f64::from(
                 ((visible.left() - bounds.left()).as_f32() / step)
@@ -144,8 +149,8 @@ pub(super) fn element(
                 (width.min((visible.right() - bounds.left()).as_f32()) / step).ceil(),
             ));
             let height = bounds.size.height.as_f32();
-            for bar in first_bar..last_bar {
-                let x = crate::numeric::u32_to_f32(bar) * step;
+            for index in first_bar..last_bar {
+                let x = crate::numeric::u32_to_f32(index) * step;
                 let mut offset = f64::from(x / width) * total;
                 let interval = f64::from(step / width) * total;
                 let mut amplitude = 0.0_f32;
@@ -165,11 +170,14 @@ pub(super) fn element(
                     }
                     offset = 0.0;
                 }
-                let bar_height = (amplitude * height).max(scale).min(height);
+                let bar_height = (amplitude * height).max(2.0 * scale).min(height);
                 window.paint_quad(gpui::fill(
                     Bounds::new(
-                        point(bounds.left() + px(x), bounds.bottom() - px(bar_height)),
-                        size(px(scale), px(bar_height)),
+                        point(
+                            bounds.left() + px(x),
+                            bounds.center().y - px(bar_height / 2.0),
+                        ),
+                        size(px(bar_width), px(bar_height)),
                     ),
                     tint,
                 ));

@@ -2,7 +2,7 @@ use super::crop::{Point, clamp};
 
 pub const DEFAULT_OVERLAY_WIDTH: f64 = 0.18;
 pub const MIN_OVERLAY_WIDTH: f64 = 0.03;
-pub const MAX_OVERLAY_WIDTH: f64 = 0.8;
+pub const MAX_OVERLAY_WIDTH: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OverlayDragHandle {
@@ -132,6 +132,8 @@ impl PreviewOverlayState {
         }
     }
 
+    /// Starts editing with the image at `path`. Replacing an image keeps its place, size and
+    /// opacity.
     pub fn set_overlay_from_path(
         &mut self,
         path: impl Into<String>,
@@ -141,7 +143,13 @@ impl PreviewOverlayState {
             return None;
         }
 
-        let overlay = create_default_overlay(path);
+        let overlay = match self.overlay() {
+            Some(current) => PreviewOverlay {
+                path: path.into(),
+                ..current.clone()
+            },
+            None => create_default_overlay(path),
+        };
         self.overlay_mode = true;
         self.draft_overlay = Some(overlay.clone());
         self.drag_origin = None;
@@ -342,18 +350,24 @@ impl PreviewOverlayState {
         height_ratio: Option<f64>,
         controls_disabled: bool,
     ) -> Option<PreviewOverlay> {
-        if controls_disabled {
-            return None;
-        }
+        let width = self.draft_overlay.as_ref()?.width + direction.step();
+        self.set_size(width, height_ratio.unwrap_or(1.0), controls_disabled)
+    }
 
-        if !self.overlay_mode {
+    /// Sets the width as a fraction of the picture, keeping the overlay inside it.
+    pub fn set_size(
+        &mut self,
+        width: f64,
+        height_ratio: f64,
+        controls_disabled: bool,
+    ) -> Option<PreviewOverlay> {
+        if controls_disabled || !self.overlay_mode {
             return None;
         }
 
         let overlay = self.draft_overlay.as_mut()?;
-        let height_ratio_for_width = height_ratio.unwrap_or(1.0);
-        let width = clamp_overlay_width(overlay.width + direction.step(), height_ratio_for_width);
-        let height = width * height_ratio.unwrap_or(1.0);
+        let width = clamp_overlay_width(width, height_ratio);
+        let height = width * height_ratio;
         let center = clamp_overlay_center(overlay.x, overlay.y, width, height);
         overlay.x = center.x;
         overlay.y = center.y;

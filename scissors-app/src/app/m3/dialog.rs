@@ -1,9 +1,9 @@
-use super::{ColorScheme, InteractiveElement, Styled, color, div, elevation_shadows, theme};
-use crate::material::{Elevation, shape};
-use gpui::{Role, SharedString, StatefulInteractiveElement};
+use super::{ColorScheme, InteractiveElement, M3Text, Styled, color, div, theme};
+use crate::material::{shape, typography};
+use gpui::{ParentElement, Role, SharedString, StatefulInteractiveElement};
 
 /// Opacity of the `scrim` role behind a modal dialog.
-const SCRIM_OPACITY: f32 = 0.32;
+const SCRIM_OPACITY: f32 = 0.6;
 /// Dialogs keep this much room from the window edges.
 pub(in crate::app) const DIALOG_MARGIN: f32 = 24.0;
 
@@ -21,7 +21,7 @@ pub(in crate::app) fn dialog_colors(scheme: &ColorScheme, visibility: f32) -> Di
         scrim: scheme
             .scrim
             .with_alpha(SCRIM_OPACITY * visibility.clamp(0.0, 1.0)),
-        container: scheme.surface_container_high,
+        container: scheme.surface_container_low,
         headline: scheme.on_surface,
         supporting: scheme.on_surface_variant,
     }
@@ -47,7 +47,7 @@ pub(in crate::app) fn scrim(
         .occlude()
 }
 
-/// An M3 dialog container: `surface_container_high`, extra-large corners and level 3 elevation.
+/// A dialog container: the panel surface with 14px corners. The scrim alone lifts it off the page.
 ///
 /// It has no padding so content can run edge to edge (dividers, side panels). Children lay out
 /// in a column. Clicks inside don't reach the scrim.
@@ -77,10 +77,45 @@ impl Dialog {
             .rounded(theme::ui_rem(shape::CORNER_EXTRA_LARGE))
             .bg(color(colors.container))
             .text_color(color(colors.supporting))
-            .shadow(elevation_shadows(Elevation::Level3, scheme))
             .occlude()
             .on_click(|_, _, cx| cx.stop_propagation())
     }
+}
+
+/// A 480px dialog that asks something: a headline and a sentence, with room for rows under
+/// them. End it with [`dialog_actions`].
+pub(in crate::app) fn message_dialog(
+    id: impl Into<SharedString>,
+    headline: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    scheme: &ColorScheme,
+) -> gpui::Stateful<gpui::Div> {
+    let headline = headline.into();
+    let colors = dialog_colors(scheme, 1.0);
+    Dialog::new(id, headline.clone())
+        .build(scheme)
+        .w(theme::ui_rem(480.0))
+        .max_w(gpui::relative(1.0))
+        .p(theme::ui_rem(20.0))
+        .gap(theme::ui_rem(14.0))
+        .m3_type(typography::BODY_MEDIUM)
+        .child(
+            div()
+                .m3_type(typography::TITLE_LARGE)
+                .text_color(color(colors.headline))
+                .child(headline),
+        )
+        .child(div().child(text.into()))
+}
+
+/// The buttons at the end of a dialog, the main one last.
+pub(in crate::app) fn dialog_actions() -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .justify_end()
+        .gap(theme::ui_rem(6.0))
+        .mt(theme::ui_rem(6.0))
 }
 
 #[cfg(test)]
@@ -90,10 +125,10 @@ mod tests {
     use crate::material;
 
     #[test]
-    fn dialog_uses_high_container_and_paired_text_roles() {
+    fn dialog_uses_the_panel_surface_and_paired_text_roles() {
         let scheme = material::scheme(ColorTheme::Dark);
         let colors = dialog_colors(scheme, 1.0);
-        assert_eq!(colors.container, scheme.surface_container_high);
+        assert_eq!(colors.container, scheme.surface_container_low);
         assert_eq!(colors.headline, scheme.on_surface);
         assert_eq!(colors.supporting, scheme.on_surface_variant);
     }

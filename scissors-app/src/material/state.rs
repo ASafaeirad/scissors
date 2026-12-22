@@ -12,7 +12,7 @@ pub const DRAGGED_OPACITY: f32 = 0.16;
 pub const DISABLED_CONTENT_OPACITY: f32 = 0.38;
 pub const DISABLED_CONTAINER_OPACITY: f32 = 0.12;
 /// Focus indicator ring width in logical pixels, drawn in the `secondary` role.
-pub const FOCUS_INDICATOR_THICKNESS: f32 = 3.0;
+pub const FOCUS_INDICATOR_THICKNESS: f32 = 2.0;
 
 /// Composites `content` at `opacity` over `container` (source-over).
 ///

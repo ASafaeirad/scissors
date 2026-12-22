@@ -61,11 +61,7 @@ pub const RIGHT_COLUMN_SPAN: u16 = 4;
 pub const LEFT_GRID_ROWS: u16 = 12;
 pub const PREVIEW_ROW_SPAN: u16 = 8;
 pub const FILE_LIST_ROW_SPAN: u16 = 4;
-pub const PANEL_HEADER_HEIGHT: f32 = TITLEBAR_HEIGHT;
 pub const FILE_ROW_HEIGHT: f32 = 40.0;
-pub const SETTINGS_PANEL_PADDING: f32 = 16.0;
-pub const SETTINGS_TAB_BUTTON_SIZE: f32 = 24.0;
-pub const SETTINGS_TAB_ICON_SIZE: f32 = 16.0;
 pub const SETTINGS_CONTROL_HEIGHT: f32 = 30.0;
 pub const PREVIEW_PANEL_PADDING: f32 = CONTENT_PADDING;
 pub const PREVIEW_TIMELINE_TOP_MARGIN: f32 = 16.0;
@@ -76,9 +72,6 @@ pub const PREVIEW_TIMELINE_LANE_HEIGHT: f32 = 44.0;
 pub const PREVIEW_TIMELINE_ROW_GAP: f32 = 6.0;
 pub const PREVIEW_TIMELINE_CLIP_INSET: f32 = 4.0;
 pub const PREVIEW_TIMELINE_CLIP_HANDLE_WIDTH: f32 = 10.0;
-pub const PREVIEW_TOOLBAR_OFFSET: f32 = 16.0;
-pub const PREVIEW_TOOLBAR_BUTTON_SIZE: f32 = 30.0;
-pub const PREVIEW_TOOLBAR_ICON_SIZE: f32 = 16.0;
 pub const PREVIEW_PLAYHEAD_KNOB_SIZE: f32 = 10.0;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,10 +94,10 @@ pub enum VisualFixture {
     PreviewCrop,
     PreviewReady,
     PreviewMultitrack,
+    ProjectImport,
+    ProjectMissingMedia,
     ProjectTimeline,
     SettingsAudioFilters,
-    SettingsImages,
-    SettingsMetadata,
     SettingsPresets,
     SettingsVideoFilters,
     WorkspaceAudio,
@@ -128,10 +121,10 @@ pub fn visual_fixture_from_env_value(value: Option<&str>) -> Option<VisualFixtur
         Some("preview-crop") => Some(VisualFixture::PreviewCrop),
         Some("preview-ready") => Some(VisualFixture::PreviewReady),
         Some("preview-multitrack") => Some(VisualFixture::PreviewMultitrack),
+        Some("project-import") => Some(VisualFixture::ProjectImport),
+        Some("project-missing-media") => Some(VisualFixture::ProjectMissingMedia),
         Some("project-timeline") => Some(VisualFixture::ProjectTimeline),
         Some("settings-audio-filters") => Some(VisualFixture::SettingsAudioFilters),
-        Some("settings-images") => Some(VisualFixture::SettingsImages),
-        Some("settings-metadata") => Some(VisualFixture::SettingsMetadata),
         Some("settings-presets") => Some(VisualFixture::SettingsPresets),
         Some("settings-video-filters") => Some(VisualFixture::SettingsVideoFilters),
         Some("workspace-audio") => Some(VisualFixture::WorkspaceAudio),
@@ -419,12 +412,13 @@ mod tests {
                 ("preview-crop", VisualFixture::PreviewCrop),
                 ("preview-ready", VisualFixture::PreviewReady),
                 ("preview-multitrack", VisualFixture::PreviewMultitrack),
+                ("project-import", VisualFixture::ProjectImport),
+                ("project-missing-media", VisualFixture::ProjectMissingMedia),
+                ("project-timeline", VisualFixture::ProjectTimeline),
                 (
                     "settings-audio-filters",
                     VisualFixture::SettingsAudioFilters,
                 ),
-                ("settings-images", VisualFixture::SettingsImages),
-                ("settings-metadata", VisualFixture::SettingsMetadata),
                 ("settings-presets", VisualFixture::SettingsPresets),
                 (
                     "settings-video-filters",

@@ -17,7 +17,7 @@ use scissors_core::types::TimelineSource;
 use std::collections::HashSet;
 
 pub(super) use saved::SavedCleanup;
-pub(super) use view::{EdgeDrag, bands, toolbar, toolbar_chip};
+pub(super) use view::{EdgeDrag, bands, suggestions_toggle, toolbar};
 
 #[derive(Default)]
 pub(super) struct Cleanup {
@@ -28,14 +28,27 @@ pub(super) struct Cleanup {
     /// Shown full screen instead of the editor. A scan or review continues while it's hidden.
     pub(super) open: bool,
     pub(super) rules: review::Rules,
-    /// The new-word field is showing.
-    pub(super) editing_words: bool,
     /// The one phrase being typed in the new-word field, before it becomes a word of its own.
     pub(super) word_draft: String,
     pub(super) notice: Option<&'static str>,
     /// The review's bands and bar are hidden from the editor's timeline.
     pub(super) timeline_hidden: bool,
+    /// The filler list changed after the running scan started.
+    words_changed: bool,
+    /// The cuts just applied, while their Undo is on offer.
+    applied: Option<Applied>,
 }
+
+/// Cuts written to V1, for the report over the editor.
+struct Applied {
+    cuts: usize,
+    saved: f64,
+    /// The timeline right after the cuts. Undo would revert something else once this moves on.
+    revision: u64,
+}
+
+/// How long the report of applied cuts stays up.
+const APPLIED_WINDOW: Duration = Duration::from_secs(8);
 
 #[derive(Default)]
 pub(super) enum Stage {
@@ -113,6 +126,16 @@ pub(super) enum View {
     Paused,
     Ready(Box<view::Suggestions>),
     Changed,
+}
+
+impl View {
+    /// The completed fraction of a scan that runs behind the editor.
+    pub(super) const fn scanning(&self) -> Option<f32> {
+        match self {
+            Self::Scanning(fraction) => Some(*fraction),
+            _ => None,
+        }
+    }
 }
 
 const CHANGED: &str = "V1 changed since the scan. Scan again to update the suggestions.";
@@ -283,6 +306,9 @@ impl ScissorsRoot {
             cleanup.stage = Stage::Setup;
             cleanup.selection = None;
             cleanup.notice = None;
+        } else if let Stage::Paused(scan) = &cleanup.stage {
+            // Clips picked for another scan and never scanned don't replace the stopped one.
+            cleanup.selection = Some(scan.track.iter().map(|clip| clip.id.clone()).collect());
         }
     }
 
@@ -292,24 +318,14 @@ impl ScissorsRoot {
         }
     }
 
-    /// Hides the new-word field, keeping whatever was typed in it as a word.
+    /// Leaves the new-word field, keeping whatever was typed in it as a word.
     fn close_filler_editor(&mut self) {
-        if std::mem::take(&mut self.project.cleanup.editing_words) {
+        if !self.project.cleanup.word_draft.is_empty() {
             self.commit_filler_draft();
+        }
+        if self.text_input_ui.active == Some(ScissorsTextInputKind::PersianFillers) {
             self.stop_text_input_cursor();
         }
-    }
-
-    fn toggle_filler_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project.cleanup.editing_words {
-            self.close_filler_editor();
-            return;
-        }
-        self.project.cleanup.editing_words = true;
-        // Opening the field is the whole gesture: typing can start right away.
-        let kind = ScissorsTextInputKind::PersianFillers;
-        self.ensure_text_input_focus(kind, cx).focus(window, cx);
-        self.activate_text_input(kind, cx);
     }
 
     /// Takes a new value for the new-word field. A separator ends a word, so the field itself
@@ -330,7 +346,7 @@ impl ScissorsRoot {
         draft
     }
 
-    /// Adds what the new-word field holds as a word of its own, so Enter, Done and Scan never
+    /// Adds what the new-word field holds as a word of its own, so Enter, Add and Start scan never
     /// lose a typed phrase. Returns whether the list changed.
     pub(in crate::app) fn commit_filler_draft(&mut self) -> bool {
         let draft = std::mem::take(&mut self.project.cleanup.word_draft);
@@ -405,8 +421,30 @@ impl ScissorsRoot {
             self.project.cleanup.notice = Some("Wait for all V1 clips to load before scanning.");
             return;
         };
-        let scan = scan::Checkpoint::new(track, self.persian_fillers.clone(), transcribes);
-        self.run_cleanup_scan(Arc::new(scan), cx);
+        let scan = self.resumable_scan().unwrap_or_else(|| {
+            Arc::new(scan::Checkpoint::new(
+                track,
+                self.persian_fillers.clone(),
+                transcribes,
+            ))
+        });
+        self.run_cleanup_scan(scan, cx);
+    }
+
+    /// The stopped scan, if it still covers what a new one would.
+    fn resumable_scan(&self) -> Option<Arc<scan::Checkpoint>> {
+        let Stage::Paused(scan) = &self.project.cleanup.stage else {
+            return None;
+        };
+        let transcribes =
+            self.project.cleanup.rules.fillers && !model::phrases(&self.persian_fillers).is_empty();
+        (scan.transcribes == transcribes
+            && (!transcribes || scan.vocabulary == self.persian_fillers)
+            && self
+                .cleanup_track(&self.project_timeline_clips())
+                .as_deref()
+                == Some(&*scan.track))
+        .then(|| scan.clone())
     }
 
     fn run_cleanup_scan(&mut self, checkpoint: Arc<scan::Checkpoint>, cx: &Context<Self>) {
@@ -416,6 +454,7 @@ impl ScissorsRoot {
         let active = Arc::downgrade(&token);
         self.project.cleanup.stage = Stage::Scanning(token);
         self.project.cleanup.notice = None;
+        self.project.cleanup.words_changed = false;
         let progress = active.clone();
         let gpu = self.project.cleanup_gpu;
         cx.spawn(async move |this, cx| {
@@ -461,6 +500,9 @@ impl ScissorsRoot {
                         true,
                     );
                     root.project.cleanup.stage = Stage::Reviewing(Box::new(review));
+                    if std::mem::take(&mut root.project.cleanup.words_changed) {
+                        root.sync_cleanup_vocabulary();
+                    }
                     if root.project.cleanup.open {
                         root.show_entry(None, cx);
                     }
@@ -476,8 +518,19 @@ impl ScissorsRoot {
         .detach();
     }
 
+    /// Back to setup. Finished parts stay with the project, so the same scan can resume.
     fn stop_scan(&mut self) {
-        self.project.cleanup.stage = Stage::Setup;
+        let Stage::Scanning(progress) = &self.project.cleanup.stage else {
+            return;
+        };
+        let checkpoint = progress.lock().unwrap().checkpoint.clone();
+        self.project.cleanup.stage = checkpoint
+            .filter(|scan| {
+                scan.clips
+                    .iter()
+                    .any(|clip| clip.complete || clip.samples > 0)
+            })
+            .map_or(Stage::Setup, Stage::Paused);
     }
 
     pub(super) fn cleanup_vocabulary(&self) -> &str {
@@ -487,6 +540,10 @@ impl ScissorsRoot {
 
     /// Matches a changed filler list against the existing transcript, without a new scan.
     pub(super) fn sync_cleanup_vocabulary(&mut self) {
+        if matches!(self.project.cleanup.stage, Stage::Scanning(_)) {
+            // The finished transcript is matched against the new list.
+            self.project.cleanup.words_changed = true;
+        }
         if let Stage::Reviewing(review) = &mut self.project.cleanup.stage
             && review.session.vocabulary != self.persian_fillers
         {
@@ -725,8 +782,11 @@ impl ScissorsRoot {
         if cuts.is_empty() {
             return;
         }
+        let saved = review.session.saved(&self.project.cleanup.rules);
         let applied = self.timeline_editor().remove_suggestions(&cuts);
-        if applied < cuts.len() {
+        if applied == cuts.len() {
+            self.report_applied_cuts(applied, saved, cx);
+        } else {
             self.project.error = Some(format!(
                 "Applied {} of {} cuts. Unlock V1 or check the clips and scan again for the rest.",
                 applied,
@@ -735,6 +795,57 @@ impl ScissorsRoot {
         }
         self.close_cleanup(true, cx);
         self.reveal_project_playhead();
+    }
+
+    fn report_applied_cuts(&mut self, cuts: usize, saved: f64, cx: &Context<Self>) {
+        let revision = self.project.history.revision;
+        self.project.cleanup.applied = Some(Applied {
+            cuts,
+            saved,
+            revision,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(APPLIED_WINDOW).await;
+            this.update(cx, |root, cx| {
+                let applied = &mut root.project.cleanup.applied;
+                if applied.as_ref().is_some_and(|it| it.revision == revision) {
+                    *applied = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// What applying the review did, over the editor, with a way back.
+    pub(super) fn applied_cuts_toast(
+        &self,
+        scheme: &crate::material::ColorScheme,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let applied = self.project.cleanup.applied.as_ref()?;
+        if applied.revision != self.project.history.revision || self.project.cleanup.open {
+            return None;
+        }
+        let message = format!(
+            "{} {} applied, {} shorter",
+            review::count(applied.cuts),
+            if applied.cuts == 1 { "cut" } else { "cuts" },
+            screen::length(applied.saved)
+        );
+        Some(
+            m3::Toast::new("cleanup-applied", message)
+                .action(
+                    "Undo",
+                    cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.project.cleanup.applied = None;
+                        root.undo_timeline_edit();
+                        cx.notify();
+                    }),
+                )
+                .build(scheme),
+        )
     }
 
     /// Review shortcuts: Space listens, arrows step, K keeps, X removes and Ctrl+Z undoes.

@@ -82,25 +82,40 @@ impl ScissorsRoot {
     }
 
     pub(super) const fn open_drag_drop_overlay(&mut self) -> bool {
-        let changed = !self.drag_drop_ui.is_open || !self.drag_drop_ui.is_present;
+        let changed = !self.drag_drop_ui.is_open;
         self.drag_drop_ui.is_open = true;
-        self.drag_drop_ui.is_present = true;
         changed
+    }
+
+    /// Shows what dropping `paths` would import. Folders are counted in the background.
+    pub(super) fn preview_file_drop(&mut self, paths: &[PathBuf], cx: &Context<Self>) -> bool {
+        if !self.open_drag_drop_overlay() {
+            return false;
+        }
+        self.drag_drop_ui.contents = None;
+        self.drag_drop_ui.drag += 1;
+        let drag = self.drag_drop_ui.drag;
+        let paths = paths.to_vec();
+        cx.spawn(async move |this, cx| {
+            let contents = cx
+                .background_spawn(async move { crate::file_filters::count_dropped_files(&paths) })
+                .await;
+            this.update(cx, |root, cx| {
+                if root.drag_drop_ui.is_open && root.drag_drop_ui.drag == drag {
+                    root.drag_drop_ui.contents = Some(contents);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
     }
 
     pub(super) const fn close_drag_drop_overlay(&mut self) -> bool {
         let changed = self.drag_drop_ui.is_open;
         self.drag_drop_ui.is_open = false;
         changed
-    }
-
-    pub(super) const fn finish_drag_drop_overlay_close(&mut self) -> bool {
-        if self.drag_drop_ui.is_open || !self.drag_drop_ui.is_present {
-            return false;
-        }
-
-        self.drag_drop_ui.is_present = false;
-        true
     }
 
     pub(super) fn prompt_add_source(window: &Window, cx: &Context<Self>) {

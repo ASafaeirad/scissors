@@ -111,9 +111,9 @@ impl Entry {
             Finding::Gap => "Empty gap".into(),
             Finding::Audio { kind, .. } => match kind {
                 AudioKind::Pause => "Pause".into(),
-                AudioKind::Filler(word) => format!("Filler word «{word}»"),
+                AudioKind::Filler(word) => format!("Filler word, {word}"),
                 AudioKind::Hesitation => "Short sound".into(),
-                AudioKind::Restart(first) => format!("Restart «{first}»"),
+                AudioKind::Restart(first) => format!("Restart, {first}"),
             },
         }
     }
@@ -609,31 +609,6 @@ impl Session {
             .count()
     }
 
-    /// Pauses at least as long as the threshold, whether or not pauses are on.
-    pub(super) fn pause_count(&self, rules: &Rules) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| {
-                entry.kind == Kind::Pause && entry.silence() >= THRESHOLDS[rules.threshold] - 1e-6
-            })
-            .count()
-    }
-
-    /// Filler words from enabled phrases, plus unsure sounds.
-    pub(super) fn filler_count(&self, rules: &Rules) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| match entry.kind {
-                Kind::Pause => false,
-                Kind::Unsure => true,
-                Kind::Filler => entry
-                    .word
-                    .as_ref()
-                    .is_none_or(|word| !rules.off_words.contains(word)),
-            })
-            .count()
-    }
-
     pub(super) fn word_count(&self, word: &str) -> usize {
         self.entries
             .iter()
@@ -648,18 +623,6 @@ impl Session {
                 self.entries[index].kind == Kind::Unsure && self.fate(index, rules) != Fate::Off
             })
             .count()
-    }
-
-    /// A few words around an entry, for the frame caption.
-    pub(super) fn context(&self, index: usize) -> Option<(bool, Vec<Token>)> {
-        let paragraph = &self.paragraphs[self.entry_paragraph[index]?];
-        let at = paragraph
-            .tokens
-            .iter()
-            .position(|token| matches!(token, Token::Mark { entry, .. } if *entry == index))?;
-        let from = at.saturating_sub(5);
-        let to = (at + 6).min(paragraph.tokens.len());
-        Some((paragraph.rtl, paragraph.tokens[from..to].to_vec()))
     }
 }
 
@@ -900,17 +863,6 @@ pub(super) fn clock(seconds: f64, tenths: bool) -> String {
     }
 }
 
-/// `25:12` for minutes and seconds saved.
-pub(super) fn minutes(seconds: f64) -> String {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "Clamped to zero and far below u64::MAX for any recording."
-    )]
-    let whole = seconds.max(0.0).round() as u64;
-    format!("{}:{:02}", whole / 60, whole % 60)
-}
-
 /// Thousands separators for counts.
 pub(super) fn count(value: usize) -> String {
     let digits = value.to_string();
@@ -922,22 +874,4 @@ pub(super) fn count(value: usize) -> String {
         out.push(digit);
     }
     out
-}
-
-/// Evenly spaced ruler times for `duration`, at most six.
-pub(super) fn ruler(duration: f64) -> Vec<f64> {
-    const STEPS: [f64; 10] = [
-        5.0, 10.0, 30.0, 60.0, 300.0, 600.0, 900.0, 1800.0, 3600.0, 7200.0,
-    ];
-    let step = STEPS
-        .into_iter()
-        .find(|step| duration / step <= 5.0)
-        .unwrap_or_else(|| duration.max(1.0));
-    let mut times = Vec::new();
-    let mut time = 0.0;
-    while time < duration - step * 0.25 || times.is_empty() {
-        times.push(time);
-        time += step;
-    }
-    times
 }

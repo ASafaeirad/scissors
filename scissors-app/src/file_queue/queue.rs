@@ -127,6 +127,14 @@ impl FileQueue {
         added_count
     }
 
+    /// Puts a removed file back where it was, or at the end when the list got shorter.
+    pub fn insert_file(&mut self, index: usize, file: FileItem) {
+        if self.selected_file_id.is_none() {
+            self.selected_file_id = Some(file.id.clone());
+        }
+        self.files.insert(index.min(self.files.len()), file);
+    }
+
     pub fn remove_file(&mut self, id: &str) -> Option<FileItem> {
         let index = self.files.iter().position(|file| file.id == id)?;
         let removed = self.files.remove(index);

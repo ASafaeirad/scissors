@@ -138,10 +138,10 @@ pub(super) fn element(
 impl ScissorsRoot {
     fn begin_marquee(&mut self, event: &MouseDownEvent) {
         if self.is_processing
-            || self.preview_ui.timeline_menu.is_some()
+            || self.popup_menu.open.is_some()
             || self.settings_ui.is_present
             || self.export_ui.present
-            || self.drag_drop_ui.is_present
+            || self.drag_drop_ui.is_open
             || self.project.confirm_discard.is_some()
         {
             return;

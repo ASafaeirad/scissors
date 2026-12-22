@@ -14,10 +14,15 @@ mod fixtures;
 mod fps_meter;
 mod hotkeys;
 mod input;
+mod inspector;
+mod labels;
+mod library;
 mod m3;
 mod media_assets;
 mod metadata;
+mod missing_media;
 mod motion;
+mod popup_menu;
 mod preview_actions;
 mod preview_panel;
 mod preview_transport;
@@ -43,12 +48,12 @@ mod workspace;
 pub use runtime::{init_app, open_scissors_window, scissors_window_options};
 
 use accessibility::{ScissorsFocusKey, ScissorsFocusRegistry};
-use chrome::{AppSettingsSheetProps, app_settings_sheet, drag_drop_overlay};
+use chrome::{AppSettingsSheetProps, app_settings_sheet};
 use edit_target::EditTarget;
 use input::{ScissorsTextInputKind, ScissorsTextInputUiState};
 use motion::{
-    INTERACTION_MOTION_DURATION, SURFACE_MOTION_DURATION, hover_motion, mix_color, mix_scalar,
-    motion_is_hidden, motion_target, retarget_hover_motion, selected_motion, set_motion_target,
+    INTERACTION_MOTION_DURATION, SURFACE_MOTION_DURATION, hover_motion, mix_color,
+    motion_is_hidden, motion_target, retarget_hover_motion, set_motion_target,
     settings_sheet_right_inset,
 };
 use preview_panel::{
@@ -61,18 +66,15 @@ use preview_panel::{
     timeline_slider_percent_from_bounds,
 };
 use primitives::color;
-use workspace::{welcome_view, workspace_view};
+use workspace::workspace_view;
 
 #[cfg(target_os = "linux")]
 use crate::LINUX_WINDOW_FRAME_INSET;
 use crate::{
-    ActiveView, CONTENT_PADDING, PANEL_HEADER_HEIGHT, PREVIEW_PLAYHEAD_KNOB_SIZE,
-    PREVIEW_TIMELINE_CLIP_HANDLE_WIDTH, PREVIEW_TIMELINE_CLIP_INSET,
-    PREVIEW_TIMELINE_CONTROL_HEIGHT, PREVIEW_TIMELINE_LABEL_WIDTH, PREVIEW_TIMELINE_LANE_HEIGHT,
-    PREVIEW_TIMELINE_ROW_GAP, PREVIEW_TIMELINE_RULER_HEIGHT, PREVIEW_TOOLBAR_BUTTON_SIZE,
-    PREVIEW_TOOLBAR_ICON_SIZE, PREVIEW_TOOLBAR_OFFSET, SETTINGS_CONTROL_HEIGHT,
-    SETTINGS_PANEL_PADDING, SETTINGS_TAB_BUTTON_SIZE, SETTINGS_TAB_ICON_SIZE, ScissorsAppState,
-    VisualFixture, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
+    ActiveView, CONTENT_PADDING, PREVIEW_PLAYHEAD_KNOB_SIZE, PREVIEW_TIMELINE_CLIP_HANDLE_WIDTH,
+    PREVIEW_TIMELINE_CLIP_INSET, PREVIEW_TIMELINE_CONTROL_HEIGHT, PREVIEW_TIMELINE_LABEL_WIDTH,
+    PREVIEW_TIMELINE_LANE_HEIGHT, PREVIEW_TIMELINE_ROW_GAP, PREVIEW_TIMELINE_RULER_HEIGHT,
+    SETTINGS_CONTROL_HEIGHT, ScissorsAppState, VisualFixture, WINDOW_MIN_HEIGHT, WINDOW_MIN_WIDTH,
     app_info::{SCISSORS_APP_ID, SCISSORS_APP_VERSION},
     app_persistence::{AppPersistence, AppSettings},
     appearance::{AppearanceSettings, ColorTheme, ScalePreset},
@@ -88,9 +90,10 @@ use crate::{
     },
     file_queue::{FileItem, FileQueue, FileStatus},
     native_dialogs::{
-        output_folder_dialog, overlay_image_dialog, pick_output_folder, pick_overlay_image_file,
-        pick_project_file, pick_project_save_path, pick_source_files, pick_source_folder,
-        project_open_dialog, project_save_dialog, source_file_dialog, source_folder_dialog,
+        missing_file_dialog, output_folder_dialog, overlay_image_dialog, pick_missing_file,
+        pick_output_folder, pick_overlay_image_file, pick_project_file, pick_project_save_path,
+        pick_source_files, pick_source_folder, project_open_dialog, project_save_dialog,
+        source_file_dialog, source_folder_dialog,
     },
     notifications::{AppNotifier, conversion_finished_notification_for_task_ids},
     preview::{
@@ -111,25 +114,17 @@ use crate::{
         ConversionConfig, CropSettings, MetadataField, OverlaySettings, PresetDefinition,
         PresetNotice, PresetNoticeTone, ProcessingMode, SettingsTab, SourceKind, SourceMetadata,
         SourceTags, apply_audio_bitrate, apply_audio_bitrate_mode, apply_audio_channels,
-        apply_audio_codec, apply_audio_normalize, apply_audio_quality, apply_audio_volume,
-        apply_crf, apply_custom_height, apply_custom_width, apply_cut_segments, apply_fps,
-        apply_gif_colors, apply_gif_dither, apply_gif_loop, apply_hw_decode,
-        apply_image_jpeg_huffman, apply_image_jpeg_quality, apply_image_png_compression,
-        apply_image_png_prediction, apply_image_tiff_compression, apply_image_webp_compression,
-        apply_image_webp_lossless, apply_image_webp_preset, apply_image_webp_quality,
-        apply_metadata_field, apply_metadata_mode, apply_nvenc_spatial_aq, apply_nvenc_temporal_aq,
-        apply_output_container, apply_pixel_format, apply_preset, apply_processing_mode,
-        apply_quality, apply_resolution, apply_scaling_algorithm, apply_trim_times,
-        apply_video_bitrate, apply_video_bitrate_mode, apply_video_codec, apply_video_preset,
-        apply_videotoolbox_allow_sw, audio_codec_options, audio_codec_supports_vbr,
-        create_custom_preset, default_presets, image_jpeg_huffman_options,
-        image_png_prediction_options, image_tiff_compression_options, image_webp_preset_options,
-        initialize_output_config, is_gif_container, is_hardware_video_codec, is_nvenc_video_codec,
-        is_videotoolbox_video_codec, metadata_field_options, metadata_field_value,
-        metadata_mode_description, metadata_mode_options, normalize_output_config,
-        output_container_options, output_processing_mode_options, resolution_options,
-        resolve_active_settings_tab, sanitize_output_name, scaling_algorithm_options,
-        video_codec_options, video_pixel_format_options, visible_settings_tabs,
+        apply_audio_codec, apply_audio_quality, apply_crf, apply_custom_height, apply_custom_width,
+        apply_cut_segments, apply_fps, apply_gif_colors, apply_gif_dither, apply_gif_loop,
+        apply_hw_decode, apply_metadata_field, apply_nvenc_spatial_aq, apply_nvenc_temporal_aq,
+        apply_output_container, apply_pixel_format, apply_preset, apply_quality, apply_resolution,
+        apply_scaling_algorithm, apply_trim_times, apply_video_bitrate, apply_video_bitrate_mode,
+        apply_video_codec, apply_video_preset, apply_videotoolbox_allow_sw, audio_codec_options,
+        create_custom_preset, default_presets, initialize_output_config, is_gif_container,
+        is_hardware_video_codec, is_nvenc_video_codec, is_videotoolbox_video_codec,
+        metadata_field_value, normalize_output_config, output_container_options,
+        sanitize_output_name, video_codec_options, video_pixel_format_options,
+        visible_settings_tabs,
     },
     source_metadata::{
         MetadataStatus, SourceMetadataEntry, SourceMetadataStore, probe_source_metadata,
@@ -146,7 +141,7 @@ use gpui::{
     StatefulInteractiveElement, Style, Task, TextRenderingMode, TextRun, TitlebarOptions,
     TransformationMatrix, UTF16Selection, UniformListScrollHandle, Window,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowDecorations, WindowOptions,
-    actions, canvas, deferred, div, ease_in_out, fill, hsla, img, point, prelude::*, px, radians,
+    actions, canvas, deferred, div, ease_in_out, fill, img, point, prelude::*, px, radians,
     relative, size, svg, uniform_list,
 };
 use scissors_core::capabilities::{AvailableEncoders, AvailableFilters};
@@ -197,7 +192,6 @@ const ROOT_DROP_GROUP: &str = "scissors-root-drop-target";
 const DEFAULT_CROP_X: f64 = 0.1;
 const DEFAULT_CROP_Y: f64 = 0.1;
 const DEFAULT_CROP_SIZE: f64 = 0.8;
-const CROP_HANDLE_SIZE: f32 = 10.0;
 const SCISSORS_TEXT_INPUT_CONTEXT: &str = "ScissorsTextInput";
 const SCISSORS_TIMECODE_INPUT_CONTEXT: &str = "ScissorsTimecodeInput";
 const SCISSORS_TIMECODE_TEXT_INPUT_CONTEXT: &str = "ScissorsTextInput ScissorsTimecodeInput";
@@ -209,11 +203,9 @@ const TEXT_INPUT_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 const TEXT_INPUT_BLINK_PAUSE: Duration = Duration::from_millis(300);
 const TIMECODE_PRECISION_SECONDS: f64 = 0.001;
 const PREVIEW_CANVAS_DEFAULT_ZOOM: f64 = 1.0;
-const PREVIEW_CANVAS_INITIAL_CONTAIN_SCALE: f64 = 0.9;
+const PREVIEW_CANVAS_INITIAL_CONTAIN_SCALE: f64 = 1.0;
 const PREVIEW_CANVAS_MIN_ZOOM: f64 = 0.25;
 const PREVIEW_CANVAS_MAX_ZOOM: f64 = 8.0;
-const PREVIEW_CANVAS_ZOOM_STEP: f64 = 1.18;
-const PREVIEW_CANVAS_MAX_PAN: f64 = 2.0;
 const PREVIEW_CANVAS_LERP_FACTOR: f64 = 0.2;
 const PREVIEW_CANVAS_VISUAL_SETTLE_EPSILON: f64 = 0.5;
 const PREVIEW_CANVAS_PAN_SNAP_EPSILON: f64 = 0.01;
@@ -221,7 +213,6 @@ const PREVIEW_CANVAS_ZOOM_SNAP_EPSILON: f64 = PREVIEW_CANVAS_PAN_SNAP_EPSILON / 
 const PREVIEW_ADAPTIVE_SCALE: f64 = 1.15;
 const PREVIEW_DIMENSION_QUANTUM: u32 = 64;
 const PREVIEW_MIN_ADAPTIVE_WIDTH: u32 = 640;
-const PREVIEW_MIN_ADAPTIVE_HEIGHT: u32 = 360;
 const PREVIEW_DIMENSION_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(120);
 const PREVIEW_FILTER_DEBOUNCE_INTERVAL: Duration = Duration::from_millis(120);
 const PREVIEW_FRAME_TICK_INTERVAL: Duration = Duration::from_millis(16);
@@ -261,6 +252,7 @@ pub struct ScissorsRoot {
     /// Set only by the `m3-gallery` visual fixture.
     m3_gallery: Option<m3::M3GalleryState>,
     workspace_ui: workspace::WorkspaceState,
+    popup_menu: popup_menu::PopupMenuState,
     media_assets: media_assets::MediaAssetsState,
     export_ui: export_dialog::ExportUiState,
     /// Set when Space toggled playback, so its key-up doesn't also click the focused control.
@@ -270,13 +262,14 @@ pub struct ScissorsRoot {
 #[derive(Default)]
 struct DragDropUiState {
     is_open: bool,
-    is_present: bool,
+    /// What the files over the window would import, once counted.
+    contents: Option<crate::file_filters::DroppedFiles>,
+    drag: u64,
 }
 
 struct SettingsUiState {
     is_open: bool,
     is_present: bool,
-    active_tab: SettingsTab,
     output_directory_error: Option<String>,
     appearance_error: Option<String>,
     app_settings_scroll_handle: ScrollHandle,
@@ -300,7 +293,6 @@ impl Default for SettingsUiState {
         Self {
             is_open: false,
             is_present: false,
-            active_tab: SettingsTab::VideoFilters,
             output_directory_error: None,
             appearance_error: None,
             app_settings_scroll_handle: ScrollHandle::new(),
@@ -332,7 +324,10 @@ struct PreviewUiState {
     overlay_dimensions_key: Option<String>,
     pending_overlay_dimensions_key: Option<String>,
     overlay_image_dimensions: Option<PreviewOverlayImageDimensions>,
-    overlay_opacity_slider_bounds: Option<Bounds<Pixels>>,
+    /// The overlay controls are open although no image is chosen yet.
+    overlay_picker: bool,
+    /// Where the clip's own file opens for a crop or overlay edit, in its seconds.
+    source_edit_position: Option<f64>,
     timeline_marquee: Option<timeline_marquee::Marquee>,
     timeline_track_bounds: Option<Bounds<Pixels>>,
     project_timeline_view: Option<project_timeline::TimelineView>,
@@ -351,7 +346,6 @@ struct PreviewUiState {
     timeline_open_gap: Option<(String, timeline_edit::EditGesture)>,
     preview_axis_enabled: bool,
     preview_axis_time: Option<f64>,
-    timeline_menu: Option<project_timeline::TimelineMenu>,
     playback_file_id: Option<String>,
     /// Project time retained while the preview shows an individual source.
     project_playhead_seconds: f64,
@@ -390,7 +384,8 @@ impl Default for PreviewUiState {
             overlay_dimensions_key: None,
             pending_overlay_dimensions_key: None,
             overlay_image_dimensions: None,
-            overlay_opacity_slider_bounds: None,
+            overlay_picker: false,
+            source_edit_position: None,
             timeline_marquee: None,
             timeline_track_bounds: None,
             project_timeline_view: None,
@@ -402,7 +397,6 @@ impl Default for PreviewUiState {
             timeline_open_gap: None,
             preview_axis_enabled: false,
             preview_axis_time: None,
-            timeline_menu: None,
             playback_file_id: None,
             project_playhead_seconds: 0.0,
             playback: PreviewPlaybackState::new(false),
@@ -449,12 +443,6 @@ impl Default for PreviewCanvasState {
             last_animation_tick: None,
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::app) enum PreviewCanvasZoomDirection {
-    In,
-    Out,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -520,28 +508,12 @@ struct PreviewRuntimeRequest {
 
 #[derive(Clone, Copy)]
 struct SettingsRenderState<'a> {
-    palette: &'static theme::ThemePalette,
-    active_tab: SettingsTab,
+    scheme: crate::material::ColorScheme,
     tooltip_visible_id: Option<&'a str>,
     config: &'a ConversionConfig,
     metadata: Option<&'a SourceMetadata>,
     metadata_status: MetadataStatus,
     metadata_error: Option<&'a str>,
     settings_disabled: bool,
-    video_width_focus: Option<&'a FocusHandle>,
-    video_height_focus: Option<&'a FocusHandle>,
-    metadata_focuses: SettingsMetadataInputFocuses<'a>,
     available_filters: &'a AvailableFilters,
-}
-
-#[derive(Clone, Copy)]
-struct SettingsMetadataInputFocuses<'a> {
-    title: Option<&'a FocusHandle>,
-    artist: Option<&'a FocusHandle>,
-    album: Option<&'a FocusHandle>,
-    genre: Option<&'a FocusHandle>,
-    date: Option<&'a FocusHandle>,
-    comment: Option<&'a FocusHandle>,
-    service_name: Option<&'a FocusHandle>,
-    service_provider: Option<&'a FocusHandle>,
 }

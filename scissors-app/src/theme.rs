@@ -174,11 +174,6 @@ impl ThemePalette {
     pub const fn color_theme(&self) -> ColorTheme {
         self.color_theme
     }
-
-    #[must_use]
-    pub(crate) const fn is_light(&self) -> bool {
-        matches!(self.color_theme, ColorTheme::Light)
-    }
 }
 
 /// Returns the immutable resolved palette for a user-selected theme.
@@ -456,7 +451,6 @@ mod tests {
                 ThemePalette::resolve(ColorTheme::Light, &LIGHT_DEFINITION);
 
             assert_eq!(independently_resolved.color_theme(), ColorTheme::Light);
-            assert!(independently_resolved.is_light());
         }
 
         #[test]

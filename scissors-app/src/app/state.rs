@@ -113,6 +113,7 @@ impl ScissorsRoot {
             persistence,
             m3_gallery: None,
             workspace_ui: workspace::WorkspaceState::default(),
+            popup_menu: popup_menu::PopupMenuState::default(),
             media_assets: media_assets::MediaAssetsState::default(),
             export_ui: export_dialog::ExportUiState::default(),
             space_toggled_playback: false,
@@ -134,7 +135,7 @@ impl ScissorsRoot {
         ScissorsAppState::from_file_queue(
             self.active_view,
             self.is_processing,
-            self.default_output_directory.is_some(),
+            self.export_directory().is_some(),
             &self.file_queue,
         )
     }

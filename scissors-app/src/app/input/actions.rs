@@ -98,10 +98,7 @@ impl ScissorsRoot {
     pub(in crate::app) fn text_input_disabled(&self, kind: ScissorsTextInputKind) -> bool {
         if kind == ScissorsTextInputKind::PersianFillers {
             let cleanup = &self.project.cleanup;
-            return self.is_processing
-                || !cleanup.open
-                || !cleanup.editing_words
-                || matches!(cleanup.stage, cleanup::Stage::Scanning(_));
+            return self.is_processing || !cleanup.open;
         }
         self.text_input_target(kind)
             .is_none_or(|target| self.edit_target_locked(&target))

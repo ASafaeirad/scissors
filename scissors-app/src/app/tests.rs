@@ -8,18 +8,17 @@ use super::input::{
 };
 use super::preview_actions::{
     lerp_preview_canvas_value, lerp_preview_canvas_value_for_elapsed, preview_canvas_initial_zoom,
-    preview_canvas_layout_metrics, preview_canvas_pan_limits, preview_canvas_transform_settled,
+    preview_canvas_layout_metrics, preview_canvas_transform_settled,
     preview_canvas_transform_visual_delta, preview_crop_keyboard_delta,
     preview_overlay_keyboard_delta, preview_runtime_dimensions,
 };
 use super::preview_panel::{
-    CropSourceDimensions, crop_size_label, format_clip_duration, format_timeline_ruler_time,
-    format_timeline_time, preview_crop_visual_rect, preview_presented_frame, preview_shell_state,
-    preview_timeline_info, preview_timeline_tracks, preview_trim_enabled,
-    preview_visual_controls_visible, timeline_fraction_from_percent,
-    timeline_keyboard_time_for_key, timeline_ruler_ticks, timeline_slider_percent_from_bounds,
+    CropSourceDimensions, format_clip_duration, format_timeline_ruler_time, format_timeline_time,
+    preview_crop_visual_rect, preview_presented_frame, preview_shell_state, preview_timeline_info,
+    preview_timeline_tracks, preview_trim_enabled, preview_visual_controls_visible,
+    timeline_fraction_from_percent, timeline_keyboard_time_for_key, timeline_ruler_ticks,
+    timeline_slider_percent_from_bounds,
 };
-use super::primitives::frame_highlight_px;
 use super::*;
 use crate::app_persistence::{AppPersistence, AppSettings};
 use crate::notifications::{AppNotifier, ConversionNotificationSummary};
@@ -55,28 +54,12 @@ mod scissors_root_imports {
     }
 
     #[test]
-    fn drag_drop_overlay_stays_present_until_close_motion_finishes() {
-        let mut root = ScissorsRoot::new();
-        root.drag_drop_ui.is_open = true;
-        root.drag_drop_ui.is_present = true;
-
-        assert!(root.close_drag_drop_overlay());
-
-        assert!(!root.drag_drop_ui.is_open);
-        assert!(root.drag_drop_ui.is_present);
-        assert!(root.finish_drag_drop_overlay_close());
-        assert!(!root.drag_drop_ui.is_present);
-        assert!(!root.finish_drag_drop_overlay_close());
-    }
-
-    #[test]
     fn drag_drop_overlay_open_is_stable_without_pointer_motion() {
         let mut root = ScissorsRoot::new();
 
         assert!(root.open_drag_drop_overlay());
         assert!(!root.open_drag_drop_overlay());
         assert!(root.drag_drop_ui.is_open);
-        assert!(root.drag_drop_ui.is_present);
     }
 
     #[test]
@@ -447,7 +430,7 @@ mod scissors_root_conversion {
         root.appearance.color_theme = ColorTheme::Light;
         root.appearance.ui_scale = ScalePreset::Percent150;
         root.open_app_settings();
-        root.set_accent_color(crate::appearance::AccentColor::PRESETS[2].1);
+        root.set_accent_color(crate::appearance::AccentColor::PRESETS[3].1);
         let expected = crate::appearance::AccentColor::from_hex("#006A60").unwrap();
         assert_eq!(root.appearance.accent_color, expected);
         assert_eq!(root.appearance.color_theme, ColorTheme::Light);
@@ -459,7 +442,7 @@ mod scissors_root_conversion {
         assert!(root.set_accent_color(crate::appearance::AccentColor::default()));
         assert_eq!(
             persistence.load().unwrap().appearance.accent_color.hex(),
-            "#0061A4"
+            "#FFFFFF"
         );
     }
 
@@ -471,7 +454,7 @@ mod scissors_root_conversion {
         let mut root = ScissorsRoot::new_with_persistence(AppPersistence::from_settings_path(
             blocker.join("settings.json"),
         ));
-        root.set_accent_color(crate::appearance::AccentColor::PRESETS[2].1);
+        root.set_accent_color(crate::appearance::AccentColor::PRESETS[3].1);
         assert_eq!(
             root.appearance.accent_color,
             crate::appearance::AccentColor::default()
@@ -1792,10 +1775,6 @@ mod scissors_root_config {
                 height: 1080,
             })
         );
-        assert_eq!(
-            crop_state.draft_size.map(crop_size_label),
-            Some("1440 × 1080".to_string())
-        );
     }
 
     #[test]
@@ -2485,7 +2464,7 @@ mod scissors_root_config {
             request.key.preview_dimensions,
             PreviewRuntimeDimensions {
                 max_width: 1088,
-                max_height: 576
+                max_height: 612
             }
         );
     }
@@ -2536,7 +2515,7 @@ mod scissors_root_config {
             dimensions,
             PreviewRuntimeDimensions {
                 max_width: 1088,
-                max_height: 576
+                max_height: 612
             }
         );
     }
@@ -2890,14 +2869,10 @@ mod scissors_root_config {
     }
 
     #[test]
-    fn commit_preview_overlay_opacity_at_position_updates_draft_until_done() {
+    fn overlay_opacity_updates_draft_until_done() {
         let mut root = root_with_overlay();
-        root.set_preview_overlay_opacity_slider_bounds(Bounds {
-            origin: point(px(10.0), px(0.0)),
-            size: size(px(100.0), px(30.0)),
-        });
 
-        assert!(root.commit_preview_overlay_opacity_at_position(point(px(60.0), px(0.0))));
+        assert!(root.set_selected_overlay_opacity(0.5));
 
         let committed_overlay = root
             .file_queue
@@ -3179,21 +3154,6 @@ mod visual_fixtures {
     }
 
     #[test]
-    fn settings_metadata_fixture_opens_metadata_tab_with_source_tags() {
-        let mut root = ScissorsRoot::new();
-
-        root.apply_visual_fixture(Some(VisualFixture::SettingsMetadata));
-
-        assert_eq!(root.settings_ui.active_tab, SettingsTab::Metadata);
-        assert_eq!(
-            root.selected_source_metadata()
-                .and_then(|metadata| metadata.tags)
-                .and_then(|tags| tags.title),
-            Some("Original Scene 24A".to_string())
-        );
-    }
-
-    #[test]
     fn export_dialog_fixture_opens_the_export_dialog() {
         let mut root = ScissorsRoot::new();
 
@@ -3231,20 +3191,6 @@ mod visual_fixtures {
     }
 
     #[test]
-    fn settings_images_fixture_opens_images_tab_for_image_source() {
-        let mut root = ScissorsRoot::new();
-
-        root.apply_visual_fixture(Some(VisualFixture::SettingsImages));
-
-        assert_eq!(root.settings_ui.active_tab, SettingsTab::Images);
-        assert_eq!(
-            root.selected_source_metadata()
-                .map(|metadata| metadata.source_kind()),
-            Some(SourceKind::Image)
-        );
-    }
-
-    #[test]
     fn settings_presets_fixture_opens_presets_tab_with_custom_draft() {
         let mut root = ScissorsRoot::new();
 
@@ -3257,17 +3203,6 @@ mod visual_fixtures {
                 .iter()
                 .any(|preset| preset.id == "custom-review")
         );
-    }
-}
-
-mod surface_highlights {
-    use super::*;
-
-    #[test]
-    fn frame_highlight_width_matches_platform_renderer() {
-        let expected = if cfg!(target_os = "macos") { 0.5 } else { 1.0 };
-
-        assert_eq!(frame_highlight_px(), expected);
     }
 }
 
@@ -3307,26 +3242,13 @@ mod preview_shell {
         status: MetadataStatus,
     ) -> SettingsRenderState<'a> {
         SettingsRenderState {
-            palette: theme::palette(crate::appearance::ColorTheme::Dark),
-            active_tab: SettingsTab::VideoFilters,
+            scheme: *crate::material::scheme(crate::appearance::ColorTheme::Dark),
             tooltip_visible_id: None,
             config,
             metadata,
             metadata_status: status,
             metadata_error: None,
             settings_disabled: false,
-            video_width_focus: None,
-            video_height_focus: None,
-            metadata_focuses: SettingsMetadataInputFocuses {
-                title: None,
-                artist: None,
-                album: None,
-                genre: None,
-                date: None,
-                comment: None,
-                service_name: None,
-                service_provider: None,
-            },
             available_filters: empty_filters(),
         }
     }
@@ -3339,7 +3261,8 @@ mod preview_shell {
             crop_aspect: "free".to_string(),
             has_crop_dimensions: false,
             draft_size: None,
-            status: None,
+            detecting_bars: false,
+            detect_notice: None,
             can_detect_bars: false,
             rotation: "0".to_string(),
             flip_horizontal: false,
@@ -3368,6 +3291,7 @@ mod preview_shell {
             presentation: PreviewRenderPresentation::default(),
             render_image: None,
             runtime_error: None,
+            axis_label: None,
         });
 
         assert_eq!(state.availability.media_kind, PreviewMediaKind::Video);
@@ -3407,6 +3331,7 @@ mod preview_shell {
             presentation: PreviewRenderPresentation::default(),
             render_image: None,
             runtime_error: None,
+            axis_label: None,
         });
 
         assert_eq!(state.playback.start_value(), 5.0);
@@ -3435,6 +3360,7 @@ mod preview_shell {
             presentation: PreviewRenderPresentation::default(),
             render_image: None,
             runtime_error: None,
+            axis_label: None,
         });
 
         assert_eq!(state.availability.media_kind, PreviewMediaKind::Image);
@@ -3461,6 +3387,7 @@ mod preview_shell {
             presentation: PreviewRenderPresentation::default(),
             render_image: None,
             runtime_error: None,
+            axis_label: None,
         });
 
         assert_eq!(state.availability.media_kind, PreviewMediaKind::Audio);
@@ -3500,6 +3427,7 @@ mod preview_shell {
             presentation: PreviewRenderPresentation::default(),
             render_image: None,
             runtime_error: None,
+            axis_label: None,
         });
         let tracks = preview_timeline_tracks(&state);
 
@@ -3565,6 +3493,7 @@ mod preview_shell {
             presentation: PreviewRenderPresentation::default(),
             render_image: None,
             runtime_error: None,
+            axis_label: None,
         });
 
         assert_eq!(state.availability.media_kind, PreviewMediaKind::Unknown);
@@ -3643,27 +3572,18 @@ mod preview_shell {
     }
 
     #[test]
-    fn preview_canvas_pan_limits_allow_original_overscroll_window() {
-        let (max_x, max_y) =
-            preview_canvas_pan_limits(1000.0, 500.0, 1920.0, 1080.0, 0.25).expect("limits");
-
-        assert_eq!(max_x, 1000.0);
-        assert_eq!(max_y, 500.0);
-    }
-
-    #[test]
-    fn preview_canvas_initial_zoom_starts_inset_from_object_contain() {
+    fn preview_canvas_initial_zoom_contains_the_picture() {
         let zoom =
             preview_canvas_initial_zoom(1000.0, 500.0, 1920.0, 1080.0).expect("initial zoom");
 
-        assert!((zoom - 0.9).abs() < 0.000_001);
+        assert!((zoom - 1.0).abs() < 0.000_001);
 
         let metrics = preview_canvas_layout_metrics(1000.0, 500.0, 1920.0, 1080.0, zoom, 0.0, 0.0)
             .expect("metrics");
         assert!(metrics.width < 1000.0);
-        assert!(metrics.height < 500.0);
+        assert!((metrics.height - 500.0).abs() < 0.000_001);
         assert!(metrics.left > 0.0);
-        assert!(metrics.top > 0.0);
+        assert!(metrics.top.abs() < 0.000_001);
     }
 }
 
@@ -3672,7 +3592,6 @@ mod visual_contract {
 
     #[test]
     fn audio_slider_helpers_map_values_to_original_range() {
-        assert_eq!(settings_panel::range_fraction(100, 0, 200), 0.5);
         assert_eq!(settings_panel::range_value_from_fraction(0.5, 0, 200), 100);
         assert_eq!(
             settings_panel::range_value_for_key(100, 0, 200, "right"),

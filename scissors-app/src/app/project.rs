@@ -1,7 +1,7 @@
 //! One project contains reusable media sources and independently edited timeline clips.
 use super::{
-    ConversionConfig, FileItem, FileQueue, PathBuf, ScissorsRoot, SettingsTab, SourceKind,
-    SourceMetadata, SourceMetadataStore, initialize_output_config,
+    ConversionConfig, FileItem, FileQueue, PathBuf, ScissorsRoot, SourceKind, SourceMetadata,
+    SourceMetadataStore, initialize_output_config,
 };
 use crate::conversion_runner::core_config_from_gpui;
 
@@ -26,6 +26,10 @@ pub(super) struct Project {
     pub(super) autosave: super::project_file::ProjectAutosave,
     /// The last save or open failure, shown in the project header.
     pub(super) error: Option<String>,
+    /// Paths of media in the project that no longer exist.
+    pub(super) missing: std::collections::HashSet<String>,
+    /// The dialog that lists the missing media is open.
+    pub(super) missing_dialog: bool,
     /// Asking whether to discard unsaved changes before replacing the project.
     pub(super) confirm_discard: Option<super::project_file::ProjectReplacement>,
 }
@@ -39,6 +43,8 @@ pub(super) struct ClipPlacement {
     /// Index into `Project::tracks`.
     pub(super) track: usize,
     pub(super) muted: bool,
+    /// Set while a video clip's sound is a separate clip.
+    pub(super) unlinked: Option<super::timeline_edit::UnlinkedAudio>,
     pub(super) speed: f64,
 }
 
@@ -230,7 +236,7 @@ impl ScissorsRoot {
                 marquee: self.preview_ui.timeline_marquee,
                 duration: self.project_duration(),
                 view: self.project_timeline_view(),
-                current: self.preview_ui.playback.current_time(),
+                current: self.displayed_project_time(),
                 enabled: !self.is_processing,
                 snap: self.preview_ui.timeline_snap,
                 smart_guides: self.preview_ui.timeline_smart_guides,
@@ -242,15 +248,27 @@ impl ScissorsRoot {
                 },
                 preview_axis_enabled: self.preview_ui.preview_axis_enabled,
                 preview_axis_time: self.preview_ui.preview_axis_time,
-                can_undo: self.project.history.can_undo(),
-                can_redo: self.project.history.can_redo(),
-                menu: self.preview_ui.timeline_menu.clone(),
+                menu: self.popup_menu.open.clone(),
+                tooltip_visible_id: self.tooltip_ui.visible_id.clone(),
+                frame_rate: self.project_frame_rate(),
+                missing: self.project.missing.clone(),
                 ruler_width: self
                     .preview_ui
                     .timeline_track_bounds
                     .map(|bounds| bounds.size.width.as_f32()),
             },
         })
+    }
+
+    /// The rate timecodes count frames in: that of the first picture on the timeline.
+    pub(super) fn project_frame_rate(&self) -> f64 {
+        self.project
+            .clips
+            .iter()
+            .filter(|clip| clip.kind == SourceKind::Video)
+            .find_map(|clip| self.source_metadata.metadata_for(&clip.id)?.frame_rate)
+            .filter(|rate| rate.is_finite() && *rate >= 1.0)
+            .unwrap_or(super::labels::DEFAULT_FRAME_RATE)
     }
 
     pub(super) fn select_project_clip(&mut self, id: &str) -> bool {
@@ -272,11 +290,6 @@ impl ScissorsRoot {
             .iter()
             .any(|clip| clip.id == id && clip.kind == SourceKind::Audio);
         self.workspace_ui.tool = if audio { 2 } else { 1 };
-        self.settings_ui.active_tab = if audio {
-            SettingsTab::AudioFilters
-        } else {
-            SettingsTab::VideoFilters
-        };
         true
     }
 

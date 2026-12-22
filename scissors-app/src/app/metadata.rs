@@ -47,7 +47,12 @@ impl ScissorsRoot {
                     let thumbnail = metadata
                         .as_ref()
                         .ok()
-                        .filter(|metadata| metadata.media_kind == Some(SourceKind::Video))
+                        .filter(|metadata| {
+                            matches!(
+                                metadata.media_kind,
+                                Some(SourceKind::Video | SourceKind::Image)
+                            )
+                        })
                         .and_then(|_| super::media_assets::video_thumbnail(&file_path));
                     (metadata, thumbnail)
                 })
@@ -75,10 +80,6 @@ impl ScissorsRoot {
                             initialize_output_config(&mut file.config, Some(&metadata));
                         }
                         root.source_metadata.mark_ready(file_id.clone(), metadata);
-                        if root.file_queue.selected_file_id() == Some(file_id.as_str()) {
-                            let selected_metadata = root.selected_source_metadata();
-                            root.resolve_selected_settings_tab(selected_metadata.as_ref());
-                        }
                     }
                     Err(error) => {
                         root.source_metadata

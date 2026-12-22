@@ -110,7 +110,12 @@ impl Filmstrip {
 /// Tiles thumbnails at their natural aspect ratio. Each tile shows the source frame at its
 /// center, after the source ranges concatenate like the waveform's.
 /// The canvas is absolutely positioned across its parent; callers set its top and bottom.
-pub(super) fn element(filmstrip: Arc<Filmstrip>, ranges: Vec<(f64, f64)>) -> gpui::Canvas<()> {
+/// `divider` separates the tiles.
+pub(super) fn element(
+    filmstrip: Arc<Filmstrip>,
+    ranges: Vec<(f64, f64)>,
+    divider: Rgba,
+) -> gpui::Canvas<()> {
     gpui::canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
@@ -150,6 +155,7 @@ pub(super) fn element(filmstrip: Arc<Filmstrip>, ranges: Vec<(f64, f64)>) -> gpu
                             false,
                         )
                         .ok();
+                    window.paint_quad(tile_divider(bounds, x + tile, divider));
                 }
             });
         },
@@ -157,6 +163,72 @@ pub(super) fn element(filmstrip: Arc<Filmstrip>, ranges: Vec<(f64, f64)>) -> gpu
     .absolute()
     .left_0()
     .right_0()
+}
+
+fn tile_divider(bounds: Bounds<Pixels>, right: f32, tint: Rgba) -> gpui::PaintQuad {
+    gpui::fill(
+        Bounds::new(
+            point(bounds.left() + px(right - 1.0), bounds.top()),
+            size(px(1.0), bounds.size.height),
+        ),
+        tint,
+    )
+}
+
+/// An image repeated along a clip in tiles `height` unscaled pixels tall.
+pub(super) fn still(path: &std::path::Path, height: f32, divider: Rgba) -> gpui::AnyElement {
+    use gpui::{IntoElement, ParentElement, Styled, StyledImage};
+    // Wide enough for any clip on screen; the clip cuts off the rest.
+    const MAX_TILES: usize = 60;
+    let width =
+        height * crate::numeric::u32_to_f32(FRAME_WIDTH) / crate::numeric::u32_to_f32(FRAME_HEIGHT);
+    gpui::div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .overflow_hidden()
+        .children((0..MAX_TILES).map(|_| {
+            gpui::div()
+                .flex_none()
+                .w(crate::theme::ui_rem(width))
+                .h_full()
+                .border_r_1()
+                .border_color(divider)
+                .child(
+                    gpui::img(path.to_path_buf())
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover),
+                )
+        }))
+        .into_any_element()
+}
+
+/// Rounds the corners of media, which GPUI only clips to a rectangle, by painting `tint` over
+/// them. `bottom` is off while something is joined underneath.
+pub(super) fn corner_mask(tint: Rgba, radius: f32, bottom: bool) -> impl gpui::IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let radius = px(radius * window.rem_size().as_f32() / crate::appearance::BASE_REM_PX);
+            // A ring whose inner edge has the radius. The mask leaves only its inside corners.
+            let mut ring = bounds.dilate(radius);
+            if !bottom {
+                ring.size.height += radius * 2.0;
+            }
+            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                window.paint_quad(gpui::quad(
+                    ring,
+                    radius * 2.0,
+                    gpui::transparent_black(),
+                    gpui::Edges::all(radius),
+                    tint,
+                    gpui::BorderStyle::Solid,
+                ));
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 #[cfg(test)]
