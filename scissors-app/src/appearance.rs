@@ -169,18 +169,19 @@ pub fn scale_preset_from_env_value(value: Option<&str>) -> Option<ScalePreset> {
         .and_then(ScalePreset::from_percent)
 }
 
-/// An opaque sRGB seed used to generate the application's Material color roles.
+/// An opaque sRGB seed that selects the application's accent palette.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccentColor(u32);
 
 impl Default for AccentColor {
     fn default() -> Self {
-        Self(0x0000_61A4)
+        Self::PRESETS[0].1
     }
 }
 
 impl AccentColor {
-    pub const PRESETS: [(&'static str, Self); 6] = [
+    pub const PRESETS: [(&'static str, Self); 7] = [
+        ("Neutral", Self(0x00FF_FFFF)),
         ("Purple", Self(0x0067_50A4)),
         ("Blue", Self(0x0000_61A4)),
         ("Teal", Self(0x0000_6A60)),
@@ -234,7 +235,7 @@ mod tests {
 
     #[test]
     fn accent_hex_accepts_opaque_srgb_and_rejects_invalid_values() {
-        let expected = AccentColor::PRESETS[0].1;
+        let expected = AccentColor::PRESETS[1].1;
         assert_eq!(AccentColor::from_hex(" #6750a4 "), Some(expected));
         assert_eq!(AccentColor::from_hex("6750A4"), Some(expected));
         assert_eq!(expected.hex(), "#6750A4");
@@ -244,14 +245,14 @@ mod tests {
     }
 
     #[test]
-    fn default_appearance_uses_unscaled_ui_and_blue_accent() {
+    fn default_appearance_uses_unscaled_ui_and_neutral_accent() {
         assert_eq!(
             AppearanceSettings::default(),
             AppearanceSettings {
                 ui_scale: ScalePreset::Percent100,
                 color_theme: ColorTheme::Dark,
                 follow_system_theme: false,
-                accent_color: AccentColor::PRESETS[1].1,
+                accent_color: AccentColor::PRESETS[0].1,
             }
         );
     }

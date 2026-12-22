@@ -1,80 +1,38 @@
-//! The `m3-gallery` visual fixture: a static layout modeled on the "Video Editor Timeline" design
-//! that renders every M3 component in context. Use it to review the components while migrating.
-//! It is not a working editor.
+//! Every component on one page, for reviewing changes in both themes. Run it with
+//! `SCISSORS_GPUI_VISUAL_FIXTURE=m3-gallery SCISSORS_VISUAL_THEME=dark cargo xtask run`.
 
 use super::{
-    Button, ButtonVariant, Checkbox, Chip, ChipKind, ColorScheme, ColorSwatch, Dialog, IconButton,
-    IconButtonVariant, LinearProgress, ListItem, M3Text, Menu, MenuItem, NavigationItem,
-    NavigationRail, RadioItem, SegmentedButton, SelectCard, Slider, Switch, Symbol, TextField,
-    ToolbarColor, ToolbarVariant, color, div, list_subheader, m3_icon, m3_surface, theme, toolbar,
+    Button, ButtonSize, ButtonVariant, Checkbox, Chip, ColorScheme, ColorSwatch, IconButton,
+    IconButtonSize, IconButtonVariant, LinearProgress, ListItem, M3Text, Menu, MenuItem,
+    PresetItem, SegmentedButton, Select, Slider, Switch, SwitchRow, Symbol, TextField, Toast,
+    Toggle, caption, color, div, list_subheader, media_tag, panel, section_heading, theme,
+    tooltip_bubble,
 };
-use crate::app::{
-    Context, InteractiveElement, ParentElement, ScissorsRoot, StatefulInteractiveElement, Styled,
-    Window,
-};
-use crate::material::{shape, typography};
-use gpui::{prelude::FluentBuilder, relative};
+use crate::app::{Context, ScissorsRoot, Window};
+use crate::material::{spacing, typography};
+use gpui::{ParentElement, StatefulInteractiveElement, Styled};
 
-const TOOLS: [(Symbol, &str, &str); 4] = [
-    (
-        Symbol::VideoLibrary,
-        "Library",
-        "Drag media onto the timeline, or press + to add it at the playhead.",
-    ),
-    (
-        Symbol::Crop,
-        "Crop",
-        "Change the frame shape and orientation.",
-    ),
-    (
-        Symbol::VolumeUp,
-        "Audio",
-        "Adjust the volume of the selected clip.",
-    ),
-    (
-        Symbol::FileExport,
-        "Output",
-        "Pick a format and quality for export.",
-    ),
-];
-const FILTERS: [&str; 4] = ["All", "Video", "Audio", "Images"];
-const ASPECTS: [&str; 4] = ["Original", "16:9", "9:16", "1:1"];
-const FORMATS: [&str; 3] = ["MP4", "WebM", "GIF"];
-const ENCODERS: [(&str, &str); 3] = [
-    ("H.264", "Plays everywhere"),
-    ("H.265 / HEVC", "Smaller files"),
-    ("AV1", "Smallest, slow"),
-];
-const MEDIA: [(Symbol, &str, &str); 6] = [
-    (Symbol::Movie, "recording_2026-09-25_16.30.58.mp4", "0:19"),
-    (Symbol::Movie, "screen_demo_v2.mov", "0:24"),
-    (Symbol::MusicNote, "lofi_background.mp3", "2:10"),
-    (Symbol::MusicNote, "voiceover_take3.wav", "0:22"),
-    (Symbol::GifBox, "logo_spin.gif", "GIF"),
-    (Symbol::Image, "title_card.png", "Image"),
-];
-
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(in crate::app) struct M3GalleryState {
-    tool: usize,
-    filter: usize,
-    aspect: usize,
-    format: usize,
-    encoder: usize,
-    muted: bool,
-    fade: bool,
-    playing: bool,
-    hidden_tracks: [bool; 3],
+    segment: usize,
+    choice: usize,
+    preset: usize,
+    on: bool,
 }
 
 impl M3GalleryState {
-    pub(in crate::app) fn new() -> Self {
+    pub(in crate::app) const fn new() -> Self {
         Self {
-            fade: true,
-            ..Self::default()
+            segment: 0,
+            choice: 0,
+            preset: 0,
+            on: true,
         }
     }
 }
+
+const FORMATS: [&str; 3] = ["MP4", "WebM", "MOV"];
+const PRESETS: [&str; 3] = ["YouTube 1080p", "TikTok and Reels", "Discord"];
 
 impl ScissorsRoot {
     pub(in crate::app) fn render_m3_gallery(
@@ -84,72 +42,94 @@ impl ScissorsRoot {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         super::update_color_schemes(self.appearance.accent_color, cx);
-        let scheme = &crate::app::m3::scheme(self.appearance.color_theme, cx);
-        let rail = NavigationRail::new(
-            "m3-rail",
-            TOOLS
-                .iter()
-                .map(|(icon, label, _)| NavigationItem::new(*icon, *label))
-                .collect(),
-        )
-        .selected(state.tool)
-        .menu(|_, _, _| {})
-        .on_select(cx.listener(|root, index: &usize, _, cx| {
-            root.update_m3_gallery(cx, |gallery| gallery.tool = *index);
-        }))
-        .build(scheme, window, cx);
-
+        let scheme = &super::scheme(self.appearance.color_theme, cx);
         div()
             .size_full()
             .flex()
-            .rounded(theme::ui_rem(shape::CORNER_EXTRA_LARGE))
-            .overflow_hidden()
+            .gap(theme::ui_rem(spacing::SPACE_3))
+            .p(theme::ui_rem(spacing::SPACE_4))
             .bg(color(scheme.surface))
             .text_color(color(scheme.on_surface))
             .m3_type(typography::BODY_MEDIUM)
-            .child(rail)
             .child(
-                div().flex().flex_col().justify_center().children(
-                    crate::material::accent_preset_schemes(self.appearance.color_theme)
-                        .iter()
-                        .enumerate()
-                        .map(|(index, preview)| {
-                            ColorSwatch::new(
-                                format!("gallery-swatch-{index}"),
-                                crate::appearance::AccentColor::PRESETS[index].0,
-                                preview,
-                            )
-                            .selected(index == 1)
-                            .build(scheme, window, cx)
-                        }),
-                ),
+                column(scheme)
+                    .child(section_heading("Buttons", scheme))
+                    .child(button_rows(scheme, window, cx))
+                    .child(section_heading("Icon buttons", scheme))
+                    .child(icon_button_rows(state, scheme, window, cx))
+                    .child(section_heading("Toggles", scheme))
+                    .child(Self::toggle_row(state, scheme, window, cx))
+                    .child(section_heading("Words", scheme))
+                    .child(chip_row(scheme, window, cx))
+                    .child(section_heading("Accents", scheme))
+                    .child(self.swatch_row(scheme, window, cx)),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(top_bar(scheme, window, cx))
+                column(scheme)
+                    .child(section_heading("Choices", scheme))
+                    .child(Self::segments(state, scheme, window, cx))
+                    .child(Self::switches(state, scheme, window, cx))
+                    .child(section_heading("Sliders", scheme))
+                    .child(
+                        Slider::new("gallery-slider", "Brightness", 35.0, 0.0, 100.0).build(scheme),
+                    )
+                    .child(Slider::new("gallery-slider-min", "Blur", 0.0, 0.0, 20.0).build(scheme))
+                    .child(
+                        Slider::new("gallery-slider-off", "Volume", 100.0, 0.0, 200.0)
+                            .value_text("100%")
+                            .enabled(false)
+                            .build(scheme),
+                    )
+                    .child(section_heading("Progress", scheme))
+                    .child(LinearProgress::new("gallery-progress", "Export", 0.42).build(scheme))
+                    .child(section_heading("Over footage", scheme))
                     .child(
                         div()
-                            .flex_1()
-                            .min_h_0()
                             .flex()
-                            .gap(theme::ui_rem(12.0))
-                            .pr(theme::ui_rem(16.0))
-                            .child(Self::tool_panel(state, scheme, window, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(theme::ui_rem(12.0))
-                                    .child(Self::preview_area(state, scheme, window, cx))
-                                    .child(Self::timeline(state, scheme, window, cx)),
-                            ),
+                            .items_center()
+                            .gap(theme::ui_rem(spacing::SPACE_2))
+                            .child(media_tag("0:31", scheme))
+                            .child(tooltip_bubble("Split", Some("X".into()), scheme)),
+                    )
+                    .child(
+                        Toast::new("gallery-toast", "Open water deleted")
+                            .action("Undo", |_, _, _| {})
+                            .build(scheme),
                     ),
+            )
+            .child(
+                column(scheme)
+                    .child(section_heading("Fields", scheme))
+                    .child(Self::format_select(state, scheme, window, cx))
+                    .child(
+                        TextField::new("gallery-field", "File name")
+                            .input("Low Tide")
+                            .suffix(".mp4")
+                            .supporting_text("Saved as Low Tide.mp4")
+                            .build(scheme, window, cx),
+                    )
+                    .child(
+                        TextField::new("gallery-field-error", "Width")
+                            .input("7")
+                            .error(Some("Use an even number from 16 up."))
+                            .build(scheme, window, cx),
+                    )
+                    .child(section_heading("Presets", scheme))
+                    .child(Self::preset_list(state, scheme, window, cx))
+                    .child(section_heading("Menu", scheme))
+                    .child(
+                        Menu::new(
+                            "gallery-menu",
+                            vec![
+                                MenuItem::new("New project").shortcut("Ctrl N"),
+                                MenuItem::new("Open project").shortcut("Ctrl O"),
+                                MenuItem::new("Save").shortcut("Ctrl S").enabled(false),
+                            ],
+                        )
+                        .build(scheme, window, cx),
+                    )
+                    .child(list_subheader("Details", scheme))
+                    .child(ListItem::new("Length").value("0:31").build(scheme)),
             )
     }
 
@@ -164,899 +144,263 @@ impl ScissorsRoot {
         }
     }
 
-    fn tool_panel(
+    fn toggle_row(
         state: &M3GalleryState,
         scheme: &ColorScheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let (_, title, hint) = TOOLS[state.tool];
-        let header = div()
-            .flex()
-            .flex_col()
-            .gap(theme::ui_rem(4.0))
-            .child(div().m3_type(typography::TITLE_LARGE).child(title))
+        row()
             .child(
-                div()
-                    .m3_type(typography::BODY_MEDIUM)
-                    .text_color(color(scheme.on_surface_variant))
-                    .child(hint),
-            );
-        let body = match state.tool {
-            0 => Self::library_panel(state, scheme, window, cx),
-            1 => Self::crop_panel(state, scheme, window, cx),
-            2 => Self::audio_panel(state, scheme, window, cx),
-            _ => Self::output_panel(state, scheme, window, cx),
+                Toggle::new("gallery-snap", "Snap", Symbol::Snap, state.on)
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.update_m3_gallery(cx, |gallery| gallery.on = !gallery.on);
+                    })),
+            )
+            .child(
+                Toggle::new("gallery-guides", "Smart guides", Symbol::SmartGuides, true)
+                    .build(scheme, window, cx),
+            )
+            .child(
+                Toggle::new("gallery-axis", "Preview axis", Symbol::PreviewAxis, false)
+                    .build(scheme, window, cx),
+            )
+    }
+
+    fn segments(
+        state: &M3GalleryState,
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let group = |id: &'static str| {
+            SegmentedButton::new(id, "Sound", ["Off", "Low", "Medium", "High"])
+                .selected(Some(state.segment))
         };
-
-        m3_surface(
-            scheme.surface_container_low,
-            shape::CORNER_EXTRA_LARGE - 4.0,
-        )
-        .w(theme::ui_rem(320.0))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(theme::ui_rem(16.0))
-        .p(theme::ui_rem(20.0))
-        .child(header)
-        .child(
-            div()
-                .id("m3-tool-panel-body")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .child(body.flex_none()),
-        )
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The gallery renders media cards and library controls together for visual review."
-    )]
-    fn library_panel(
-        state: &M3GalleryState,
-        scheme: &ColorScheme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let chips: Vec<_> = FILTERS
-            .iter()
-            .enumerate()
-            .map(|(index, label)| {
-                Chip::new(format!("m3-filter-{index}"), *label, ChipKind::Filter)
-                    .selected(state.filter == index)
-                    .build(scheme, window, cx)
-                    .on_click(cx.listener(move |root, _, _, cx| {
-                        root.update_m3_gallery(cx, |gallery| gallery.filter = index);
-                    }))
-            })
-            .collect();
-        let media: Vec<_> = MEDIA
-            .iter()
-            .enumerate()
-            .filter(|(_, (icon, _, _))| match state.filter {
-                1 => *icon == Symbol::Movie,
-                2 => *icon == Symbol::MusicNote,
-                3 => matches!(icon, Symbol::GifBox | Symbol::Image),
-                _ => true,
-            })
-            .map(|(index, (icon, name, badge))| {
-                div()
-                    .group(format!("m3-media-{index}"))
-                    .flex()
-                    .flex_col()
-                    .gap(theme::ui_rem(6.0))
-                    .min_w_0()
-                    .child(
-                        m3_surface(scheme.surface_container_highest, shape::CORNER_MEDIUM)
-                            .relative()
-                            .h(theme::ui_rem(84.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(m3_icon(
-                                *icon,
-                                false,
-                                28.0,
-                                color(scheme.on_surface_variant),
-                            ))
-                            .child(
-                                m3_surface(
-                                    scheme.surface_container_lowest,
-                                    shape::CORNER_EXTRA_SMALL,
-                                )
-                                .absolute()
-                                .left(theme::ui_rem(6.0))
-                                .bottom(theme::ui_rem(6.0))
-                                .px(theme::ui_rem(6.0))
-                                .py(theme::ui_rem(2.0))
-                                .m3_type(typography::LABEL_SMALL)
-                                .child(*badge),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(theme::ui_rem(2.0))
-                                    .right(theme::ui_rem(2.0))
-                                    .child(
-                                        IconButton::new(
-                                            format!("m3-media-actions-{index}"),
-                                            Symbol::MoreVert,
-                                            "Media actions",
-                                        )
-                                        .variant(IconButtonVariant::Tonal)
-                                        .size(super::IconButtonSize::ExtraSmall)
-                                        .build(scheme, window, cx)
-                                        .opacity(0.0)
-                                        .group_hover(format!("m3-media-{index}"), |style| {
-                                            style.opacity(1.0)
-                                        })
-                                        .focus_visible(|style| style.opacity(1.0)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .m3_type(typography::LABEL_MEDIUM)
-                            .truncate()
-                            .child(*name),
-                    )
-            })
-            .collect();
-
         div()
             .flex()
             .flex_col()
-            .gap(theme::ui_rem(16.0))
+            .gap(theme::ui_rem(spacing::SPACE_2))
             .child(
-                div().flex().child(
-                    Button::new("m3-import", "Import media", ButtonVariant::Tonal)
-                        .icon(Symbol::Upload)
-                        .build(scheme, window, cx),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(theme::ui_rem(8.0))
-                    .children(chips),
-            )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(2)
-                    .gap(theme::ui_rem(12.0))
-                    .children(media),
-            )
-            .child(
-                Menu::new(
-                    "m3-media-menu",
-                    vec![
-                        MenuItem::new("Add to timeline", Symbol::Add),
-                        MenuItem::new("Delete", Symbol::Delete),
-                    ],
-                )
-                .build(scheme, window, cx),
-            )
-    }
-
-    fn crop_panel(
-        state: &M3GalleryState,
-        scheme: &ColorScheme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let chips: Vec<_> = ASPECTS
-            .iter()
-            .enumerate()
-            .map(|(index, label)| {
-                Chip::new(format!("m3-aspect-{index}"), *label, ChipKind::Filter)
-                    .selected(state.aspect == index)
-                    .build(scheme, window, cx)
-                    .on_click(cx.listener(move |root, _, _, cx| {
-                        root.update_m3_gallery(cx, |gallery| gallery.aspect = index);
-                    }))
-            })
-            .collect();
-        let rotate = [
-            (Symbol::Rotate90DegreesCcw, "Rotate left"),
-            (Symbol::Rotate90DegreesCw, "Rotate right"),
-            (Symbol::Flip, "Flip"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, (icon, label))| {
-            IconButton::new(format!("m3-rotate-{index}"), icon, label)
-                .variant(IconButtonVariant::Tonal)
-                .build(scheme, window, cx)
-        })
-        .collect::<Vec<_>>();
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme::ui_rem(12.0))
-            .child(div().m3_type(typography::TITLE_SMALL).child("Aspect ratio"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(theme::ui_rem(8.0))
-                    .children(chips),
-            )
-            .child(
-                div()
-                    .pt(theme::ui_rem(8.0))
-                    .m3_type(typography::TITLE_SMALL)
-                    .child("Orientation"),
-            )
-            .child(div().flex().gap(theme::ui_rem(8.0)).children(rotate))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(theme::ui_rem(8.0))
-                    .child(
-                        Chip::new("m3-assist", "Auto-straighten", ChipKind::Assist)
-                            .icon(Symbol::Crop)
-                            .build(scheme, window, cx),
-                    )
-                    .child(
-                        Chip::new("m3-suggest", "Fit to frame", ChipKind::Suggestion)
-                            .elevated(true)
-                            .build(scheme, window, cx),
-                    )
-                    .child(
-                        Chip::new("m3-input-on", "«16:9»", ChipKind::Input)
-                            .selected(true)
-                            .on_remove("Remove «16:9»", |_, _, _| {})
-                            .build(scheme, window, cx),
-                    )
-                    .child(
-                        Chip::new("m3-input-off", "«4:3»", ChipKind::Input)
-                            .on_remove("Remove «4:3»", |_, _, _| {})
-                            .build(scheme, window, cx),
-                    ),
-            )
-    }
-
-    fn audio_panel(
-        state: &M3GalleryState,
-        scheme: &ColorScheme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let volume = if state.muted { 0.0 } else { 100.0 };
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme::ui_rem(8.0))
-            .child(label_value_row(
-                "Volume",
-                if state.muted { "Muted" } else { "100%" },
-                scheme,
-            ))
-            .child(
-                Slider::new("m3-volume", "Volume", volume, 0.0, 200.0)
-                    .value_text(format!("{volume:.0}%"))
-                    .enabled(!state.muted)
-                    .build(scheme),
-            )
-            .child(
-                Checkbox::new("m3-checkbox", "Enable filter", state.fade)
-                    .build(scheme, window, cx)
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        root.update_m3_gallery(cx, |gallery| gallery.fade = !gallery.fade);
-                    })),
-            )
-            .child(switch_row(
-                "Mute clip",
-                Switch::new("m3-mute", "Mute clip", state.muted)
-                    .build(scheme, window, cx)
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        root.update_m3_gallery(cx, |gallery| gallery.muted = !gallery.muted);
-                    })),
-            ))
-            .child(switch_row(
-                "Fade in & out",
-                Switch::new("m3-fade", "Fade in and out", state.fade)
-                    .icons(true)
-                    .build(scheme, window, cx)
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        root.update_m3_gallery(cx, |gallery| gallery.fade = !gallery.fade);
-                    })),
-            ))
-            .child(list_subheader("Audio stream", scheme))
-            .child(ListItem::new("Codec").value("aac").build(scheme))
-            .child(ListItem::new("Channels").value("Stereo").build(scheme))
-            .child(ListItem::new("Sample rate").value("48 kHz").build(scheme))
-    }
-
-    fn button_samples(
-        scheme: &ColorScheme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme::ui_rem(8.0))
-            .child(
-                div().flex().child(
-                    Button::new("m3-add-file", "Add file", ButtonVariant::Outlined)
-                        .icon(Symbol::UploadFile)
-                        .build(scheme, window, cx),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(theme::ui_rem(8.0))
-                    .child(
-                        Button::new("m3-elevated", "Elevated", ButtonVariant::Elevated)
-                            .build(scheme, window, cx),
-                    )
-                    .child(
-                        Button::new("m3-text", "Text", ButtonVariant::Text)
-                            .build(scheme, window, cx),
-                    )
-                    .child(
-                        Button::new("m3-disabled", "Disabled", ButtonVariant::Filled)
-                            .enabled(false)
-                            .build(scheme, window, cx),
-                    ),
-            )
-    }
-
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The output panel shows every export-related component for visual review."
-    )]
-    fn output_panel(
-        state: &M3GalleryState,
-        scheme: &ColorScheme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme::ui_rem(12.0))
-            .child(
-                SegmentedButton::new("m3-format", "Format", FORMATS)
-                    .selected(Some(state.format))
+                group("gallery-segments")
                     .on_select(cx.listener(|root, index: &usize, _, cx| {
-                        root.update_m3_gallery(cx, |gallery| gallery.format = *index);
+                        root.update_m3_gallery(cx, |gallery| gallery.segment = *index);
                     }))
                     .build(scheme, window, cx),
             )
-            .child(Self::button_samples(scheme, window, cx))
-            .child(label_value_row("Quality", "Balanced", scheme))
             .child(
-                div().pt(theme::ui_rem(56.0)).child(
-                    Slider::new("m3-quality", "Quality", 70.0, 0.0, 100.0)
-                        .show_value_label(true)
-                        .stops((0..=10_u8).map(|step| f32::from(step) / 10.0))
-                        .build(scheme),
-                ),
-            )
-            .child(
-                div()
-                    .grid()
-                    .grid_cols(2)
-                    .gap(theme::ui_rem(8.0))
-                    .child(
-                        SelectCard::new("m3-card-mp4", "MP4", state.format == 0)
-                            .icon(Symbol::Movie)
-                            .supporting("Share anywhere")
-                            .build(scheme, window, cx)
-                            .on_click(cx.listener(|root, _, _, cx| {
-                                root.update_m3_gallery(cx, |gallery| gallery.format = 0);
-                            })),
-                    )
-                    .child(
-                        SelectCard::new("m3-card-gif", "GIF", state.format == 2)
-                            .icon(Symbol::GifBox)
-                            .supporting("Short loops")
-                            .build(scheme, window, cx)
-                            .on_click(cx.listener(|root, _, _, cx| {
-                                root.update_m3_gallery(cx, |gallery| gallery.format = 2);
-                            })),
-                    ),
-            )
-            .children(ENCODERS.iter().enumerate().map(|(index, (label, hint))| {
-                RadioItem::new(
-                    format!("m3-encoder-{index}"),
-                    *label,
-                    state.encoder == index,
-                )
-                .supporting(*hint)
-                .enabled(index < 2)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(move |root, _, _, cx| {
-                    root.update_m3_gallery(cx, |gallery| gallery.encoder = index);
-                }))
-            }))
-            .child(
-                div().pt(theme::ui_rem(8.0)).child(
-                    TextField::new("m3-file-name", "File name")
-                        .input(div().child("render_final"))
-                        .populated(true)
-                        .suffix(".mp4")
-                        .supporting_text("Saved to Movies")
-                        .container(scheme.surface_container_low)
-                        .build(scheme, window, cx),
-                ),
-            )
-            .child(
-                TextField::new("m3-file-name-empty", "Width")
-                    .error(Some("Use even numbers"))
-                    .container(scheme.surface_container_low)
-                    .build(scheme, window, cx),
-            )
-            .child(LinearProgress::new("m3-progress", "Export progress", 0.42).build(scheme))
-            .child(
-                Dialog::new("m3-dialog", "Discard export?")
-                    .build(scheme)
-                    .p(theme::ui_rem(24.0))
-                    .gap(theme::ui_rem(16.0))
-                    .child(
-                        div()
-                            .m3_type(typography::HEADLINE_SMALL)
-                            .text_color(color(scheme.on_surface))
-                            .child("Discard export?"),
-                    )
-                    .child("The file exported so far will be deleted.")
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(theme::ui_rem(8.0))
-                            .child(
-                                Button::new("m3-dialog-keep", "Keep", ButtonVariant::Text)
-                                    .build(scheme, window, cx),
-                            )
-                            .child(
-                                Button::new("m3-dialog-discard", "Discard", ButtonVariant::Text)
-                                    .build(scheme, window, cx),
-                            ),
-                    ),
-            )
-    }
-
-    fn preview_area(
-        state: &M3GalleryState,
-        scheme: &ColorScheme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let controls = toolbar(ToolbarVariant::Floating, ToolbarColor::Standard, scheme)
-            .child(
-                IconButton::new("m3-back", Symbol::Replay5, "Back 5 seconds")
-                    .build(scheme, window, cx),
-            )
-            .child(
-                IconButton::new(
-                    "m3-play",
-                    if state.playing {
-                        Symbol::Pause
-                    } else {
-                        Symbol::PlayArrow
-                    },
-                    if state.playing { "Pause" } else { "Play" },
-                )
-                .variant(IconButtonVariant::Filled)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    root.update_m3_gallery(cx, |gallery| gallery.playing = !gallery.playing);
-                })),
-            )
-            .child(
-                IconButton::new("m3-forward", Symbol::Forward5, "Forward 5 seconds")
-                    .build(scheme, window, cx),
-            )
-            .child(
-                div()
-                    .px(theme::ui_rem(12.0))
-                    .m3_type(typography::TITLE_SMALL)
-                    .whitespace_nowrap()
-                    .child("00:06.4 / 00:40.0"),
-            )
-            .child(
-                Button::new("m3-split", "Split", ButtonVariant::Tonal)
-                    .icon(Symbol::ContentCut)
-                    .build(scheme, window, cx),
-            )
-            .child(
-                IconButton::new("m3-delete", Symbol::Delete, "Delete clip")
+                group("gallery-segments-off")
                     .enabled(false)
                     .build(scheme, window, cx),
             )
-            .child(
-                IconButton::new("m3-frame", Symbol::AddPhotoAlternate, "Export frame")
-                    .build(scheme, window, cx),
-            );
-
-        m3_surface(
-            scheme.surface_container_lowest,
-            shape::CORNER_EXTRA_LARGE - 4.0,
-        )
-        .relative()
-        .flex_1()
-        .min_h_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .pt(theme::ui_rem(20.0))
-        .px(theme::ui_rem(24.0))
-        .pb(theme::ui_rem(84.0))
-        .child(
-            m3_surface(scheme.surface_container_high, shape::CORNER_MEDIUM)
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(theme::ui_rem(8.0))
-                .text_color(color(scheme.on_surface_variant))
-                .child(m3_icon(
-                    Symbol::Movie,
-                    false,
-                    40.0,
-                    color(scheme.on_surface_variant),
-                ))
-                .child(
-                    div()
-                        .m3_type(typography::LABEL_LARGE)
-                        .child("recording_2026-09-25_16.30.58.mp4"),
-                ),
-        )
-        .child(
-            div()
-                .absolute()
-                .bottom(theme::ui_rem(12.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(controls),
-        )
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The gallery keeps the ruler, track toggles, lanes, and playhead in layout order."
-    )]
-    fn timeline(
+    fn switches(
         state: &M3GalleryState,
         scheme: &ColorScheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let tracks = [
-            (
-                "Video",
-                Symbol::Movie,
-                false,
-                [(0.0, 0.3), (0.3, 0.3), (0.6, 0.4)],
-                (scheme.primary_container, scheme.on_primary_container),
-            ),
-            (
-                "Overlay",
-                Symbol::Layers,
-                false,
-                [(0.0, 0.075), (0.45, 0.1), (0.0, 0.0)],
-                (scheme.tertiary_container, scheme.on_tertiary_container),
-            ),
-            (
-                "Music",
-                Symbol::MusicNote,
-                true,
-                [(0.0, 0.6), (0.0, 0.0), (0.0, 0.0)],
-                (scheme.secondary_container, scheme.on_secondary_container),
-            ),
-        ];
-        let rows: Vec<_> = tracks
-            .into_iter()
-            .enumerate()
-            .map(|(index, (name, icon, audio, clips, (fill, on_fill)))| {
-                let hidden = state.hidden_tracks[index];
-                let toggle_icon = match (audio, hidden) {
-                    (true, false) => Symbol::VolumeUp,
-                    (true, true) => Symbol::VolumeOff,
-                    (false, false) => Symbol::Visibility,
-                    (false, true) => Symbol::VisibilityOff,
-                };
-                let lane = track_lane(scheme, (fill, on_fill), icon, name, clips, hidden);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(theme::ui_rem(12.0))
-                    .h(theme::ui_rem(52.0))
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::ui_rem(spacing::SPACE_2))
+            .child(
+                SwitchRow::new("gallery-switch-row", "Grayscale", state.on)
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.update_m3_gallery(cx, |gallery| gallery.on = !gallery.on);
+                    })),
+            )
+            .child(
+                row()
+                    .child(Switch::new("gallery-switch", "On", true).build(scheme, window, cx))
+                    .child(Switch::new("gallery-switch-2", "Off", false).build(scheme, window, cx))
                     .child(
-                        div()
-                            .w(theme::ui_rem(136.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(theme::ui_rem(8.0))
-                            .pl(theme::ui_rem(8.0))
-                            .child(m3_icon(icon, false, 20.0, color(scheme.on_surface_variant)))
-                            .child(div().flex_1().m3_type(typography::LABEL_LARGE).child(name))
-                            .child(
-                                IconButton::new(
-                                    format!("m3-track-{index}"),
-                                    toggle_icon,
-                                    "Toggle track",
-                                )
-                                .toggle(!hidden)
-                                .build(scheme, window, cx)
-                                .on_click(cx.listener(
-                                    move |root, _, _, cx| {
-                                        root.update_m3_gallery(cx, |gallery| {
-                                            gallery.hidden_tracks[index] =
-                                                !gallery.hidden_tracks[index];
-                                        });
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(lane)
-            })
-            .collect();
+                        Checkbox::new("gallery-check", "Include sound", state.on)
+                            .build(scheme, window, cx),
+                    ),
+            )
+    }
 
-        m3_surface(
-            scheme.surface_container_low,
-            shape::CORNER_EXTRA_LARGE - 4.0,
-        )
-        .rounded_b_none()
-        .flex()
-        .flex_col()
-        .gap(theme::ui_rem(6.0))
-        .pt(theme::ui_rem(8.0))
-        .px(theme::ui_rem(16.0))
-        .pb(theme::ui_rem(16.0))
-        .child(timeline_header(scheme, window, cx))
-        .child(
-            div()
-                .relative()
-                .child(
-                    div()
-                        .ml(theme::ui_rem(148.0))
-                        .h(theme::ui_rem(28.0))
-                        .relative()
-                        .children((0_u8..8).map(|index| {
-                            div()
-                                .absolute()
-                                .left(relative(f32::from(index) / 8.0))
-                                .top_0()
-                                .bottom_0()
-                                .border_l_1()
-                                .border_color(color(scheme.outline_variant))
-                                .pl(theme::ui_rem(4.0))
-                                .m3_type(typography::BODY_SMALL)
-                                .text_color(color(scheme.on_surface_variant))
-                                .child(format!("00:{:02}", index * 5))
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(theme::ui_rem(6.0))
-                        .children(rows),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(theme::ui_rem(148.0))
-                        .right_0()
-                        .child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(relative(0.16))
-                                .w(theme::ui_rem(1.0))
-                                .bg(color(scheme.on_surface))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .top_0()
-                                        .left(theme::ui_rem(-5.5))
-                                        .size(theme::ui_rem(12.0))
-                                        .rounded_full()
-                                        .bg(color(scheme.on_surface)),
-                                ),
-                        ),
-                ),
+    fn format_select(
+        state: &M3GalleryState,
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let mut select = Select::new("gallery-select", "Format");
+        for (index, format) in FORMATS.into_iter().enumerate() {
+            select.push(format, index == state.choice, true);
+        }
+        select
+            .on_select(cx.listener(|root, index: &usize, _, cx| {
+                root.update_m3_gallery(cx, |gallery| gallery.choice = *index);
+            }))
+            .build(scheme, window, cx)
+    }
+
+    fn preset_list(
+        state: &M3GalleryState,
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut list = div().flex().flex_col().gap(theme::ui_rem(2.0));
+        for (index, name) in PRESETS.into_iter().enumerate() {
+            let selected = index == state.preset;
+            let mut item = PresetItem::new(format!("gallery-preset-{index}"), name, selected);
+            if selected {
+                item = item.note("Edited");
+            }
+            list = list.child(item.build(scheme, window, cx).on_click(cx.listener(
+                move |root, _, _, cx| {
+                    root.update_m3_gallery(cx, |gallery| gallery.preset = index);
+                },
+            )));
+        }
+        list
+    }
+
+    fn swatch_row(
+        &self,
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        row().children(
+            crate::material::accent_preset_schemes(self.appearance.color_theme)
+                .iter()
+                .enumerate()
+                .map(|(index, preview)| {
+                    ColorSwatch::new(
+                        format!("gallery-swatch-{index}"),
+                        crate::appearance::AccentColor::PRESETS[index].0,
+                        preview,
+                    )
+                    .selected(index == 0)
+                    .build(scheme, window, cx)
+                }),
         )
     }
 }
 
-fn top_bar(scheme: &ColorScheme, window: &mut Window, cx: &mut Context<ScissorsRoot>) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(12.0))
-        .h(theme::ui_rem(64.0))
-        .pl(theme::ui_rem(8.0))
-        .pr(theme::ui_rem(16.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .child(
-                    div()
-                        .m3_type(typography::TITLE_MEDIUM)
-                        .child("Untitled project"),
-                )
-                .child(
-                    div()
-                        .m3_type(typography::BODY_SMALL)
-                        .text_color(color(scheme.on_surface_variant))
-                        .child("3 tracks · 6 media · 00:40.0"),
-                ),
-        )
-        .child(div().flex_1())
-        .child(IconButton::new("m3-undo", Symbol::Undo, "Undo").build(scheme, window, cx))
-        .child(IconButton::new("m3-redo", Symbol::Redo, "Redo").build(scheme, window, cx))
-        .child(
-            Button::new("m3-export", "Export", ButtonVariant::Filled)
-                .icon(Symbol::FileExport)
-                .build(scheme, window, cx),
-        )
-}
-
-fn timeline_header(
+fn button_rows(
     scheme: &ColorScheme,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(12.0))
-        .min_h(theme::ui_rem(40.0))
-        .child(div().m3_type(typography::TITLE_SMALL).child("Timeline"))
-        .child(
-            div()
-                .m3_type(typography::BODY_SMALL)
-                .text_color(color(scheme.on_surface_variant))
-                .child("recording_2026-09-25_16.30.58.mp4 · 00:00.0 – 00:12.0"),
-        )
-        .child(div().flex_1())
-        .child(
-            IconButton::new("m3-zoom-out", Symbol::ZoomOut, "Zoom out").build(scheme, window, cx),
-        )
-        .child(IconButton::new("m3-zoom-in", Symbol::ZoomIn, "Zoom in").build(scheme, window, cx))
+    let mut rows = div().flex().flex_col().gap(theme::ui_rem(spacing::SPACE_2));
+    for enabled in [true, false] {
+        let mut buttons = row();
+        for (name, variant) in [
+            ("Export", ButtonVariant::Filled),
+            ("Settings", ButtonVariant::Tonal),
+            ("Discard", ButtonVariant::Danger),
+            ("Add track", ButtonVariant::Text),
+        ] {
+            buttons = buttons.child(
+                Button::new(format!("gallery-{name}-{enabled}"), name, variant)
+                    .enabled(enabled)
+                    .build(scheme, window, cx),
+            );
+        }
+        rows = rows.child(buttons);
+    }
+    rows.child(
+        row()
+            .child(
+                Button::new("gallery-small", "Undo", ButtonVariant::Tonal)
+                    .size(ButtonSize::ExtraSmall)
+                    .icon(Symbol::Undo)
+                    .build(scheme, window, cx),
+            )
+            .child(
+                Button::new("gallery-selected", "Crop", ButtonVariant::Tonal)
+                    .selected(true)
+                    .build(scheme, window, cx),
+            )
+            .child(
+                Button::new("gallery-caret", "Low Tide", ButtonVariant::Text)
+                    .trailing_icon(Symbol::ArrowDropDown)
+                    .build(scheme, window, cx),
+            ),
+    )
 }
 
-/// A timeline lane with clip blocks. Clips are `(left, width)` fractions of the lane.
-fn track_lane(
+fn icon_button_rows(
+    state: &M3GalleryState,
     scheme: &ColorScheme,
-    (fill, on_fill): (crate::theme::RgbaToken, crate::theme::RgbaToken),
-    icon: Symbol,
-    name: &'static str,
-    clips: [(f32, f32); 3],
-    hidden: bool,
+    window: &mut Window,
+    cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
-    let clips = clips
-        .into_iter()
-        .enumerate()
-        .filter(|(_, (_, width))| *width > 0.0)
-        .map(|(index, (left, width))| {
-            let selected = name == "Video" && index == 0;
-            let label = match (name, index) {
-                ("Video", 0) => "recording_2026-09-25_16.30.58.mp4",
-                ("Video", _) => "screen_demo_v2.mov",
-                ("Overlay", 0) => "title_card.png",
-                ("Overlay", _) => "logo_spin.gif",
-                _ => "lofi_background.mp3",
-            };
-            let clip_icon = match (name, index) {
-                ("Overlay", 0) => Symbol::Image,
-                ("Overlay", _) => Symbol::GifBox,
-                _ => icon,
-            };
-            m3_surface(fill, shape::CORNER_SMALL)
-                .absolute()
-                .top(theme::ui_rem(4.0))
-                .bottom(theme::ui_rem(4.0))
-                .left(relative(left))
-                .w(relative(width))
-                .flex()
-                .items_center()
-                .gap(theme::ui_rem(6.0))
-                .px(theme::ui_rem(16.0))
-                .overflow_hidden()
-                .text_color(color(on_fill))
-                .when(selected, |clip| {
-                    clip.border_2().border_color(color(scheme.primary))
-                })
-                .child(
-                    div()
-                        .absolute()
-                        .left(theme::ui_rem(4.0))
-                        .w(theme::ui_rem(2.0))
-                        .h(theme::ui_rem(16.0))
-                        .bg(color(on_fill)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .right(theme::ui_rem(4.0))
-                        .w(theme::ui_rem(2.0))
-                        .h(theme::ui_rem(16.0))
-                        .bg(color(on_fill)),
-                )
-                .when(name == "Music", |clip| {
-                    clip.child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .px(theme::ui_rem(24.0))
-                            .flex()
-                            .items_center()
-                            .gap(theme::ui_rem(2.0))
-                            .children((0_u16..40).map(|bar| {
-                                div()
-                                    .flex_1()
-                                    .h(theme::ui_rem(8.0 + f32::from((bar * 7) % 23)))
-                                    .bg(color(on_fill.with_alpha(0.28)))
-                            })),
-                    )
-                })
-                .child(m3_icon(clip_icon, false, 16.0, color(on_fill)))
-                .child(
-                    div()
-                        .m3_type(typography::LABEL_MEDIUM)
-                        .truncate()
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .m3_type(typography::BODY_SMALL)
-                        .child(format!("{:.1} s", width * 40.0)),
-                )
-        });
-    m3_surface(scheme.surface_container, shape::CORNER_SMALL)
-        .relative()
-        .flex_1()
-        .h_full()
-        .when(hidden, |this| this.opacity(0.4))
-        .children(clips)
-}
-
-fn label_value_row(label: &'static str, value: &'static str, scheme: &ColorScheme) -> gpui::Div {
-    div()
-        .flex()
-        .justify_between()
-        .m3_type(typography::BODY_MEDIUM)
+    row()
         .child(
-            div()
-                .text_color(color(scheme.on_surface_variant))
-                .child(label),
+            IconButton::new("gallery-play", Symbol::PlayArrow, "Play")
+                .variant(IconButtonVariant::Filled)
+                .size(IconButtonSize::Medium)
+                .build(scheme, window, cx),
         )
-        .child(value)
+        .child(
+            IconButton::new("gallery-split", Symbol::Split, "Split")
+                .variant(IconButtonVariant::Tonal)
+                .build(scheme, window, cx),
+        )
+        .child(
+            IconButton::new("gallery-split-off", Symbol::Split, "Split")
+                .variant(IconButtonVariant::Tonal)
+                .enabled(false)
+                .build(scheme, window, cx),
+        )
+        .child(
+            IconButton::new("gallery-lock", Symbol::Lock, "Lock track")
+                .size(IconButtonSize::ExtraSmall)
+                .toggle(state.on)
+                .build(scheme, window, cx),
+        )
+        .child(
+            IconButton::new("gallery-media", Symbol::Add, "Add to timeline")
+                .variant(IconButtonVariant::Media)
+                .size(IconButtonSize::Compact)
+                .build(scheme, window, cx),
+        )
 }
 
-fn switch_row(label: &'static str, switch: gpui::Stateful<gpui::Div>) -> gpui::Div {
+fn chip_row(
+    scheme: &ColorScheme,
+    window: &mut Window,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Div {
+    row()
+        .child(
+            Chip::new("gallery-word", "um")
+                .on_remove("Remove um", |_, _, _| {})
+                .build(scheme, window, cx),
+        )
+        .child(
+            Chip::new("gallery-word-off", "like")
+                .selected(false)
+                .on_remove("Remove like", |_, _, _| {})
+                .build(scheme, window, cx),
+        )
+        .child(caption("Muted words stay in the video.", scheme))
+}
+
+fn column(scheme: &ColorScheme) -> gpui::Div {
+    panel(scheme)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(theme::ui_rem(spacing::SPACE_2))
+        .p(theme::ui_rem(14.0))
+}
+
+fn row() -> gpui::Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .justify_between()
-        .min_h(theme::ui_rem(48.0))
-        .m3_type(typography::BODY_LARGE)
-        .child(label)
-        .child(switch)
+        .gap(theme::ui_rem(spacing::SPACE_2))
 }

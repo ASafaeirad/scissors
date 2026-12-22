@@ -1,12 +1,10 @@
 use super::{
     App, Context, FocusHandle, ScissorsRoot, StatefulInteractiveElement, Styled, Window, color, px,
-    theme,
 };
-use gpui::{InteractiveElement, Orientation, Role, SharedString, StyleRefinement, Toggled};
+use crate::material::{ColorScheme, state};
+use gpui::{InteractiveElement, Orientation, Role, SharedString, StyleRefinement};
 use std::collections::HashMap;
 
-const FOCUS_RING_WIDTH: f32 = 3.0;
-const FOCUS_RING_ALPHA: f32 = 0.55;
 pub(in crate::app) const APP_ROOT_FOCUS_ID: &str = "app-root";
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -130,11 +128,16 @@ impl ScissorsRoot {
 
 pub(in crate::app) fn focus_visible_ring(
     style: StyleRefinement,
-    palette: &'static theme::ThemePalette,
+    scheme: &ColorScheme,
 ) -> StyleRefinement {
     style
-        .ring_width(px(FOCUS_RING_WIDTH))
-        .ring_color(color(palette.accent.with_alpha(FOCUS_RING_ALPHA)))
+        .ring_width(px(state::FOCUS_INDICATOR_THICKNESS))
+        .ring_color(color(scheme.secondary))
+}
+
+fn focus_ring(scheme: &ColorScheme) -> impl FnOnce(StyleRefinement) -> StyleRefinement {
+    let scheme = *scheme;
+    move |style| focus_visible_ring(style, &scheme)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -221,52 +224,22 @@ pub(in crate::app) fn apply_accessible_button(
     element: gpui::Stateful<gpui::Div>,
     label: impl Into<SharedString>,
     enabled: bool,
-    palette: &'static theme::ThemePalette,
+    scheme: &ColorScheme,
 ) -> gpui::Stateful<gpui::Div> {
     let element = element.role(Role::Button).aria_label(label);
     if enabled {
         element
             .focusable()
             .tab_stop(true)
-            .focus_visible(move |style| focus_visible_ring(style, palette))
+            .focus_visible(focus_ring(scheme))
     } else {
         element.tab_stop(false).aria_disabled(true)
     }
-}
-
-pub(in crate::app) fn apply_accessible_button_with_focus(
-    element: gpui::Stateful<gpui::Div>,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    focus: &FocusHandle,
-    palette: &'static theme::ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
-    let element = element
-        .role(Role::Button)
-        .aria_label(label)
-        .track_focus(focus);
-    if enabled {
-        element
-            .tab_stop(true)
-            .focus_visible(move |style| focus_visible_ring(style, palette))
-    } else {
-        element.tab_stop(false).aria_disabled(true)
-    }
-}
-
-pub(in crate::app) fn apply_accessible_toggle_button(
-    element: gpui::Stateful<gpui::Div>,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    selected: bool,
-    palette: &'static theme::ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
-    apply_accessible_button(element, label, enabled, palette).aria_toggled(Toggled::from(selected))
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Slider accessibility requires the full ARIA range plus explicit theme and render context."
+    reason = "Slider accessibility requires the full ARIA range plus an explicit color scheme."
 )]
 pub(in crate::app) fn apply_accessible_slider(
     element: gpui::Stateful<gpui::Div>,
@@ -276,7 +249,7 @@ pub(in crate::app) fn apply_accessible_slider(
     min: f64,
     max: f64,
     value_text: impl Into<String>,
-    palette: &'static theme::ThemePalette,
+    scheme: &ColorScheme,
 ) -> gpui::Stateful<gpui::Div> {
     let element = element
         .role(Role::Slider)
@@ -290,7 +263,7 @@ pub(in crate::app) fn apply_accessible_slider(
         element
             .focusable()
             .tab_stop(true)
-            .focus_visible(move |style| focus_visible_ring(style, palette))
+            .focus_visible(focus_ring(scheme))
     } else {
         element.tab_stop(false).aria_disabled(true)
     }
@@ -309,7 +282,7 @@ pub(in crate::app) fn apply_accessible_slider_with_focus(
     max: f64,
     value_text: impl Into<String>,
     focus: &FocusHandle,
-    palette: &'static theme::ThemePalette,
+    scheme: &ColorScheme,
 ) -> gpui::Stateful<gpui::Div> {
     let element = element
         .role(Role::Slider)
@@ -321,30 +294,7 @@ pub(in crate::app) fn apply_accessible_slider_with_focus(
         .aria_value(value_text)
         .track_focus(focus);
     if enabled {
-        element
-            .tab_stop(true)
-            .focus_visible(move |style| focus_visible_ring(style, palette))
-    } else {
-        element.tab_stop(false).aria_disabled(true)
-    }
-}
-
-pub(in crate::app) fn apply_accessible_text_input(
-    element: gpui::Stateful<gpui::Div>,
-    label: impl Into<SharedString>,
-    enabled: bool,
-    value: impl Into<String>,
-    palette: &'static theme::ThemePalette,
-) -> gpui::Stateful<gpui::Div> {
-    let element = element
-        .role(Role::TextInput)
-        .aria_label(label)
-        .aria_value(value);
-    if enabled {
-        element
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(move |style| focus_visible_ring(style, palette))
+        element.tab_stop(true).focus_visible(focus_ring(scheme))
     } else {
         element.tab_stop(false).aria_disabled(true)
     }
@@ -356,14 +306,14 @@ mod tests {
 
     #[test]
     fn focus_ring_uses_non_layout_affecting_ring_style() {
-        let palette = theme::palette(crate::appearance::ColorTheme::Dark);
-        let style = focus_visible_ring(StyleRefinement::default(), palette);
+        let scheme = crate::material::scheme(crate::appearance::ColorTheme::Dark);
+        let style = focus_visible_ring(StyleRefinement::default(), scheme);
 
-        assert_eq!(style.ring_width, Some(px(FOCUS_RING_WIDTH).into()));
         assert_eq!(
-            style.ring_color,
-            Some(color(palette.accent.with_alpha(FOCUS_RING_ALPHA)).into())
+            style.ring_width,
+            Some(px(state::FOCUS_INDICATOR_THICKNESS).into())
         );
+        assert_eq!(style.ring_color, Some(color(scheme.secondary).into()));
         assert!(style.box_shadow.is_none());
     }
 

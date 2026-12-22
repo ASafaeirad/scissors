@@ -1,6 +1,6 @@
 use super::*;
 use crate::app::m3::{self, M3Text};
-use crate::material::{self, Symbol, shape, typography};
+use crate::material::{ColorScheme, Symbol, shape, typography};
 use crate::numeric::unit_f64_to_f32;
 use crate::preview::CutRange;
 
@@ -154,8 +154,7 @@ pub(in crate::app) fn preview_timeline(
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
-    let palette = state.palette;
-    let scheme = &timeline_scheme(palette, cx);
+    let scheme = &state.scheme;
     let tracks = preview_timeline_tracks(state);
 
     m3::m3_surface(scheme.surface_container_low, shape::CORNER_EXTRA_LARGE)
@@ -254,7 +253,7 @@ fn preview_timeline_track_labels(
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
-    let scheme = &timeline_scheme(state.palette, cx);
+    let scheme = &state.scheme;
     div()
         .flex_none()
         .w(theme::ui_rem(if state.audio_tracks.is_empty() {
@@ -359,8 +358,7 @@ fn preview_timeline_lanes(
     focus: &FocusHandle,
     cx: &Context<ScissorsRoot>,
 ) -> impl IntoElement {
-    let palette = state.palette;
-    let scheme = &timeline_scheme(palette, cx);
+    let scheme = &state.scheme;
     let enabled = preview_trim_enabled(state);
     let duration = state.playback.duration();
     let current_time = state.playback.current_time();
@@ -448,7 +446,7 @@ fn preview_timeline_lanes(
         duration,
         format_time(current_time),
         focus,
-        palette,
+        scheme,
     )
     .on_a11y_action(gpui::AccessibleAction::Increment, move |_, _window, cx| {
         owner.update(cx, |root, cx| {
@@ -487,7 +485,7 @@ fn preview_timeline_lanes(
             cx.stop_propagation();
         }),
     )
-    .child(preview_timeline_ruler(duration, palette, cx))
+    .child(preview_timeline_ruler(duration, scheme))
     .children(
         tracks
             .iter()
@@ -517,12 +515,7 @@ fn preview_timeline_lanes(
     )
 }
 
-fn preview_timeline_ruler(
-    duration: f64,
-    palette: &'static theme::ThemePalette,
-    cx: &gpui::App,
-) -> gpui::Div {
-    let scheme = &timeline_scheme(palette, cx);
+fn preview_timeline_ruler(duration: f64, scheme: &ColorScheme) -> gpui::Div {
     div()
         .relative()
         .w_full()
@@ -554,8 +547,7 @@ fn preview_timeline_lane(
     enabled: bool,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Div {
-    let palette = state.palette;
-    let scheme = &timeline_scheme(palette, cx);
+    let scheme = &state.scheme;
     let current_time = state.playback.current_time();
     let active_clip = track
         .clips
@@ -619,15 +611,19 @@ fn preview_timeline_lane(
             let video = preview_timeline_lane_height(state, track_index) == VIDEO_LANE_HEIGHT;
             let waveform = state.waveforms.get(track_index).and_then(Clone::clone);
             let filmstrip = state.filmstrip.clone().filter(|_| video).map(|filmstrip| {
-                super::super::filmstrip::element(filmstrip, ranges.clone())
-                    .top_0()
-                    // Thumbnails leave room for a waveform band only when the video
-                    // exports audio.
-                    .bottom(theme::ui_rem(if state.source_audio {
-                        VIDEO_WAVEFORM_HEIGHT
-                    } else {
-                        0.0
-                    }))
+                super::super::filmstrip::element(
+                    filmstrip,
+                    ranges.clone(),
+                    color(scheme.media_scrim.with_alpha(0.5)),
+                )
+                .top_0()
+                // Thumbnails leave room for a waveform band only when the video
+                // exports audio.
+                .bottom(theme::ui_rem(if state.source_audio {
+                    VIDEO_WAVEFORM_HEIGHT
+                } else {
+                    0.0
+                }))
             });
             preview_timeline_clip(
                 state,
@@ -636,7 +632,6 @@ fn preview_timeline_lane(
                 &clip_name,
                 track.icon,
                 filmstrip,
-                cx,
             )
             .when(video || waveform.is_some(), |element| {
                 element
@@ -649,6 +644,7 @@ fn preview_timeline_lane(
                         waveform,
                         ranges,
                         color(scheme.on_primary_container),
+                        3.0,
                     )
                     .bottom(theme::ui_rem(3.0))
                     .when(video, |band| {
@@ -678,15 +674,13 @@ fn preview_timeline_lane(
                     .cuts()
                     .iter()
                     .enumerate()
-                    .map(|(index, cut)| {
-                        preview_timeline_cut_region(state, index, cut, enabled, cx)
-                    }),
+                    .map(|(index, cut)| preview_timeline_cut_region(state, index, cut, enabled)),
             )
         })
         .children(edges.into_iter().map(|(target, value)| {
             let active =
                 active_clip.is_some_and(|clip| clip.leading == target || clip.trailing == target);
-            preview_timeline_handle(target, value, enabled, active, &state.playback, palette, cx)
+            preview_timeline_handle(target, value, enabled, active, &state.playback, scheme, cx)
         }))
 }
 
@@ -747,10 +741,8 @@ fn preview_timeline_clip(
     name: &str,
     icon: Symbol,
     background: Option<gpui::Canvas<()>>,
-    cx: &gpui::App,
 ) -> gpui::Div {
-    let palette = state.palette;
-    let scheme = &timeline_scheme(palette, cx);
+    let scheme = &state.scheme;
     let start_fraction =
         timeline_fraction_from_percent(state.playback.to_timeline_percent(clip.start));
     let end_fraction = timeline_fraction_from_percent(state.playback.to_timeline_percent(clip.end));
@@ -815,7 +807,7 @@ fn preview_timeline_clip(
         )
 }
 
-fn label_fill(part: gpui::Div, scheme: &material::ColorScheme) -> gpui::Div {
+fn label_fill(part: gpui::Div, scheme: &ColorScheme) -> gpui::Div {
     part.h(theme::ui_rem(20.0))
         .flex()
         .items_center()
@@ -828,10 +820,8 @@ fn preview_timeline_cut_region(
     index: usize,
     cut: &CutRange,
     enabled: bool,
-    cx: &gpui::App,
 ) -> gpui::Stateful<gpui::Div> {
-    let palette = state.palette;
-    let scheme = &timeline_scheme(palette, cx);
+    let scheme = &state.scheme;
     let start_fraction =
         timeline_fraction_from_percent(state.playback.to_timeline_percent(cut.start));
     let end_fraction = timeline_fraction_from_percent(state.playback.to_timeline_percent(cut.end));
@@ -892,7 +882,7 @@ pub(in crate::app) fn preview_cut_button(
     } else {
         preview_cut_enabled(state)
     })
-    .build(&timeline_scheme(state.palette, cx), window, cx)
+    .build(&state.scheme, window, cx)
     .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
         if root.toggle_preview_cut_at_playhead() {
             cx.notify();
@@ -917,10 +907,9 @@ pub(in crate::app) fn preview_timeline_handle(
     enabled: bool,
     active: bool,
     playback: &PreviewPlaybackState,
-    palette: &'static theme::ThemePalette,
+    scheme: &ColorScheme,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
-    let scheme = &timeline_scheme(palette, cx);
     let duration = playback.duration();
     let fraction = timeline_fraction_from_percent(playback.to_timeline_percent(value));
     let (handle_id, label): (ElementId, SharedString) = match target {
@@ -963,7 +952,7 @@ pub(in crate::app) fn preview_timeline_handle(
         .flex()
         .items_center()
         .justify_center()
-        .child(preview_timeline_handle_grip(active, palette, cx))
+        .child(preview_timeline_handle_grip(active, scheme))
         .on_mouse_down(MouseButton::Left, |_event, _window, cx| {
             cx.stop_propagation();
         })
@@ -989,7 +978,7 @@ pub(in crate::app) fn preview_timeline_handle(
         0.0,
         duration,
         format_time(value),
-        palette,
+        scheme,
     )
     .on_a11y_action(gpui::AccessibleAction::Increment, move |_, _window, cx| {
         owner.update(cx, |root, cx| {
@@ -1022,12 +1011,7 @@ pub(in crate::app) fn preview_timeline_handle(
     )
 }
 
-fn preview_timeline_handle_grip(
-    active: bool,
-    palette: &'static theme::ThemePalette,
-    cx: &gpui::App,
-) -> gpui::Div {
-    let scheme = &timeline_scheme(palette, cx);
+fn preview_timeline_handle_grip(active: bool, scheme: &ColorScheme) -> gpui::Div {
     div()
         .w(px(2.0))
         .h(theme::ui_rem(14.0))
@@ -1129,9 +1113,10 @@ pub(in crate::app) fn preview_play_button(
             "Play preview"
         },
     )
-    .variant(m3::IconButtonVariant::Filled)
+    .variant(m3::IconButtonVariant::Tonal)
+    .size(m3::IconButtonSize::Medium)
     .enabled(enabled)
-    .build(&timeline_scheme(state.palette, cx), window, cx)
+    .build(&state.scheme, window, cx)
     .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
         if root.toggle_preview_playback_with_context(cx) {
             cx.notify();
@@ -1184,16 +1169,5 @@ pub(in crate::app) fn timeline_keyboard_key_is_handled(key: &str) -> bool {
     matches!(
         key,
         "left" | "down" | "right" | "up" | "pageup" | "pagedown" | "home" | "end"
-    )
-}
-
-fn timeline_scheme(palette: &theme::ThemePalette, cx: &gpui::App) -> material::ColorScheme {
-    crate::app::m3::scheme(
-        if palette.is_light() {
-            ColorTheme::Light
-        } else {
-            ColorTheme::Dark
-        },
-        cx,
     )
 }

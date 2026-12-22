@@ -29,6 +29,19 @@ pub fn source_time(clip: &TimelineSource, project_time: f64) -> f64 {
     trim + elapsed
 }
 
+/// The project time that shows a Source instant, the inverse of [`source_time`].
+///
+/// Instants outside the retained ranges land on the nearest edge the project still shows.
+#[must_use]
+pub fn project_time(clip: &TimelineSource, source_time: f64) -> f64 {
+    let elapsed: f64 = retained_ranges(clip)
+        .iter()
+        .map(|(start, end)| (source_time.min(*end) - start).max(0.0))
+        .sum();
+    let offset = std::time::Duration::from_millis(clip.offset_millis).as_secs_f64();
+    elapsed / clip.speed + offset
+}
+
 /// Full-precision edited project duration.
 ///
 /// Editing applies its own minimum-length tolerance; composition extents use

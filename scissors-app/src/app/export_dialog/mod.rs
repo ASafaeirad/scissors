@@ -1,17 +1,19 @@
-//! The export dialog, opened by the workspace header's Export button. It edits the Project's
-//! output encoding settings (format, size, frame rate, quality, audio and the advanced encoder
-//! options that used to live in the Video settings tab), then starts the export and shows its
-//! progress.
+//! The export dialog, opened by the workspace header's Export button. It edits the project's
+//! output settings beside a list of presets and a summary of the file, then runs the export and
+//! shows how it went. The dialog can be closed while an export runs; the project stays locked
+//! until it finishes.
 
 use super::accessibility::handle_modal_tab_navigation;
 use super::input::{ScissorsTextInputColors, ScissorsTextInputSpec, m3_text_input};
+use super::labels::format_timecode;
+use super::library::{media_kind, media_thumbnail};
 use super::m3::{self, M3Text};
 use super::settings_panel::{
     is_lossless_audio_codec, range_value_for_key, range_value_from_fraction,
 };
 use super::*;
-use crate::material::{ColorScheme, Symbol, shape, state, typography};
-use crate::numeric::u32_to_u8;
+use crate::material::{ColorScheme, Symbol, shape, typography};
+use crate::numeric::{rounded_f64_to_u64, u32_to_u8, u64_to_f64};
 use crate::settings::{
     AudioCodecOption, VideoCodecOption, is_audio_only_container, source_kind_for,
 };
@@ -19,39 +21,34 @@ use crate::settings::{
 mod log;
 mod model;
 mod presets;
+mod status;
 
-use log::{ExportLogState, ExportLogView, export_log_panel, export_log_toggle};
+use log::{ExportLogState, ExportLogView};
 use model::{
-    AUDIO_CHANNEL_OPTIONS, EXPORT_FORMATS, ExportPhase, GIF_COLOR_OPTIONS, GIF_DITHER_OPTIONS,
-    QualityTarget, RESOLUTION_OPTIONS, SCALING_OPTIONS, advanced_summary, apply_export_format,
-    audio_bitrate_error, audio_channels_note, audio_codec_description, audio_codec_label,
-    audio_quality_for_position, audio_section_summary, audio_summary, audio_vbr_control,
-    custom_dimensions_error, encoder_description, encodes_audio, estimate_size_bytes, export_phase,
-    exports_audio, format_clock, format_dimensions, format_rate, format_remaining, format_size,
-    fps_note, fps_option_label, fps_options, native_speed_preset, output_dimensions,
-    output_duration_seconds, output_fps, parse_dimension, pixel_format_text, quality_control,
-    remaining_seconds, resolution_note, scaled_even, scaling_note, source_dimensions,
-    speed_presets,
+    AUDIO_CHANNEL_OPTIONS, AudioRate, EXPORT_FORMATS, ExportPhase, GIF_COLOR_OPTIONS,
+    GIF_DITHER_OPTIONS, MAX_CRF, QualityTarget, RESOLUTION_OPTIONS, SCALING_OPTIONS,
+    advanced_summary, apply_export_format, audio_bitrate_error, audio_codec_label,
+    audio_rate_options, audio_section_summary, custom_dimensions_error, encoder_name,
+    estimate_size_bytes, export_phase, exports_audio, format_rate, format_size, fps_option_label,
+    fps_options, native_speed_preset, output_dimensions, output_duration_seconds, output_fps,
+    parse_dimension, pixel_format_label, quality_control, scaled_even, settings_note,
+    sound_summary, source_dimensions, speed_presets,
 };
 
-const DIALOG_WIDTH: f32 = 1160.0;
-const DIALOG_HEIGHT: f32 = 780.0;
-const DIALOG_ENTER_OFFSET: f32 = 12.0;
-const SIDE_PANEL_WIDTH: f32 = 300.0;
-const SIDE_PANEL_PADDING: f32 = 20.0;
-const PREVIEW_MAX_HEIGHT: f32 = 200.0;
-const SECTION_GAP: f32 = 28.0;
-const STATUS_ICON_SIZE: f32 = 48.0;
-const PROGRESS_WIDTH: f32 = 420.0;
-const SUMMARY_ROW_HEIGHT: f32 = 32.0;
+const DIALOG_WIDTH: f32 = 1080.0;
+const DIALOG_HEIGHT: f32 = 740.0;
+const DIALOG_PADDING: f32 = 20.0;
+const PRESET_WIDTH: f32 = 240.0;
+const SUMMARY_WIDTH: f32 = 280.0;
 
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "Each flag is an independent piece of dialog state: visibility, presence during the close animation, the audio and advanced sections, and the aspect link."
+    reason = "Each flag is an independent piece of dialog state: visibility, presence during the close animation, the audio and advanced sections, the aspect link, the preset name row, and the log."
 )]
 pub(super) struct ExportUiState {
     pub(super) open: bool,
     pub(super) present: bool,
+    /// The Audio and Advanced sections. Opening one closes the other.
     pub(super) audio: bool,
     pub(super) advanced: bool,
     /// Typing a custom width fills in the height from the source aspect, and the reverse.
@@ -62,6 +59,13 @@ pub(super) struct ExportUiState {
     pub(super) started_at: Option<std::time::Instant>,
     /// Shows the encoder output under the export progress.
     pub(super) show_log: bool,
+    /// The header asks for a name to save the current settings under.
+    pub(super) naming_preset: bool,
+    /// A folder picked for the next export only, instead of the one in Settings.
+    pub(super) directory: Option<PathBuf>,
+    /// What became of the last export, said under the settings.
+    note: Option<&'static str>,
+    result: Option<status::ExportResult>,
     log: ExportLogState,
     preset_selections: std::collections::HashMap<EditTarget, presets::PresetSelection>,
     scroll_handle: ScrollHandle,
@@ -72,12 +76,16 @@ impl Default for ExportUiState {
         Self {
             open: false,
             present: false,
-            audio: true,
+            audio: false,
             advanced: false,
             lock_aspect: true,
             task_ids: Vec::new(),
             started_at: None,
-            show_log: false,
+            show_log: true,
+            naming_preset: false,
+            directory: None,
+            note: None,
+            result: None,
             log: ExportLogState::default(),
             preset_selections: std::collections::HashMap::new(),
             scroll_handle: ScrollHandle::new(),
@@ -85,43 +93,31 @@ impl Default for ExportUiState {
     }
 }
 
-/// What a dialog slider edits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ExportSlider {
-    Quality(QualityTarget),
-    /// Index into the encoder's `speed_presets`.
-    Speed,
-    /// VBR position, smaller file to higher quality. See `audio_vbr_control`.
-    AudioQuality,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ExportSliderDrag {
-    slider: ExportSlider,
+struct QualityDrag {
+    target: QualityTarget,
     min: u32,
     max: u32,
 }
 
-struct ExportSliderDragPreview;
+struct QualityDragPreview;
 
-impl Render for ExportSliderDragPreview {
+impl Render for QualityDragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
     }
 }
 
-fn apply_export_slider(config: &mut ConversionConfig, slider: ExportSlider, value: u32) -> bool {
-    match slider {
-        ExportSlider::Quality(QualityTarget::Crf) => apply_crf(config, u32_to_u8(value)),
-        ExportSlider::Quality(QualityTarget::Quality) => apply_quality(config, value),
-        ExportSlider::Quality(QualityTarget::Bitrate) => {
-            apply_video_bitrate(config, &(value * 1_000).to_string())
-        }
-        ExportSlider::Speed => speed_presets(&config.video_codec)
-            .get(value as usize)
-            .is_some_and(|(preset, _)| apply_video_preset(config, preset)),
-        ExportSlider::AudioQuality => audio_quality_for_position(&config.audio_codec, value)
-            .is_some_and(|quality| apply_audio_quality(config, &quality.to_string())),
+/// Applies a position of the quality slider. See `model::QualityControl`.
+fn apply_quality_position(
+    config: &mut ConversionConfig,
+    target: QualityTarget,
+    position: u32,
+) -> bool {
+    match target {
+        QualityTarget::Crf => apply_crf(config, u32_to_u8(MAX_CRF.saturating_sub(position))),
+        QualityTarget::Quality => apply_quality(config, position),
+        QualityTarget::Bitrate => apply_video_bitrate(config, &(position * 1_000).to_string()),
     }
 }
 
@@ -137,8 +133,12 @@ impl ScissorsRoot {
         if self.file_queue.selected_file().is_none() {
             return false;
         }
+        self.export_ui.naming_preset = false;
         // Reopening after a finished export starts over, so its settings unlock.
         if !matches!(self.export_phase(), ExportPhase::Running { .. }) {
+            self.export_ui.note = None;
+            self.export_ui.result = None;
+            self.export_ui.directory = None;
             self.export_ui.task_ids.clear();
             if let Some(id) = self
                 .file_queue
@@ -173,6 +173,14 @@ impl ScissorsRoot {
         true
     }
 
+    /// The running export's completed fraction, shown on the header's Export button.
+    pub(super) fn export_progress(&self) -> Option<f32> {
+        match self.export_phase() {
+            ExportPhase::Running { progress } => Some(progress),
+            ExportPhase::Idle | ExportPhase::Done { .. } => None,
+        }
+    }
+
     fn export_phase(&self) -> ExportPhase {
         export_phase(self.file_queue.files(), &self.export_ui.task_ids)
     }
@@ -190,12 +198,15 @@ impl ScissorsRoot {
             .clone_from(&self.active_conversion_task_ids);
         self.export_ui.started_at = Some(std::time::Instant::now());
         self.export_ui.log = ExportLogState::default();
+        self.export_ui.note = None;
+        self.export_ui.result = None;
     }
 
     fn cancel_export(&mut self) {
         for id in std::mem::take(&mut self.export_ui.task_ids) {
             self.cancel_conversion_task(&id);
         }
+        self.export_ui.note = Some("Export canceled.");
     }
 
     /// Leaves the finished state and unlocks the exported files for another export.
@@ -203,28 +214,45 @@ impl ScissorsRoot {
         for id in std::mem::take(&mut self.export_ui.task_ids) {
             self.prepare_file_for_reconversion(&id);
         }
+        self.export_ui.result = None;
+    }
+
+    /// Where the next export is saved: the folder picked for it, or the one in Settings.
+    pub(super) fn export_directory(&self) -> Option<&PathBuf> {
+        self.export_ui
+            .directory
+            .as_ref()
+            .or(self.default_output_directory.as_ref())
+    }
+
+    fn prompt_export_folder(window: &Window, cx: &Context<Self>) {
+        let dialog = output_folder_dialog(window);
+        cx.spawn(async move |this, cx| {
+            let Some(path) = pick_output_folder(dialog).await else {
+                return;
+            };
+            this.update(cx, |root, cx| {
+                root.export_ui.directory = Some(path);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn reveal_export(&self, cx: &App) {
-        let Some(directory) = self.default_output_directory.as_ref() else {
-            return;
-        };
-        let output = self
+        match self
             .export_ui
-            .task_ids
-            .iter()
-            .filter_map(|id| self.file_queue.file_by_id(id))
-            .find(|file| file.status == FileStatus::Completed)
-            .map(|file| {
-                PathBuf::from(scissors_core::args::build_output_path(
-                    &directory.to_string_lossy(),
-                    &file.config.container,
-                    Some(&file.output_name),
-                ))
-            });
-        match output {
-            Some(path) if path.exists() => cx.reveal_path(&path),
-            _ => cx.open_with_system(directory),
+            .result
+            .as_ref()
+            .and_then(status::ExportResult::saved_path)
+        {
+            Some(path) if path.exists() => cx.reveal_path(path),
+            _ => {
+                if let Some(directory) = self.export_directory() {
+                    cx.open_with_system(directory);
+                }
+            }
         }
     }
 
@@ -263,16 +291,12 @@ impl ScissorsRoot {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "The dialog owns modal focus, animation, and the idle and progress layouts."
-    )]
     pub(super) fn render_export_dialog(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let scheme = &crate::app::m3::scheme(self.appearance.color_theme, cx);
+        let scheme = m3::scheme(self.appearance.color_theme, cx);
         let is_open = self.export_ui.open;
         let transition = window
             .use_keyed_transition(
@@ -295,91 +319,44 @@ impl ScissorsRoot {
         if let Some(target) = self.export_target() {
             self.normalize_config(&target);
         }
-        let view = self.export_view(scheme);
-        let phase = self.export_phase();
-        self.sync_export_log_scroll();
-        let log = self.export_log_view();
-        let panel_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("export-dialog-panel".to_string()),
-            false,
-            cx,
-        );
-        let close_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("export-dialog-close".to_string()),
-            true,
-            cx,
-        );
-        let last_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("export-dialog-last".to_string()),
-            true,
-            cx,
-        );
-        if is_open && !panel_focus.contains_focused(window, cx) {
-            close_focus.focus(window, cx);
+        let view = self.export_view(&scheme);
+        let focuses = ExportDialogFocuses {
+            panel: self.ensure_focus(
+                ScissorsFocusKey::Control("export-dialog-panel".to_string()),
+                false,
+                cx,
+            ),
+            first: self.ensure_focus(
+                ScissorsFocusKey::Control("export-dialog-first".to_string()),
+                true,
+                cx,
+            ),
+            last: self.ensure_focus(
+                ScissorsFocusKey::Control("export-dialog-last".to_string()),
+                true,
+                cx,
+            ),
+        };
+        if is_open && !focuses.panel.contains_focused(window, cx) {
+            focuses.panel.focus(window, cx);
         }
 
-        let body: Vec<gpui::AnyElement> = match phase {
-            ExportPhase::Idle => {
-                let focuses = ExportInputFocuses {
-                    width: self
-                        .ensure_text_input_focus(ScissorsTextInputKind::ExportVideoCustomWidth, cx),
-                    height: self.ensure_text_input_focus(
-                        ScissorsTextInputKind::ExportVideoCustomHeight,
-                        cx,
-                    ),
-                    name: self.ensure_text_input_focus(ScissorsTextInputKind::ExportOutputName, cx),
-                    gif_loop: self
-                        .ensure_text_input_focus(ScissorsTextInputKind::ExportGifLoop, cx),
-                    audio_bitrate: self
-                        .ensure_text_input_focus(ScissorsTextInputKind::ExportAudioBitrate, cx),
-                };
-                let preset_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::ExportPresetName, cx);
-                let preset_panel = self.export_presets_panel(&view, &preset_focus, window, cx);
-                vec![
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .border_t_1()
-                        .border_b_1()
-                        .border_color(color(scheme.outline_variant))
-                        .child(preset_panel)
-                        .child(Self::export_settings_column(&view, &focuses, window, cx))
-                        .child(export_side_panel(
-                            &view,
-                            &focuses,
-                            self.export_preset_edited(&view),
-                            window,
-                            cx,
-                        ))
-                        .into_any_element(),
-                    export_footer(&view, &last_focus, window, cx).into_any_element(),
-                ]
-            }
-            ExportPhase::Running { .. } | ExportPhase::Done { .. } => {
-                vec![
-                    Self::export_status(&view, phase, &log, &last_focus, window, cx)
-                        .into_any_element(),
-                ]
-            }
+        let phase = self.export_phase();
+        let dialog = if phase == ExportPhase::Idle {
+            self.configure_export(&view, &focuses, window, cx)
+        } else {
+            self.sync_export_log_scroll();
+            let log = self.export_log_view();
+            self.export_status(&view, phase, &log, &focuses, window, cx)
         };
-
-        let dialog = m3::Dialog::new("export-dialog", view.title)
-            .build(scheme)
-            .track_focus(&panel_focus)
+        let dialog = dialog
+            .track_focus(&focuses.panel)
             .tab_stop(false)
-            .w(theme::ui_rem(DIALOG_WIDTH))
             .max_w(relative(1.0))
-            .h(theme::ui_rem(DIALOG_HEIGHT))
-            .max_h(relative(1.0))
-            .mt(theme::ui_rem(
-                (1.0 - visibility.clamp(0.0, 1.0)) * DIALOG_ENTER_OFFSET,
-            ))
-            .child(export_header(&view, &close_focus, window, cx))
-            .children(body);
+            .max_h(relative(1.0));
 
-        m3::scrim("export-dialog-scrim", visibility, scheme)
+        let ExportDialogFocuses { first, last, .. } = focuses;
+        m3::scrim("export-dialog-scrim", visibility, &scheme)
             .on_key_down(
                 cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
@@ -389,7 +366,7 @@ impl ScissorsRoot {
                         }
                         return;
                     }
-                    handle_modal_tab_navigation(event, &close_focus, &last_focus, window, cx);
+                    handle_modal_tab_navigation(event, &first, &last, window, cx);
                 }),
             )
             .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
@@ -401,26 +378,36 @@ impl ScissorsRoot {
             .child(dialog)
     }
 
+    /// Whether any clip on an unmuted track has sound.
+    fn timeline_has_sound(&self) -> bool {
+        self.project_sources()
+            .iter()
+            .any(|source| !source.muted && !source.config.selected_audio_tracks.is_empty())
+    }
+
     fn export_view(&self, scheme: &ColorScheme) -> ExportView {
         let target = self.export_target();
-        let metadata = target
+        let mut metadata = target
             .as_ref()
             .and_then(|target| self.metadata_for_target(target));
         let file = self.file_queue.selected_file();
-        let config = target
+        let mut config = target
             .as_ref()
             .and_then(|target| self.config_for(target))
             .cloned()
             .unwrap_or_default();
+        if self.project.enabled {
+            show_timeline_sound(&mut config, metadata.as_mut(), self.timeline_has_sound());
+        }
         let kind = source_kind_for(metadata.as_ref());
-        let video_controls = kind == SourceKind::Video
-            && config.processing_mode != ProcessingMode::Copy
-            && !is_audio_only_container(&config.container);
         let encoders = video_codec_options(&config, &self.available_encoders, false)
             .into_iter()
             .filter(|option| !option.is_disabled)
             .collect();
-        let audio_codecs = audio_codec_options(&config, &self.available_encoders, false);
+        let audio_codecs = audio_codec_options(&config, &self.available_encoders, false)
+            .into_iter()
+            .filter(|option| option.disabled_reason.is_none())
+            .collect();
         let duration = if self.project.enabled {
             self.project_duration()
         } else {
@@ -428,16 +415,6 @@ impl ScissorsRoot {
         };
         ExportView {
             scheme: *scheme,
-            title: match kind {
-                SourceKind::Audio => "Export audio",
-                SourceKind::Image => "Export image",
-                SourceKind::Video => "Export video",
-            },
-            source_name: if self.project.enabled {
-                "Current project".to_string()
-            } else {
-                file.map(|file| file.name.clone()).unwrap_or_default()
-            },
             output_name: if self.project.enabled {
                 self.project.output_name.clone()
             } else {
@@ -448,323 +425,278 @@ impl ScissorsRoot {
                 .as_ref()
                 .is_none_or(|target| self.edit_target_locked(target)),
             kind,
-            video_controls,
             encoders,
             audio_codecs,
             duration,
-            has_output_directory: self.default_output_directory.is_some(),
-            output_directory: self
-                .default_output_directory
-                .as_ref()
-                .and_then(|path| path.file_name())
-                .map(|name| name.to_string_lossy().into_owned()),
+            timecode_rate: self.project_frame_rate(),
+            directory: self.export_directory().map(|path| folder_label(path)),
             can_start: self.app_state().can_start_conversion(),
-            audio: self.export_ui.audio,
-            advanced: self.export_ui.advanced,
-            lock_aspect: self.export_ui.lock_aspect,
-            scroll_handle: self.export_ui.scroll_handle.clone(),
             metadata,
             config,
-            tasks: self
-                .export_ui
-                .task_ids
-                .iter()
-                .filter_map(|id| self.file_queue.file_by_id(id))
-                .map(|file| {
-                    (
-                        file.output_name.clone(),
-                        file.config.container.clone(),
-                        file.conversion_error.clone(),
-                    )
-                })
-                .collect(),
-            elapsed: self
-                .export_ui
-                .started_at
-                .map(|started| started.elapsed().as_secs_f64()),
         }
     }
 
-    fn export_settings_column(
+    /// The frame the summary and the finished export show: the first picture on the timeline, or
+    /// the first sound if there is none.
+    fn export_still(&self, scheme: &ColorScheme, cx: &mut Context<Self>) -> gpui::Div {
+        let files = self.file_queue.files();
+        let file = files
+            .iter()
+            .find(|file| media_kind(file, &self.source_metadata) != SourceKind::Audio)
+            .or_else(|| files.first());
+        file.map_or_else(
+            || m3::m3_surface(scheme.lane, shape::CORNER_SMALL).aspect_ratio(16.0 / 9.0),
+            |file| {
+                let kind = media_kind(file, &self.source_metadata);
+                // Pictures are kept for library files, so a clip shows its source's.
+                let source = self
+                    .project
+                    .clips
+                    .iter()
+                    .find(|clip| clip.id == file.id)
+                    .and_then(|clip| self.project.library.file_by_id(&clip.source_id));
+                media_thumbnail(
+                    source.unwrap_or(file),
+                    kind,
+                    &self.media_assets,
+                    &self.source_metadata,
+                    scheme,
+                    cx,
+                )
+            },
+        )
+    }
+
+    fn configure_export(
+        &mut self,
+        view: &ExportView,
+        focuses: &ExportDialogFocuses,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let inputs = ExportInputFocuses {
+            width: self.ensure_text_input_focus(ScissorsTextInputKind::ExportVideoCustomWidth, cx),
+            height: self
+                .ensure_text_input_focus(ScissorsTextInputKind::ExportVideoCustomHeight, cx),
+            name: self.ensure_text_input_focus(ScissorsTextInputKind::ExportOutputName, cx),
+            gif_loop: self.ensure_text_input_focus(ScissorsTextInputKind::ExportGifLoop, cx),
+        };
+        let preset_name = self.ensure_text_input_focus(ScissorsTextInputKind::ExportPresetName, cx);
+        let still = self.export_still(&view.scheme, cx);
+        m3::Dialog::new("export-dialog", "Export")
+            .build(&view.scheme)
+            .w(theme::ui_rem(DIALOG_WIDTH))
+            .h(theme::ui_rem(DIALOG_HEIGHT))
+            .p(theme::ui_rem(DIALOG_PADDING))
+            .gap(theme::ui_rem(16.0))
+            .text_color(color(view.scheme.on_surface))
+            .m3_type(typography::BODY_MEDIUM)
+            .child(self.export_header(view, &focuses.first, &preset_name, window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap(theme::ui_rem(24.0))
+                    .child(
+                        self.preset_column(view, window, cx)
+                            .w(theme::ui_rem(PRESET_WIDTH)),
+                    )
+                    .child(self.export_settings(view, &inputs, window, cx))
+                    .child(summary_column(view, &inputs, still, window, cx)),
+            )
+            .child(self.export_footer(view, &focuses.last, window, cx))
+    }
+
+    fn export_settings(
+        &self,
         view: &ExportView,
         focuses: &ExportInputFocuses,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let scheme = &view.scheme;
-        let mut column = div()
+        let has_picture = view.has_picture();
+        let sections = div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(theme::ui_rem(8.0))
+            .children(view.config_encodes_audio().then(|| {
+                collapsible(
+                    m3::Disclosure::new(
+                        "export-audio-toggle",
+                        "Audio",
+                        audio_section_summary(&view.config, view.metadata()),
+                        self.export_ui.audio,
+                    )
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.export_ui.audio = !root.export_ui.audio;
+                        root.export_ui.advanced = false;
+                        cx.notify();
+                    })),
+                    self.export_ui
+                        .audio
+                        .then(|| audio_options(view, window, cx)),
+                )
+            }))
+            .children(has_picture.then(|| {
+                collapsible(
+                    m3::Disclosure::new(
+                        "export-advanced-toggle",
+                        "Advanced",
+                        advanced_summary(&view.config),
+                        self.export_ui.advanced,
+                    )
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _: &ClickEvent, _, cx| {
+                        root.export_ui.advanced = !root.export_ui.advanced;
+                        root.export_ui.audio = false;
+                        cx.notify();
+                    })),
+                    self.export_ui
+                        .advanced
+                        .then(|| advanced_options(view, focuses, window, cx)),
+                )
+            }));
+
+        div()
             .id("export-dialog-settings")
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
-            .track_scroll(&view.scroll_handle)
+            .track_scroll(&self.export_ui.scroll_handle)
             .flex()
             .flex_col()
-            .gap(theme::ui_rem(SECTION_GAP))
-            .px(theme::ui_rem(24.0))
-            .pt(theme::ui_rem(20.0))
-            .pb(theme::ui_rem(28.0))
-            .text_color(color(scheme.on_surface));
-
-        if view.kind != SourceKind::Video {
-            column = column
-                .child(container_section(view, window, cx))
-                .when_some(processing_section(view, window, cx), ParentElement::child);
-            return match view.kind {
-                SourceKind::Audio => column.when(view.shows_audio(), |this| {
-                    this.child(audio_section(view, focuses, window, cx))
+            .gap(theme::ui_rem(20.0))
+            .px(theme::ui_rem(4.0))
+            .children(
+                (!has_picture && view.kind == SourceKind::Video).then(|| {
+                    filled_note("Sound only. The picture is left out of this file.", scheme)
                 }),
-                _ => column.child(info_note(
-                    "Choose the image size in the Images settings.",
-                    scheme,
-                )),
-            };
-        }
-
-        column = column
-            .child(format_section(view, window, cx))
-            .when_some(processing_section(view, window, cx), ParentElement::child);
-        if !view.video_controls {
-            return column.child(info_note(
-                if view.config.processing_mode == ProcessingMode::Copy {
-                    "Stream copy keeps the source encoding, so size, frame rate and quality can't \
-                     change. Switch to re-encode to adjust them."
-                } else {
-                    "Choose a video format to adjust size, frame rate and quality."
-                },
-                scheme,
-            ));
-        }
-        column
-            .child(resolution_section(view, focuses, window, cx))
-            .child(fps_section(view, window, cx))
-            .child(quality_section(view, window, cx))
-            .when(view.shows_audio(), |this| {
-                this.child(audio_section(view, focuses, window, cx))
+            )
+            .child(picture_section(view, window, cx))
+            .when(has_picture, |this| {
+                this.child(size_section(
+                    view,
+                    self.export_ui.lock_aspect,
+                    focuses,
+                    window,
+                    cx,
+                ))
+                .children(quality_section(view, window, cx))
             })
-            .child(advanced_section(view, focuses, window, cx))
+            .child(sections)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Progress, success and failure share one layout and differ only in content."
-    )]
-    fn export_status(
+    fn export_footer(
+        &self,
         view: &ExportView,
-        phase: ExportPhase,
-        log: &ExportLogView,
         last_focus: &FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let scheme = &view.scheme;
-        let count = view.tasks.len();
-        let (symbol, icon_color, title, detail) = match phase {
-            ExportPhase::Running { progress } => (
-                Symbol::Movie,
-                scheme.on_surface_variant,
-                format!(
-                    "Exporting{}… {:.0}%",
-                    if count > 1 {
-                        format!(" {count} files")
+        let notice = self.settings_ui.preset_notice.as_ref();
+        let failed = notice.is_some_and(|notice| notice.tone == PresetNoticeTone::Error);
+        let note = notice
+            .map(|notice| notice.text.clone())
+            .or_else(|| self.export_ui.note.map(str::to_string))
+            .or_else(|| {
+                view.directory
+                    .is_none()
+                    .then(|| "Choose a folder to export to.".to_string())
+            })
+            .or_else(|| {
+                view.has_picture()
+                    .then(|| settings_note(&view.config, view.metadata()))
+                    .flatten()
+            })
+            .unwrap_or_default();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(theme::ui_rem(6.0))
+            .child(
+                m3::caption(note, scheme)
+                    .id("export-note")
+                    .role(if failed {
+                        gpui::Role::Alert
                     } else {
-                        String::new()
-                    },
-                    progress * 100.0
-                ),
-                view.elapsed
-                    .and_then(|elapsed| remaining_seconds(elapsed, progress))
-                    .map_or_else(
-                        || "You can close this and keep editing.".to_string(),
-                        |left| {
-                            format!(
-                                "{} · you can close this and keep editing.",
-                                format_remaining(left)
-                            )
-                        },
-                    ),
-            ),
-            ExportPhase::Done {
-                completed,
-                failed: 0,
-            } => (
-                Symbol::CheckCircle,
-                scheme.primary,
-                "Export complete".to_string(),
-                done_detail(view, completed),
-            ),
-            ExportPhase::Done { completed, failed } => (
-                Symbol::Error,
-                scheme.error,
-                if completed == 0 {
-                    "Export failed".to_string()
-                } else {
-                    format!("{failed} of {} exports failed", completed + failed)
-                },
-                view.tasks
-                    .iter()
-                    .find_map(|(_, _, error)| error.clone())
-                    .unwrap_or_else(|| "Show the FFmpeg output for details.".to_string()),
-            ),
-            ExportPhase::Idle => unreachable!("the status view only renders for a started export"),
-        };
-
-        let mut actions = div().flex().gap(theme::ui_rem(8.0)).pt(theme::ui_rem(16.0));
-        match phase {
-            ExportPhase::Running { .. } => {
-                actions = actions.child(
-                    m3::Button::new(
-                        "export-cancel",
-                        "Cancel export",
-                        m3::ButtonVariant::Outlined,
-                    )
-                    .icon(Symbol::Stop)
+                        gpui::Role::Status
+                    })
+                    .flex_1()
+                    .min_w_0()
+                    .when(failed, |this| this.text_color(color(scheme.error))),
+            )
+            .child(
+                m3::Button::new("export-cancel-dialog", "Cancel", m3::ButtonVariant::Tonal)
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
+                        if root.close_export_dialog() {
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                m3::Button::new("export-start", "Export", m3::ButtonVariant::Filled)
+                    .enabled(view.export_enabled())
                     .focus(last_focus)
                     .build(scheme, window, cx)
-                    .on_click(cx.listener(
-                        |root, _: &ClickEvent, _window, cx| {
-                            root.cancel_export();
-                            cx.notify();
-                        },
-                    )),
-                );
-            }
-            ExportPhase::Done { completed, .. } => {
-                actions = actions
-                    .child(
-                        m3::Button::new(
-                            "export-change-settings",
-                            "Change settings",
-                            m3::ButtonVariant::Outlined,
-                        )
-                        .icon(Symbol::Tune)
-                        .build(scheme, window, cx)
-                        .on_click(cx.listener(
-                            |root, _: &ClickEvent, _window, cx| {
-                                root.edit_export_settings();
-                                cx.notify();
-                            },
-                        )),
-                    )
-                    .when(completed > 0 && view.has_output_directory, |this| {
-                        this.child(
-                            m3::Button::new(
-                                "export-show-in-folder",
-                                "Show in folder",
-                                m3::ButtonVariant::Tonal,
-                            )
-                            .icon(Symbol::FolderOpen)
-                            .build(scheme, window, cx)
-                            .on_click(cx.listener(
-                                |root, _: &ClickEvent, _window, cx| {
-                                    root.reveal_export(cx);
-                                },
-                            )),
-                        )
-                    })
-                    .child(
-                        m3::Button::new("export-done", "Done", m3::ButtonVariant::Filled)
-                            .focus(last_focus)
-                            .build(scheme, window, cx)
-                            .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                                if root.close_export_dialog() {
-                                    cx.notify();
-                                }
-                            })),
-                    );
-            }
-            ExportPhase::Idle => {}
-        }
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(theme::ui_rem(16.0))
-            .px(theme::ui_rem(48.0))
-            .py(theme::ui_rem(24.0))
-            .border_t_1()
-            .border_color(color(scheme.outline_variant))
-            .text_center()
-            .text_color(color(scheme.on_surface))
-            .child(m3::m3_icon(
-                symbol,
-                false,
-                STATUS_ICON_SIZE,
-                color(icon_color),
-            ))
-            .child(div().m3_type(typography::HEADLINE_SMALL).child(title))
-            .child(
-                div()
-                    .m3_type(typography::BODY_MEDIUM)
-                    .text_color(color(scheme.on_surface_variant))
-                    .child(detail),
+                    .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
+                        root.start_export(cx);
+                        cx.notify();
+                    })),
             )
-            .when_some(
-                match phase {
-                    ExportPhase::Running { progress } => Some(progress),
-                    _ => None,
-                },
-                |this, progress| {
-                    this.child(
-                        div()
-                            .w(theme::ui_rem(PROGRESS_WIDTH))
-                            .max_w_full()
-                            .pt(theme::ui_rem(8.0))
-                            .child(
-                                m3::LinearProgress::new(
-                                    "export-progress",
-                                    "Export progress",
-                                    progress,
-                                )
-                                .build(scheme),
-                            ),
-                    )
-                },
-            )
-            .child(actions)
-            .child(export_log_toggle(log.shown, scheme, window, cx))
-            .when(log.shown, |this| {
-                this.child(export_log_panel(log, phase, scheme, window, cx))
-            })
     }
 }
 
-/// A snapshot of everything the dialog shows, taken once per render.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "The snapshot mirrors independent facts about the selection and app state."
-)]
+/// A project's own settings select no audio tracks, because its clips bring the sound. Selects
+/// one in the dialog's copy when the timeline has sound, so the summaries and audio options
+/// describe the export.
+fn show_timeline_sound(
+    config: &mut ConversionConfig,
+    metadata: Option<&mut SourceMetadata>,
+    has_sound: bool,
+) {
+    config.external_audio_tracks.clear();
+    config.selected_audio_tracks = if has_sound { vec![0] } else { Vec::new() };
+    if let Some(metadata) = metadata
+        && metadata.audio_tracks.is_empty()
+        && has_sound
+    {
+        metadata
+            .audio_tracks
+            .push(crate::settings::AudioTrack::default());
+    }
+}
+
+struct ExportDialogFocuses {
+    panel: FocusHandle,
+    first: FocusHandle,
+    last: FocusHandle,
+}
+
+/// A snapshot of the settings the dialog shows, taken once per render.
 struct ExportView {
     scheme: ColorScheme,
-    title: &'static str,
     config: ConversionConfig,
     metadata: Option<SourceMetadata>,
-    source_name: String,
     output_name: String,
     disabled: bool,
     kind: SourceKind,
-    /// The source is video being re-encoded, so size, rate and quality apply.
-    video_controls: bool,
+    /// The encoders and audio codecs the container can hold.
     encoders: Vec<VideoCodecOption>,
-    /// Every audio codec, including ones the container can't hold.
     audio_codecs: Vec<AudioCodecOption>,
     /// Exported length in seconds, after trims and cuts.
     duration: f64,
-    has_output_directory: bool,
-    output_directory: Option<String>,
+    /// Frames per second of the timecodes in the editor.
+    timecode_rate: f64,
+    /// Where the file goes, or `None` until a folder is chosen.
+    directory: Option<String>,
     can_start: bool,
-    audio: bool,
-    advanced: bool,
-    lock_aspect: bool,
-    scroll_handle: ScrollHandle,
-    /// Output name, container and error of each started file.
-    tasks: Vec<(String, String, Option<String>)>,
-    /// Seconds since the export started.
-    elapsed: Option<f64>,
 }
 
 impl ExportView {
@@ -772,8 +704,18 @@ impl ExportView {
         self.metadata.as_ref()
     }
 
-    fn size_estimate(&self) -> Option<String> {
-        estimate_size_bytes(&self.config, self.metadata(), self.duration).map(format_size)
+    /// Whether the file has video, so size, rate and quality apply.
+    fn has_picture(&self) -> bool {
+        self.kind == SourceKind::Video && !is_audio_only_container(&self.config.container)
+    }
+
+    fn config_encodes_audio(&self) -> bool {
+        self.kind != SourceKind::Image
+            && crate::settings::container_supports_audio(&self.config.container)
+    }
+
+    fn file_name(&self) -> String {
+        format!("{}.{}", self.output_name.trim(), self.config.container)
     }
 
     fn name_error(&self) -> Option<&'static str> {
@@ -783,26 +725,23 @@ impl ExportView {
             .then_some("Enter a file name")
     }
 
-    fn encoder_label(&self) -> &'static str {
-        self.encoders
-            .iter()
-            .find(|option| option.is_selected)
-            .map_or("Default encoder", |option| option.label)
-    }
-
-    /// Whether the dialog shows the audio section: re-encoded audio, or re-encoded video into a
-    /// container with sound.
-    fn shows_audio(&self) -> bool {
-        (self.video_controls || self.kind == SourceKind::Audio)
-            && encodes_audio(&self.config)
-            && !is_gif_container(&self.config.container)
-    }
-
     fn export_enabled(&self) -> bool {
         self.can_start
             && self.name_error().is_none()
-            && (!self.video_controls || custom_dimensions_error(&self.config).is_none())
-            && (!self.shows_audio() || audio_bitrate_error(&self.config).is_none())
+            && (!self.has_picture() || custom_dimensions_error(&self.config).is_none())
+            && (!exports_audio(&self.config, self.metadata())
+                || audio_bitrate_error(&self.config).is_none())
+    }
+
+    /// `About 107 MB`.
+    fn size_text(&self) -> String {
+        if self.has_picture() && custom_dimensions_error(&self.config).is_some() {
+            return "Unknown".to_string();
+        }
+        estimate_size_bytes(&self.config, self.metadata(), self.duration).map_or_else(
+            || "Unknown".to_string(),
+            |bytes| format!("About {}", format_size(bytes)),
+        )
     }
 }
 
@@ -811,183 +750,68 @@ struct ExportInputFocuses {
     height: FocusHandle,
     name: FocusHandle,
     gif_loop: FocusHandle,
-    audio_bitrate: FocusHandle,
 }
 
-fn done_detail(view: &ExportView, completed: usize) -> String {
-    let folder = view
-        .output_directory
-        .as_deref()
-        .map_or_else(String::new, |folder| format!(" · saved to {folder}"));
-    match view.tasks.as_slice() {
-        [(name, container, _)] => format!("{name}.{container}{folder}"),
-        _ => format!("{completed} files{folder}"),
+/// The end of a folder's path, enough to recognize it: `Movies/Scissors exports`.
+fn folder_label(path: &std::path::Path) -> String {
+    let mut parts: Vec<_> = path
+        .components()
+        .rev()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+            _ => None,
+        })
+        .take(2)
+        .collect();
+    parts.reverse();
+    if parts.is_empty() {
+        path.to_string_lossy().into_owned()
+    } else {
+        parts.join("/")
     }
-}
-
-fn export_header(
-    view: &ExportView,
-    close_focus: &FocusHandle,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let scheme = &view.scheme;
-    let mut subtitle = vec![view.source_name.clone()];
-    if view.duration > 0.0 {
-        subtitle.push(format_clock(view.duration));
-    }
-    if let Some((width, height)) = source_dimensions(&view.config, view.metadata()) {
-        let rate = view
-            .metadata()
-            .and_then(|metadata| metadata.frame_rate)
-            .map_or_else(String::new, |rate| format!(", {} fps", format_rate(rate)));
-        subtitle.push(format!("source {width} × {height}{rate}"));
-    }
-
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(8.0))
-        .pt(theme::ui_rem(20.0))
-        .pr(theme::ui_rem(16.0))
-        .pb(theme::ui_rem(12.0))
-        .pl(theme::ui_rem(24.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(theme::ui_rem(2.0))
-                .child(
-                    div()
-                        .m3_type(typography::HEADLINE_SMALL)
-                        .text_color(color(scheme.on_surface))
-                        .child(view.title),
-                )
-                .child(
-                    div()
-                        .m3_type(typography::BODY_MEDIUM)
-                        .truncate()
-                        .child(subtitle.join(" · ")),
-                ),
-        )
-        .child(
-            m3::IconButton::new("export-dialog-close", Symbol::Close, "Close")
-                .focus(close_focus)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                    cx.stop_propagation();
-                    if root.close_export_dialog() {
-                        cx.notify();
-                    }
-                })),
-        )
 }
 
 fn section(title: &'static str, scheme: &ColorScheme) -> gpui::Div {
-    div().flex().flex_col().gap(theme::ui_rem(12.0)).child(
-        div()
-            .m3_type(typography::TITLE_SMALL)
-            .text_color(color(scheme.on_surface))
-            .child(title),
-    )
-}
-
-/// A section whose heading has a short note at the trailing edge.
-fn noted_section(
-    title: &'static str,
-    note: impl Into<SharedString>,
-    note_color: crate::theme::RgbaToken,
-    scheme: &ColorScheme,
-) -> gpui::Div {
-    div().flex().flex_col().gap(theme::ui_rem(12.0)).child(
-        div()
-            .flex()
-            .items_baseline()
-            .justify_between()
-            .gap(theme::ui_rem(12.0))
-            .child(
-                div()
-                    .flex_none()
-                    .m3_type(typography::TITLE_SMALL)
-                    .text_color(color(scheme.on_surface))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .text_right()
-                    .m3_type(typography::BODY_SMALL)
-                    .text_color(color(note_color))
-                    .child(note.into()),
-            ),
-    )
-}
-
-fn subsection_label(label: &'static str, scheme: &ColorScheme) -> gpui::Div {
-    div()
-        .m3_type(typography::LABEL_LARGE)
-        .text_color(color(scheme.on_surface_variant))
-        .child(label)
-}
-
-fn info_note(text: &'static str, scheme: &ColorScheme) -> gpui::Div {
     div()
         .flex()
-        .items_center()
-        .gap(theme::ui_rem(12.0))
-        .px(theme::ui_rem(16.0))
-        .py(theme::ui_rem(12.0))
-        .rounded(theme::ui_rem(shape::CORNER_MEDIUM))
-        .bg(color(scheme.surface_container_highest))
-        .text_color(color(scheme.on_surface_variant))
-        .m3_type(typography::BODY_MEDIUM)
-        .child(m3::m3_icon(
-            Symbol::Info,
-            false,
-            24.0,
-            color(scheme.on_surface_variant),
-        ))
-        .child(div().flex_1().min_w_0().child(text))
-}
-
-fn value_badge(text: String, scheme: &ColorScheme) -> gpui::Div {
-    div()
         .flex_none()
-        .px(theme::ui_rem(10.0))
-        .py(theme::ui_rem(4.0))
-        .rounded(theme::ui_rem(shape::CORNER_SMALL))
-        .bg(color(scheme.secondary_container))
-        .text_color(color(scheme.on_secondary_container))
-        .m3_type(typography::LABEL_LARGE)
-        .child(text)
+        .flex_col()
+        .gap(theme::ui_rem(8.0))
+        .child(m3::section_heading(title, scheme))
 }
 
-/// Labels under a slider, one at each end.
-fn range_labels(lower: &'static str, upper: &'static str, scheme: &ColorScheme) -> gpui::Div {
+/// Two or more controls side by side at equal widths.
+fn control_row(controls: impl IntoIterator<Item = gpui::Stateful<gpui::Div>>) -> gpui::Div {
+    div().flex().gap(theme::ui_rem(6.0)).children(
+        controls
+            .into_iter()
+            .map(|control| div().flex_1().min_w_0().child(control)),
+    )
+}
+
+fn collapsible(header: gpui::Stateful<gpui::Div>, options: Option<gpui::Div>) -> gpui::Div {
     div()
         .flex()
-        .justify_between()
-        .m3_type(typography::LABEL_MEDIUM)
-        .text_color(color(scheme.on_surface_variant))
-        .child(lower)
-        .child(upper)
+        .flex_col()
+        .gap(theme::ui_rem(6.0))
+        .child(header)
+        .children(options.map(|options| {
+            options
+                .flex()
+                .flex_col()
+                .gap(theme::ui_rem(10.0))
+                .pt(theme::ui_rem(4.0))
+                .pb(theme::ui_rem(8.0))
+        }))
 }
 
-const fn text_input_colors(
-    focused: bool,
-    error: bool,
-    scheme: &ColorScheme,
-) -> ScissorsTextInputColors {
-    let colors = m3::text_field_colors(focused, error, scheme);
-    ScissorsTextInputColors {
-        text: colors.input,
-        placeholder: colors.affix,
-        caret: colors.caret,
-        selection: colors.selection,
-    }
+fn filled_note(text: impl Into<SharedString>, scheme: &ColorScheme) -> gpui::Div {
+    m3::m3_surface(scheme.surface_container, shape::CORNER_SMALL)
+        .flex_none()
+        .p(theme::ui_rem(12.0))
+        .text_color(color(scheme.on_surface))
+        .m3_type(typography::BODY_MEDIUM)
+        .child(text.into())
 }
 
 struct ExportTextField {
@@ -995,11 +819,9 @@ struct ExportTextField {
     input_id: &'static str,
     label: &'static str,
     value: String,
+    placeholder: &'static str,
     kind: ScissorsTextInputKind,
-    suffix: Option<String>,
-    supporting: Option<&'static str>,
     error: Option<String>,
-    container: crate::theme::RgbaToken,
 }
 
 fn export_text_field(
@@ -1011,265 +833,141 @@ fn export_text_field(
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
     let focused = focus.is_focused(window);
-    let error = field.error.is_some();
+    let colors = m3::text_field_colors(focused, field.error.is_some(), scheme);
     let input = m3_text_input(
         ScissorsTextInputSpec {
             id: field.input_id,
             value: &field.value,
-            placeholder: "",
+            placeholder: field.placeholder,
             disabled,
             focus: Some(focus),
             kind: field.kind,
         },
-        text_input_colors(focused, error, scheme),
+        ScissorsTextInputColors {
+            text: colors.input,
+            placeholder: colors.affix,
+            caret: colors.caret,
+            selection: colors.selection,
+        },
         cx,
     );
-    let mut text_field = m3::TextField::new(field.id, field.label)
+    let text_field = m3::TextField::new(field.id, field.label)
         .input(input)
-        .populated(!field.value.is_empty())
         .focused(focused)
         .enabled(!disabled)
-        .error(field.error)
-        .container(field.container);
-    if let Some(suffix) = field.suffix {
-        text_field = text_field.suffix(suffix);
+        .error(field.error);
+    if field.placeholder.is_empty() {
+        text_field
+    } else {
+        text_field.hide_label()
     }
-    if let Some(supporting) = field.supporting {
-        text_field = text_field.supporting_text(supporting);
-    }
-    text_field.build(scheme, window, cx)
+    .build(scheme, window, cx)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "A dialog slider ties its value, range, readout and edit target together in one call."
-)]
-fn export_slider(
-    id: &'static str,
-    label: &'static str,
-    value: u32,
-    min: u32,
-    max: u32,
-    value_text: String,
-    slider: ExportSlider,
-    enabled: bool,
-    scheme: &ColorScheme,
-    cx: &Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let drag = ExportSliderDrag { slider, min, max };
-    m3::Slider::new(id, label, f64::from(value), f64::from(min), f64::from(max))
-        .value_text(value_text)
-        .enabled(enabled)
-        .build(scheme)
-        .when(enabled, |this| {
-            this.on_drag(drag, |_drag, _position, _window, cx| {
-                cx.new(|_| ExportSliderDragPreview)
-            })
-            .on_drag_move(cx.listener(
-                move |root, event: &DragMoveEvent<ExportSliderDrag>, _window, cx| {
-                    // Every slider sees every drag of this type; act only on our own.
-                    let drag = *event.drag(cx);
-                    if drag.slider != slider {
-                        return;
-                    }
-                    let fraction =
-                        timeline_slider_percent_from_bounds(event.event.position, event.bounds);
-                    let value = range_value_from_fraction(fraction, drag.min, drag.max);
-                    if root.update_export_config(|config| {
-                        apply_export_slider(config, drag.slider, value)
-                    }) {
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_key_down(cx.listener(
-                move |root, event: &gpui::KeyDownEvent, _window, cx| {
-                    let Some(value) =
-                        range_value_for_key(value, min, max, event.keystroke.key.as_str())
-                    else {
-                        return;
-                    };
-                    cx.stop_propagation();
-                    if root
-                        .update_export_config(|config| apply_export_slider(config, slider, value))
-                    {
-                        cx.notify();
-                    }
-                },
-            ))
-        })
-}
-
-fn format_section(
+/// Format and frame rate.
+fn picture_section(
     view: &ExportView,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
     let scheme = &view.scheme;
-    let available = output_container_options(&view.config, view.metadata(), view.disabled);
-    let cards: Vec<_> = EXPORT_FORMATS
-        .iter()
-        .map(|format| {
-            let container = format.container;
-            let enabled = available
-                .iter()
-                .any(|option| option.container == container && !option.is_disabled);
-            m3::SelectCard::new(
-                format!("export-format-{container}"),
-                format.label,
-                view.config.container == container,
-            )
-            .icon(format.symbol)
-            .supporting(format.description)
-            .enabled(enabled)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-                if root.update_export_config(|config| apply_export_format(config, container)) {
-                    cx.notify();
-                }
-            }))
-        })
-        .collect();
-    section("Format", scheme).child(
-        div()
-            .id("export-formats")
-            .role(gpui::Role::RadioGroup)
-            .aria_label("Format")
-            .grid()
-            .grid_cols(4)
-            .gap(theme::ui_rem(8.0))
-            .children(cards),
-    )
-}
-
-/// Format choice for audio and image exports: every container the source can go into.
-fn container_section(
-    view: &ExportView,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let scheme = &view.scheme;
-    let chips: Vec<_> = output_container_options(&view.config, view.metadata(), false)
-        .into_iter()
-        .filter(|option| !option.is_disabled)
-        .map(|option| {
-            let container = option.container;
-            m3::Chip::new(
-                format!("export-container-{container}"),
-                container.to_uppercase(),
-                m3::ChipKind::Filter,
-            )
-            .selected(option.is_selected)
-            .enabled(!view.disabled)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-                let metadata = root
-                    .export_target()
-                    .and_then(|target| root.metadata_for_target(&target));
-                if root.update_export_config(|config| {
-                    apply_output_container(config, &container)
+    let current = view.config.container.as_str();
+    let containers: Vec<(String, String)> = if view.kind == SourceKind::Video {
+        let mut containers: Vec<_> = EXPORT_FORMATS
+            .iter()
+            .map(|(container, label)| ((*container).to_string(), (*label).to_string()))
+            .collect();
+        // Presets reach containers that the menu doesn't offer.
+        if !containers.iter().any(|(container, _)| container == current) {
+            containers.push((current.to_string(), current.to_uppercase()));
+        }
+        containers
+    } else {
+        output_container_options(&view.config, view.metadata(), false)
+            .into_iter()
+            .filter(|option| !option.is_disabled)
+            .map(|option| (option.container.clone(), option.container.to_uppercase()))
+            .collect()
+    };
+    let mut format = m3::Select::new("export-format", "Format").enabled(!view.disabled);
+    for (container, label) in &containers {
+        format.push(label.clone(), container == current, true);
+    }
+    let video = view.kind == SourceKind::Video;
+    let format = format
+        .on_select(cx.listener(move |root, index: &usize, _, cx| {
+            let Some((container, _)) = containers.get(*index) else {
+                return;
+            };
+            let metadata = root
+                .export_target()
+                .and_then(|target| root.metadata_for_target(&target));
+            if root.update_export_config(|config| {
+                if video {
+                    apply_export_format(config, container)
+                } else {
+                    apply_output_container(config, container)
                         | normalize_output_config(config, metadata.as_ref())
-                }) {
+                }
+            }) {
+                cx.notify();
+            }
+        }))
+        .build(scheme, window, cx);
+    let rate = view.has_picture().then(|| {
+        let source = view.metadata().and_then(|metadata| metadata.frame_rate);
+        let options = fps_options(&view.config.container);
+        let mut select = m3::Select::new("export-fps", "Frame rate").enabled(!view.disabled);
+        for fps in options {
+            select.push(fps_option_label(fps, source), *fps == view.config.fps, true);
+        }
+        select
+            .placeholder(format!("{} fps", view.config.fps))
+            .on_select(cx.listener(move |root, index: &usize, _, cx| {
+                if let Some(fps) = options.get(*index)
+                    && root.update_export_config(|config| apply_fps(config, fps))
+                {
                     cx.notify();
                 }
             }))
-        })
-        .collect();
-    section("Format", scheme).child(
-        div()
-            .id("export-containers")
-            .role(gpui::Role::RadioGroup)
-            .aria_label("Format")
-            .flex()
-            .flex_wrap()
-            .gap(theme::ui_rem(8.0))
-            .children(chips),
+            .build(scheme, window, cx)
+    });
+    section(
+        if view.has_picture() {
+            "Picture"
+        } else {
+            "File"
+        },
+        scheme,
     )
-}
-
-/// Re-encode or stream copy. Hidden when the source can only be re-encoded.
-fn processing_section(
-    view: &ExportView,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> Option<gpui::Div> {
-    let options = output_processing_mode_options(&view.config, view.metadata(), false);
-    if options.iter().any(|option| option.is_disabled) {
-        return None;
-    }
-    let modes = options.each_ref().map(|option| option.mode);
-    let hint = view.config.processing_mode.hint();
-    Some(
-        section("Processing", &view.scheme)
-            .child(
-                m3::SegmentedButton::new(
-                    "export-processing-mode",
-                    "Processing",
-                    modes.map(|mode| match mode {
-                        ProcessingMode::Reencode => "Re-encode",
-                        ProcessingMode::Copy => "Stream copy",
-                    }),
-                )
-                .selected(options.iter().position(|option| option.is_selected))
-                .enabled(!view.disabled)
-                .on_select(cx.listener(move |root, index: &usize, _window, cx| {
-                    let Some(mode) = modes.get(*index).copied() else {
-                        return;
-                    };
-                    let metadata = root
-                        .export_target()
-                        .and_then(|target| root.metadata_for_target(&target));
-                    if root.update_export_config(|config| {
-                        apply_processing_mode(config, metadata.as_ref(), mode)
-                    }) {
-                        cx.notify();
-                    }
-                }))
-                .build(&view.scheme, window, cx),
-            )
-            .child(
-                div()
-                    .m3_type(typography::BODY_SMALL)
-                    .text_color(color(view.scheme.on_surface_variant))
-                    .child(hint),
-            ),
-    )
+    .child(control_row(std::iter::once(format).chain(rate)))
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "The resolution choice and its custom size row read top to bottom like the UI."
+    reason = "The section pairs the size choices with the custom size fields."
 )]
-fn resolution_section(
+fn size_section(
     view: &ExportView,
+    lock_aspect: bool,
     focuses: &ExportInputFocuses,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
     let scheme = &view.scheme;
     let config = &view.config;
-    let error = custom_dimensions_error(config);
     let fill = output_dimensions(config, view.metadata());
-    let selected = RESOLUTION_OPTIONS
-        .iter()
-        .position(|(value, _)| *value == config.resolution);
-    let mut section = noted_section(
-        "Resolution",
-        resolution_note(config, view.metadata()),
-        if error.is_some() {
-            scheme.error
-        } else {
-            scheme.on_surface_variant
-        },
-        scheme,
-    )
-    .child(
+    let section = section("Size", scheme).child(
         m3::SegmentedButton::new(
             "export-resolution",
-            "Resolution",
+            "Size",
             RESOLUTION_OPTIONS.iter().map(|(_, label)| *label),
         )
-        .selected(selected)
+        .selected(
+            RESOLUTION_OPTIONS
+                .iter()
+                .position(|(value, _)| *value == config.resolution),
+        )
         .enabled(!view.disabled)
         .on_select(cx.listener(move |root, index: &usize, _window, cx| {
             let Some((resolution, _)) = RESOLUTION_OPTIONS.get(*index) else {
@@ -1294,341 +992,217 @@ fn resolution_section(
         }))
         .build(scheme, window, cx),
     );
-
-    if config.resolution == "custom" {
-        let container = scheme.surface_container_high;
-        section = section.child(
+    if config.resolution != "custom" {
+        return section;
+    }
+    let mut field = |id, input_id, label, value: Option<&String>, kind, focus| {
+        div().flex_1().min_w_0().child(export_text_field(
+            ExportTextField {
+                id,
+                input_id,
+                label,
+                value: value.cloned().unwrap_or_default(),
+                placeholder: "",
+                kind,
+                error: None,
+            },
+            focus,
+            view.disabled,
+            scheme,
+            window,
+            cx,
+        ))
+    };
+    let width = field(
+        "export-width",
+        "export-width-input",
+        "Width",
+        config.custom_width.as_ref(),
+        ScissorsTextInputKind::ExportVideoCustomWidth,
+        &focuses.width,
+    );
+    let height = field(
+        "export-height",
+        "export-height-input",
+        "Height",
+        config.custom_height.as_ref(),
+        ScissorsTextInputKind::ExportVideoCustomHeight,
+        &focuses.height,
+    );
+    section
+        .child(
             div()
                 .flex()
-                .items_start()
-                .gap(theme::ui_rem(12.0))
-                .child(div().flex_1().min_w_0().child(export_text_field(
-                    ExportTextField {
-                        id: "export-width",
-                        input_id: "export-width-input",
-                        label: "Width",
-                        value: config.custom_width.clone().unwrap_or_default(),
-                        kind: ScissorsTextInputKind::ExportVideoCustomWidth,
-                        suffix: Some("px".to_string()),
-                        supporting: None,
-                        error: None,
-                        container,
-                    },
-                    &focuses.width,
-                    view.disabled,
-                    scheme,
-                    window,
-                    cx,
-                )))
+                .items_end()
+                .gap(theme::ui_rem(6.0))
+                .child(width)
+                .child(height)
                 .child(
-                    div().pt(theme::ui_rem(8.0)).child(
-                        m3::IconButton::new(
-                            "export-lock-aspect",
-                            if view.lock_aspect {
-                                Symbol::Link
-                            } else {
-                                Symbol::LinkOff
-                            },
-                            "Keep aspect ratio",
-                        )
-                        .toggle(view.lock_aspect)
+                    m3::Button::new("export-lock-aspect", "Keep shape", m3::ButtonVariant::Tonal)
+                        .selected(lock_aspect)
                         .enabled(!view.disabled)
                         .build(scheme, window, cx)
-                        .on_click(cx.listener(
-                            |root, _: &ClickEvent, _window, cx| {
-                                root.export_ui.lock_aspect = !root.export_ui.lock_aspect;
-                                cx.notify();
-                            },
-                        )),
-                    ),
-                )
-                .child(div().flex_1().min_w_0().child(export_text_field(
-                    ExportTextField {
-                        id: "export-height",
-                        input_id: "export-height-input",
-                        label: "Height",
-                        value: config.custom_height.clone().unwrap_or_default(),
-                        kind: ScissorsTextInputKind::ExportVideoCustomHeight,
-                        suffix: Some("px".to_string()),
-                        supporting: None,
-                        error: None,
-                        container,
-                    },
-                    &focuses.height,
-                    view.disabled,
-                    scheme,
-                    window,
-                    cx,
-                ))),
-        );
-    }
-    section
-}
-
-fn fps_section(
-    view: &ExportView,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let scheme = &view.scheme;
-    let config = &view.config;
-    let options = fps_options(&config.container);
-    let source_fps = view.metadata().and_then(|metadata| metadata.frame_rate);
-    let (note, warn) = fps_note(config, view.metadata());
-    noted_section(
-        "Frame rate",
-        note,
-        if warn {
-            scheme.tertiary
-        } else {
-            scheme.on_surface_variant
-        },
-        scheme,
-    )
-    .child(
-        m3::SegmentedButton::new(
-            "export-fps",
-            "Frame rate",
-            options.iter().map(|fps| fps_option_label(fps, source_fps)),
+                        .aria_toggled(gpui::Toggled::from(lock_aspect))
+                        .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
+                            root.export_ui.lock_aspect = !root.export_ui.lock_aspect;
+                            cx.notify();
+                        })),
+                ),
         )
-        .selected(options.iter().position(|fps| *fps == config.fps))
-        .enabled(!view.disabled)
-        .on_select(cx.listener(move |root, index: &usize, _window, cx| {
-            if let Some(fps) = options.get(*index)
-                && root.update_export_config(|config| apply_fps(config, fps))
-            {
-                cx.notify();
-            }
+        .children(custom_dimensions_error(config).map(|error| {
+            div()
+                .id("export-size-error")
+                .role(gpui::Role::Alert)
+                .flex()
+                .items_center()
+                .gap(theme::ui_rem(6.0))
+                .m3_type(typography::BODY_SMALL)
+                .text_color(color(scheme.error))
+                .child(m3::m3_icon(Symbol::Error, true, 16.0, color(scheme.error)))
+                .child(error)
         }))
-        .build(scheme, window, cx),
-    )
 }
 
 fn quality_section(
     view: &ExportView,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
+) -> Option<gpui::Div> {
     let scheme = &view.scheme;
-    let config = &view.config;
-    let section = section("Quality", scheme);
-    if is_gif_container(&config.container) {
-        return section.child(info_note(
-            "GIFs use a palette of up to 256 colors and have no sound. Lower the resolution or \
-             frame rate to shrink the file.",
-            scheme,
-        ));
-    }
-
-    let control = quality_control(config);
+    let control = quality_control(&view.config)?;
     let enabled = !view.disabled;
-    section
-        .when(control.mode_selectable, |this| {
-            this.child(
-                m3::SegmentedButton::new(
-                    "export-quality-mode",
-                    "Quality mode",
-                    ["Constant quality", "Target bitrate"],
+    Some(
+        section("Quality", scheme)
+            .when(control.mode_selectable, |this| {
+                this.child(
+                    m3::SegmentedButton::new(
+                        "export-quality-mode",
+                        "Quality",
+                        ["Constant quality", "Target bitrate"],
+                    )
+                    .selected(Some(usize::from(control.target == QualityTarget::Bitrate)))
+                    .enabled(enabled)
+                    .on_select(cx.listener(|root, index: &usize, _window, cx| {
+                        let mode = if *index == 0 { "crf" } else { "bitrate" };
+                        if root
+                            .update_export_config(|config| apply_video_bitrate_mode(config, mode))
+                        {
+                            cx.notify();
+                        }
+                    }))
+                    .build(scheme, window, cx),
                 )
-                .selected(Some(usize::from(control.target == QualityTarget::Bitrate)))
-                .enabled(enabled)
-                .on_select(cx.listener(|root, index: &usize, _window, cx| {
-                    let mode = if *index == 0 { "crf" } else { "bitrate" };
-                    if root.update_export_config(|config| apply_video_bitrate_mode(config, mode)) {
-                        cx.notify();
-                    }
-                }))
-                .build(scheme, window, cx),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(theme::ui_rem(12.0))
-                .child(
-                    div()
-                        .min_w_0()
-                        .m3_type(typography::BODY_MEDIUM)
-                        .text_color(color(scheme.on_surface_variant))
-                        .child(control.hint),
-                )
-                .child(value_badge(control.badge.clone(), scheme)),
-        )
-        .child(export_slider(
-            "export-quality-slider",
-            "Quality",
-            control.value,
-            control.min,
-            control.max,
-            control.badge,
-            ExportSlider::Quality(control.target),
-            enabled,
-            scheme,
-            cx,
-        ))
-        .child(range_labels(control.lower, control.upper, scheme))
+            })
+            .child(quality_slider(&control, enabled, scheme, cx))
+            .children(control.hint.map(|hint| m3::caption(hint, scheme))),
+    )
 }
 
-/// A collapsible section: a full-width header row with a one-line summary, then its content
-/// while expanded.
-fn expandable_section(
-    id: &'static str,
-    title: &'static str,
-    summary: String,
-    expanded: bool,
-    toggle: fn(&mut ExportUiState),
+fn quality_slider(
+    control: &model::QualityControl,
+    enabled: bool,
     scheme: &ColorScheme,
     cx: &Context<ScissorsRoot>,
-) -> gpui::Div {
-    let hover = state::state_layer(scheme.transparent, scheme.on_surface, state::HOVER_OPACITY);
-    let header = div()
-        .id(id)
-        .role(gpui::Role::Button)
-        .aria_label(title)
-        .aria_expanded(expanded)
-        .focusable()
-        .tab_stop(true)
-        .focus_visible(move |style| {
-            style
-                .ring_width(px(state::FOCUS_INDICATOR_THICKNESS))
-                .ring_color(color(scheme.secondary))
+) -> gpui::Stateful<gpui::Div> {
+    let drag = QualityDrag {
+        target: control.target,
+        min: control.min,
+        max: control.max,
+    };
+    let position = control.position;
+    m3::Slider::new(
+        "export-quality-slider",
+        control.label,
+        f64::from(position),
+        f64::from(drag.min),
+        f64::from(drag.max),
+    )
+    .value_text(control.value.clone())
+    .enabled(enabled)
+    .build(scheme)
+    .when(enabled, |this| {
+        let step = move |key: &'static str| {
+            cx.listener(
+                move |root, _: &Option<gpui::accesskit::ActionData>, _, cx| {
+                    root.set_quality_position(
+                        drag.target,
+                        range_value_for_key(position, drag.min, drag.max, key),
+                        cx,
+                    );
+                },
+            )
+        };
+        let (more, less) = (step("right"), step("left"));
+        this.on_a11y_action(
+            gpui::AccessibleAction::Increment,
+            move |data, window, cx| {
+                more(&data.cloned(), window, cx);
+            },
+        )
+        .on_a11y_action(
+            gpui::AccessibleAction::Decrement,
+            move |data, window, cx| {
+                less(&data.cloned(), window, cx);
+            },
+        )
+        .on_drag(drag, |_drag, _position, _window, cx| {
+            cx.new(|_| QualityDragPreview)
         })
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(12.0))
-        .min_h(theme::ui_rem(56.0))
-        .px(theme::ui_rem(8.0))
-        .mx(theme::ui_rem(-8.0))
-        .rounded(theme::ui_rem(shape::CORNER_MEDIUM))
-        .hover(move |style| style.bg(color(hover)))
-        .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-            toggle(&mut root.export_ui);
-            cx.notify();
-        }))
+        .on_drag_move(cx.listener(
+            move |root, event: &DragMoveEvent<QualityDrag>, _window, cx| {
+                let drag = *event.drag(cx);
+                let fraction =
+                    timeline_slider_percent_from_bounds(event.event.position, event.bounds);
+                let position = range_value_from_fraction(fraction, drag.min, drag.max);
+                root.set_quality_position(drag.target, Some(position), cx);
+            },
+        ))
         .on_key_down(
             cx.listener(move |root, event: &gpui::KeyDownEvent, _window, cx| {
-                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                let next =
+                    range_value_for_key(position, drag.min, drag.max, event.keystroke.key.as_str());
+                if next.is_some() {
                     cx.stop_propagation();
-                    toggle(&mut root.export_ui);
-                    cx.notify();
+                    root.set_quality_position(drag.target, next, cx);
                 }
             }),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().m3_type(typography::TITLE_SMALL).child(title))
-                .child(
-                    div()
-                        .m3_type(typography::BODY_SMALL)
-                        .text_color(color(scheme.on_surface_variant))
-                        .truncate()
-                        .child(summary),
-                ),
-        )
-        .child(m3::m3_icon(
-            if expanded {
-                Symbol::ExpandLess
-            } else {
-                Symbol::ExpandMore
-            },
-            false,
-            24.0,
-            color(scheme.on_surface_variant),
-        ));
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(theme::ui_rem(4.0))
-        .pt(theme::ui_rem(8.0))
-        .border_t_1()
-        .border_color(color(scheme.outline_variant))
-        .child(header)
-}
-
-/// A subsection heading with a short note at the trailing edge.
-fn noted_subsection_label(
-    label: &'static str,
-    note: impl Into<SharedString>,
-    scheme: &ColorScheme,
-) -> gpui::Div {
-    div()
-        .flex()
-        .items_baseline()
-        .justify_between()
-        .gap(theme::ui_rem(12.0))
-        .child(subsection_label(label, scheme).flex_none())
-        .child(
-            div()
-                .min_w_0()
-                .text_right()
-                .m3_type(typography::BODY_SMALL)
-                .text_color(color(scheme.on_surface_variant))
-                .child(note.into()),
-        )
-}
-
-fn audio_section(
-    view: &ExportView,
-    focuses: &ExportInputFocuses,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    expandable_section(
-        "export-audio-toggle",
-        "Audio",
-        audio_section_summary(&view.config, view.metadata()),
-        view.audio,
-        |ui| ui.audio = !ui.audio,
-        &view.scheme,
-        cx,
-    )
-    .when(view.audio, |this| {
-        this.child(audio_options(view, focuses, window, cx))
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "The audio options keep channels, codec and bitrate in UI order."
-)]
+impl ScissorsRoot {
+    fn set_quality_position(
+        &mut self,
+        target: QualityTarget,
+        position: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(position) = position
+            && self.update_export_config(|config| apply_quality_position(config, target, position))
+        {
+            cx.notify();
+        }
+    }
+}
+
+/// Channels, codec and bitrate.
 fn audio_options(
     view: &ExportView,
-    focuses: &ExportInputFocuses,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
     let scheme = &view.scheme;
     let config = &view.config;
     let enabled = !view.disabled;
-    let options = div()
-        .flex()
-        .flex_col()
-        .gap(theme::ui_rem(24.0))
-        .pt(theme::ui_rem(8.0));
     if !exports_audio(config, view.metadata()) {
-        return options.child(info_note(
-            "No source audio tracks are selected. Choose tracks in the Audio settings.",
-            scheme,
-        ));
+        return div().child(m3::caption("Nothing on the timeline has sound.", scheme));
     }
 
     let channels = div()
         .flex()
         .flex_col()
-        .gap(theme::ui_rem(12.0))
-        .child(noted_subsection_label(
-            "Channels",
-            audio_channels_note(config, view.metadata()),
-            scheme,
-        ))
+        .gap(theme::ui_rem(6.0))
+        .child(m3::section_heading("Channels", scheme))
         .child(
             m3::SegmentedButton::new(
                 "export-audio-channels",
@@ -1651,165 +1225,106 @@ fn audio_options(
             .build(scheme, window, cx),
         );
 
-    let container = config.container.to_uppercase();
-    let compatible = view
+    let codecs: Vec<&'static str> = view
         .audio_codecs
         .iter()
-        .filter(|option| option.disabled_reason.is_none())
-        .count();
-    let codecs: Vec<_> = view
-        .audio_codecs
-        .iter()
-        .map(|option| {
-            let codec = option.codec;
-            let supported = option.disabled_reason.is_none();
-            m3::RadioItem::new(
-                format!("export-audio-codec-{codec}"),
-                audio_codec_label(codec),
-                option.is_selected,
-            )
-            .supporting(if supported {
-                audio_codec_description(codec).to_string()
-            } else {
-                format!("Not supported in {container}")
-            })
-            .enabled(enabled && supported)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-                if root.update_export_config(|config| apply_audio_codec(config, codec)) {
-                    cx.notify();
-                }
-            }))
-        })
+        .map(|option| option.codec)
         .collect();
-    let codec_list = div()
-        .flex()
-        .flex_col()
-        .gap(theme::ui_rem(4.0))
-        .child(
-            noted_subsection_label(
-                "Codec",
-                format!(
-                    "{compatible} of {} work with {container}",
-                    view.audio_codecs.len()
-                ),
-                scheme,
-            )
-            .pb(theme::ui_rem(4.0)),
-        )
-        .children(codecs);
-
-    let options = options.child(channels).child(codec_list);
-    if is_lossless_audio_codec(&config.audio_codec) {
-        return options.child(info_note(
-            "Lossless audio keeps every detail, so there's no bitrate to set.",
-            scheme,
-        ));
+    let mut codec = m3::Select::new("export-audio-codec", "Codec").enabled(enabled);
+    for option in &view.audio_codecs {
+        codec.push(audio_codec_label(option.codec), option.is_selected, true);
     }
+    let codec = codec
+        .on_select(cx.listener(move |root, index: &usize, _, cx| {
+            if let Some(codec) = codecs.get(*index)
+                && root.update_export_config(|config| apply_audio_codec(config, codec))
+            {
+                cx.notify();
+            }
+        }))
+        .build(scheme, window, cx);
 
-    let vbr = (config.audio_bitrate_mode == "vbr")
-        .then(|| audio_vbr_control(config))
-        .flatten();
-    let mut quality = div()
-        .flex()
-        .flex_col()
-        .gap(theme::ui_rem(12.0))
-        .child(subsection_label("Quality control", scheme));
-    if audio_codec_supports_vbr(&config.audio_codec) {
-        quality = quality.child(
-            m3::SegmentedButton::new(
-                "export-audio-bitrate-mode",
-                "Quality control",
-                ["Target bitrate", "Variable bitrate"],
-            )
-            .selected(Some(usize::from(vbr.is_some())))
-            .enabled(enabled)
-            .on_select(cx.listener(|root, index: &usize, _window, cx| {
-                let mode = if *index == 0 { "bitrate" } else { "vbr" };
-                if root.update_export_config(|config| apply_audio_bitrate_mode(config, mode)) {
-                    cx.notify();
-                }
-            }))
-            .build(scheme, window, cx),
-        );
-    }
-    let quality = if let Some(control) = vbr {
-        quality
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(theme::ui_rem(12.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .m3_type(typography::BODY_MEDIUM)
-                            .text_color(color(scheme.on_surface_variant))
-                            .child("Spends more bits on complex sounds, fewer on silence."),
-                    )
-                    .child(value_badge(control.badge.clone(), scheme)),
-            )
-            .child(export_slider(
-                "export-audio-quality-slider",
-                "Audio quality",
-                control.position,
-                control.min,
-                control.max,
-                control.badge,
-                ExportSlider::AudioQuality,
-                enabled,
-                scheme,
-                cx,
-            ))
-            .child(range_labels("Smaller file", "Higher quality", scheme))
+    let lossless = is_lossless_audio_codec(&config.audio_codec);
+    let rates = if lossless {
+        Vec::new()
     } else {
-        let error = audio_bitrate_error(config);
-        quality.child(export_text_field(
-            ExportTextField {
-                id: "export-audio-bitrate",
-                input_id: "export-audio-bitrate-input",
-                label: "Bitrate",
-                value: config.audio_bitrate.clone(),
-                kind: ScissorsTextInputKind::ExportAudioBitrate,
-                suffix: Some("kb/s".to_string()),
-                supporting: error.is_none().then_some("128–192 kb/s suits most videos"),
-                error,
-                container: scheme.surface_container_high,
-            },
-            &focuses.audio_bitrate,
-            view.disabled,
-            scheme,
-            window,
-            cx,
-        ))
+        audio_rate_options(config)
     };
-    options.child(quality)
+    let mut bitrate = m3::Select::new("export-audio-bitrate", "Bitrate")
+        .placeholder(if lossless {
+            "Lossless"
+        } else {
+            "Choose a bitrate"
+        })
+        .enabled(enabled && !lossless);
+    for (_, label, selected) in &rates {
+        bitrate.push(label.clone(), *selected, true);
+    }
+    let bitrate = bitrate
+        .on_select(cx.listener(move |root, index: &usize, _, cx| {
+            let Some((rate, ..)) = rates.get(*index) else {
+                return;
+            };
+            if root.update_export_config(|config| match rate {
+                AudioRate::Target(rate) => {
+                    apply_audio_bitrate_mode(config, "bitrate") | apply_audio_bitrate(config, rate)
+                }
+                AudioRate::Variable(level) => {
+                    apply_audio_bitrate_mode(config, "vbr")
+                        | apply_audio_quality(config, &level.to_string())
+                }
+            }) {
+                cx.notify();
+            }
+        }))
+        .build(scheme, window, cx);
+
+    div()
+        .child(channels)
+        .child(control_row([codec, bitrate]))
+        .children(
+            audio_bitrate_error(config)
+                .map(|error| m3::caption(error, scheme).text_color(color(scheme.error))),
+        )
 }
 
-fn advanced_section(
-    view: &ExportView,
-    focuses: &ExportInputFocuses,
+/// A menu whose choices each apply a setting by its id.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "A select needs its text, its choices and what applying one does."
+)]
+fn setting_select(
+    id: &'static str,
+    label: &'static str,
+    options: Vec<(String, String, bool)>,
+    enabled: bool,
+    apply: fn(&mut ConversionConfig, &str) -> bool,
+    scheme: &ColorScheme,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    expandable_section(
-        "export-advanced-toggle",
-        "Advanced encoding",
-        advanced_summary(&view.config, view.encoder_label()),
-        view.advanced,
-        |ui| ui.advanced = !ui.advanced,
-        &view.scheme,
-        cx,
-    )
-    .when(view.advanced, |this| {
-        this.child(advanced_options(view, focuses, window, cx))
-    })
+) -> gpui::Stateful<gpui::Div> {
+    let mut select = m3::Select::new(id, label).enabled(enabled);
+    let ids: Vec<String> = options
+        .into_iter()
+        .map(|(id, label, selected)| {
+            select.push(label, selected, true);
+            id
+        })
+        .collect();
+    select
+        .on_select(cx.listener(move |root, index: &usize, _, cx| {
+            if let Some(id) = ids.get(*index)
+                && root.update_export_config(|config| apply(config, id))
+            {
+                cx.notify();
+            }
+        }))
+        .build(scheme, window, cx)
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "The advanced options keep encoder, speed, pixel format and scaling in UI order."
+    reason = "The advanced menus and switches read top to bottom, as they are laid out."
 )]
 fn advanced_options(
     view: &ExportView,
@@ -1822,168 +1337,159 @@ fn advanced_options(
     let enabled = !view.disabled;
     let is_gif = is_gif_container(&config.container);
 
-    let encoders: Vec<_> = view
-        .encoders
-        .iter()
-        .map(|option| {
-            let codec = option.codec;
-            m3::RadioItem::new(
-                format!("export-encoder-{codec}"),
-                option.label,
-                option.is_selected,
-            )
-            .supporting(encoder_description(codec))
-            .enabled(enabled)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-                if root.update_export_config(|config| apply_video_codec(config, codec)) {
-                    cx.notify();
-                }
-            }))
-        })
-        .collect();
-    let mut options = div()
-        .flex()
-        .flex_col()
-        .gap(theme::ui_rem(24.0))
-        .pt(theme::ui_rem(8.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme::ui_rem(4.0))
-                .child(subsection_label("Encoder", scheme).pb(theme::ui_rem(4.0)))
-                .children(encoders),
-        );
-
-    let presets = speed_presets(&config.video_codec);
-    if let Some(index) = presets
-        .iter()
-        .position(|(preset, _)| *preset == config.preset)
-    {
-        let (preset, label) = presets[index];
-        let label = native_speed_preset(&config.video_codec, preset)
-            .map_or_else(|| label.to_string(), |native| format!("{label} · {native}"));
-        let default = config.preset == crate::settings::DEFAULT_PRESET;
-        let max = u32::try_from(presets.len() - 1).unwrap_or(0);
-        options = options.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme::ui_rem(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .justify_between()
-                        .gap(theme::ui_rem(12.0))
-                        .child(subsection_label("Encoding speed", scheme))
-                        .child(div().m3_type(typography::BODY_MEDIUM).child(if default {
-                            format!("{label} · default")
-                        } else {
-                            label.clone()
-                        })),
-                )
-                .child(export_slider(
-                    "export-speed-slider",
-                    "Encoding speed",
-                    u32::try_from(index).unwrap_or(0),
-                    0,
-                    max,
-                    label,
-                    ExportSlider::Speed,
-                    enabled,
-                    scheme,
-                    cx,
-                ))
-                .child(range_labels(
-                    "Faster, larger file",
-                    "Slower, smaller file",
-                    scheme,
-                )),
-        );
-    }
-
-    if !is_gif {
-        let pixel_formats: Vec<_> = video_pixel_format_options(config)
-            .into_iter()
-            .filter(|option| !option.is_disabled)
+    let encoder = setting_select(
+        "export-encoder",
+        "Encoder",
+        view.encoders
+            .iter()
             .map(|option| {
-                let id = option.id;
-                let (label, description) = pixel_format_text(id);
-                m3::RadioItem::new(
-                    format!("export-pixel-format-{id}"),
-                    label,
+                (
+                    option.codec.to_string(),
+                    encoder_name(option.codec),
                     option.is_selected,
                 )
-                .supporting(description)
+            })
+            .collect(),
+        enabled,
+        apply_video_codec,
+        scheme,
+        window,
+        cx,
+    );
+    let speeds = speed_presets(&config.video_codec);
+    let speed = (!speeds.is_empty()).then(|| {
+        setting_select(
+            "export-speed",
+            "Speed",
+            speeds
+                .into_iter()
+                .map(|(preset, label)| {
+                    let label = native_speed_preset(&config.video_codec, preset)
+                        .map_or_else(|| label.to_string(), |native| format!("{label}, {native}"));
+                    (preset.to_string(), label, preset == config.preset)
+                })
+                .collect(),
+            enabled,
+            apply_video_preset,
+            scheme,
+            window,
+            cx,
+        )
+    });
+    let pixel_format = (!is_gif).then(|| {
+        setting_select(
+            "export-pixel-format",
+            "Pixel format",
+            video_pixel_format_options(config)
+                .into_iter()
+                .filter(|option| !option.is_disabled)
+                .map(|option| {
+                    (
+                        option.id.to_string(),
+                        pixel_format_label(option.id).to_string(),
+                        option.is_selected,
+                    )
+                })
+                .collect(),
+            enabled,
+            apply_pixel_format,
+            scheme,
+            window,
+            cx,
+        )
+    });
+    let resizing =
+        output_dimensions(config, view.metadata()) != source_dimensions(config, view.metadata());
+    let scaling = setting_select(
+        "export-scaling",
+        "Scaling",
+        SCALING_OPTIONS
+            .iter()
+            .map(|(id, label)| {
+                (
+                    (*id).to_string(),
+                    (*label).to_string(),
+                    *id == config.scaling_algorithm,
+                )
+            })
+            .collect(),
+        enabled && resizing,
+        apply_scaling_algorithm,
+        scheme,
+        window,
+        cx,
+    );
+
+    let options = div()
+        .child(control_row(std::iter::once(encoder).chain(speed)))
+        .child(control_row(pixel_format.into_iter().chain([scaling])));
+    let options = if is_gif {
+        options.child(gif_options(view, focuses, window, cx))
+    } else {
+        options
+    };
+    let codec = config.video_codec.as_str();
+    let switches = [
+        (
+            is_nvenc_video_codec(codec),
+            EncoderSwitch {
+                id: "export-nvenc-spatial-aq",
+                label: "Spatial adaptive quantization",
+                checked: config.nvenc_spatial_aq,
+                toggle: |config| apply_nvenc_spatial_aq(config, !config.nvenc_spatial_aq),
+            },
+        ),
+        (
+            is_nvenc_video_codec(codec),
+            EncoderSwitch {
+                id: "export-nvenc-temporal-aq",
+                label: "Temporal adaptive quantization",
+                checked: config.nvenc_temporal_aq,
+                toggle: |config| apply_nvenc_temporal_aq(config, !config.nvenc_temporal_aq),
+            },
+        ),
+        (
+            is_videotoolbox_video_codec(codec),
+            EncoderSwitch {
+                id: "export-videotoolbox-allow-sw",
+                label: "Use the processor if the hardware encoder fails",
+                checked: config.videotoolbox_allow_sw,
+                toggle: |config| apply_videotoolbox_allow_sw(config, !config.videotoolbox_allow_sw),
+            },
+        ),
+        (
+            is_hardware_video_codec(codec),
+            EncoderSwitch {
+                id: "export-hw-decode",
+                label: "Hardware decoding",
+                checked: config.hw_decode,
+                toggle: |config| apply_hw_decode(config, !config.hw_decode),
+            },
+        ),
+    ];
+    let mut options = options;
+    for (_, switch) in switches.into_iter().filter(|(shown, _)| *shown) {
+        let toggle = switch.toggle;
+        options = options.child(
+            m3::SwitchRow::new(switch.id, switch.label, switch.checked)
                 .enabled(enabled)
                 .build(scheme, window, cx)
                 .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-                    if root.update_export_config(|config| apply_pixel_format(config, id)) {
+                    if root.update_export_config(toggle) {
                         cx.notify();
                     }
-                }))
-            })
-            .collect();
-        options = options.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme::ui_rem(4.0))
-                .child(subsection_label("Pixel format", scheme).pb(theme::ui_rem(4.0)))
-                .children(pixel_formats),
+                })),
         );
     }
+    options
+}
 
-    options = options.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap(theme::ui_rem(12.0))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .gap(theme::ui_rem(12.0))
-                    .child(subsection_label("Scaling algorithm", scheme))
-                    .child(
-                        div()
-                            .m3_type(typography::BODY_SMALL)
-                            .text_color(color(scheme.on_surface_variant))
-                            .child(scaling_note(config, view.metadata())),
-                    ),
-            )
-            .child(
-                m3::SegmentedButton::new(
-                    "export-scaling",
-                    "Scaling algorithm",
-                    SCALING_OPTIONS.iter().map(|(_, label)| *label),
-                )
-                .selected(
-                    SCALING_OPTIONS
-                        .iter()
-                        .position(|(id, _)| *id == config.scaling_algorithm),
-                )
-                .enabled(enabled)
-                .on_select(cx.listener(|root, index: &usize, _window, cx| {
-                    if let Some((algorithm, _)) = SCALING_OPTIONS.get(*index)
-                        && root.update_export_config(|config| {
-                            apply_scaling_algorithm(config, algorithm)
-                        })
-                    {
-                        cx.notify();
-                    }
-                }))
-                .build(scheme, window, cx),
-            ),
-    );
-
-    if is_gif {
-        options = options.child(gif_options(view, focuses, window, cx));
-    }
-    options.child(hardware_options(view, window, cx))
+/// A switch only some hardware encoders have.
+struct EncoderSwitch {
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    toggle: fn(&mut ConversionConfig) -> bool,
 }
 
 fn gif_options(
@@ -1995,452 +1501,290 @@ fn gif_options(
     let scheme = &view.scheme;
     let config = &view.config;
     let enabled = !view.disabled;
+    let colors = setting_select(
+        "export-gif-colors",
+        "Colors",
+        GIF_COLOR_OPTIONS
+            .iter()
+            .map(|colors| {
+                (
+                    colors.to_string(),
+                    colors.to_string(),
+                    *colors == config.gif_colors,
+                )
+            })
+            .collect(),
+        enabled,
+        |config, colors| {
+            colors
+                .parse()
+                .is_ok_and(|colors| apply_gif_colors(config, colors))
+        },
+        scheme,
+        window,
+        cx,
+    );
+    let dither = setting_select(
+        "export-gif-dither",
+        "Dithering",
+        GIF_DITHER_OPTIONS
+            .iter()
+            .map(|(id, label)| {
+                (
+                    (*id).to_string(),
+                    (*label).to_string(),
+                    *id == config.gif_dither,
+                )
+            })
+            .collect(),
+        enabled,
+        apply_gif_dither,
+        scheme,
+        window,
+        cx,
+    );
+    let repeats = export_text_field(
+        ExportTextField {
+            id: "export-gif-loop",
+            input_id: "export-gif-loop-input",
+            label: "Repeats",
+            value: config.gif_loop.to_string(),
+            placeholder: "",
+            kind: ScissorsTextInputKind::ExportGifLoop,
+            error: None,
+        },
+        &focuses.gif_loop,
+        view.disabled,
+        scheme,
+        window,
+        cx,
+    );
     div()
         .flex()
         .flex_col()
-        .gap(theme::ui_rem(24.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme::ui_rem(12.0))
-                .child(subsection_label("Palette colors", scheme))
-                .child(
-                    m3::SegmentedButton::new(
-                        "export-gif-colors",
-                        "Palette colors",
-                        GIF_COLOR_OPTIONS.iter().map(ToString::to_string),
-                    )
-                    .selected(
-                        GIF_COLOR_OPTIONS
-                            .iter()
-                            .position(|colors| *colors == config.gif_colors),
-                    )
-                    .enabled(enabled)
-                    .on_select(cx.listener(|root, index: &usize, _window, cx| {
-                        if let Some(colors) = GIF_COLOR_OPTIONS.get(*index)
-                            && root.update_export_config(|config| apply_gif_colors(config, *colors))
-                        {
-                            cx.notify();
-                        }
-                    }))
-                    .build(scheme, window, cx),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(theme::ui_rem(12.0))
-                .child(subsection_label("Dithering", scheme))
-                .child(
-                    m3::SegmentedButton::new(
-                        "export-gif-dither",
-                        "Dithering",
-                        GIF_DITHER_OPTIONS.iter().map(|(_, label)| *label),
-                    )
-                    .selected(
-                        GIF_DITHER_OPTIONS
-                            .iter()
-                            .position(|(id, _)| *id == config.gif_dither),
-                    )
-                    .enabled(enabled)
-                    .on_select(cx.listener(|root, index: &usize, _window, cx| {
-                        if let Some((dither, _)) = GIF_DITHER_OPTIONS.get(*index)
-                            && root.update_export_config(|config| apply_gif_dither(config, dither))
-                        {
-                            cx.notify();
-                        }
-                    }))
-                    .build(scheme, window, cx),
-                ),
-        )
-        .child(export_text_field(
-            ExportTextField {
-                id: "export-gif-loop",
-                input_id: "export-gif-loop-input",
-                label: "Loop count",
-                value: config.gif_loop.to_string(),
-                kind: ScissorsTextInputKind::ExportGifLoop,
-                suffix: None,
-                supporting: Some("0 loops forever"),
-                error: None,
-                container: scheme.surface_container_high,
-            },
-            &focuses.gif_loop,
-            view.disabled,
+        .gap(theme::ui_rem(6.0))
+        .child(control_row([colors, dither, repeats]))
+        .child(m3::caption(
+            "0 repeats keeps the GIF playing forever.",
             scheme,
-            window,
-            cx,
         ))
 }
 
-/// Encoder-specific switches for hardware encoders. Empty for software encoders.
-fn hardware_options(
-    view: &ExportView,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let scheme = &view.scheme;
-    let config = &view.config;
-    let enabled = !view.disabled;
-    let codec = config.video_codec.as_str();
-    let mut rows = div().flex().flex_col().gap(theme::ui_rem(4.0));
-    if is_nvenc_video_codec(codec) {
-        rows = rows
-            .child(switch_row(
-                SwitchRow {
-                    id: "export-nvenc-spatial-aq",
-                    label: "Spatial AQ",
-                    detail: "More detail in complex scenes",
-                    checked: config.nvenc_spatial_aq,
-                    enabled,
-                    toggle: |config| apply_nvenc_spatial_aq(config, !config.nvenc_spatial_aq),
-                },
-                scheme,
-                window,
-                cx,
-            ))
-            .child(switch_row(
-                SwitchRow {
-                    id: "export-nvenc-temporal-aq",
-                    label: "Temporal AQ",
-                    detail: "Steadier quality between frames",
-                    checked: config.nvenc_temporal_aq,
-                    enabled,
-                    toggle: |config| apply_nvenc_temporal_aq(config, !config.nvenc_temporal_aq),
-                },
-                scheme,
-                window,
-                cx,
-            ));
-    }
-    if is_videotoolbox_video_codec(codec) {
-        rows = rows.child(switch_row(
-            SwitchRow {
-                id: "export-videotoolbox-allow-sw",
-                label: "Allow software fallback",
-                detail: "Use the CPU if hardware encoding fails",
-                checked: config.videotoolbox_allow_sw,
-                enabled,
-                toggle: |config| apply_videotoolbox_allow_sw(config, !config.videotoolbox_allow_sw),
-            },
-            scheme,
-            window,
-            cx,
-        ));
-    }
-    if is_hardware_video_codec(codec) {
-        rows = rows.child(switch_row(
-            SwitchRow {
-                id: "export-hw-decode",
-                label: "Hardware decoding",
-                detail: "Decode the source on the GPU too",
-                checked: config.hw_decode,
-                enabled,
-                toggle: |config| apply_hw_decode(config, !config.hw_decode),
-            },
-            scheme,
-            window,
-            cx,
-        ));
-    }
-    rows
-}
-
-#[derive(Clone, Copy)]
-struct SwitchRow {
-    id: &'static str,
-    label: &'static str,
-    detail: &'static str,
-    checked: bool,
-    enabled: bool,
-    toggle: fn(&mut ConversionConfig) -> bool,
-}
-
-fn switch_row(
-    row: SwitchRow,
-    scheme: &ColorScheme,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let toggle = row.toggle;
-    div()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(16.0))
-        .min_h(theme::ui_rem(56.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .m3_type(typography::BODY_LARGE)
-                        .text_color(color(scheme.on_surface))
-                        .child(row.label),
-                )
-                .child(
-                    div()
-                        .m3_type(typography::BODY_SMALL)
-                        .text_color(color(scheme.on_surface_variant))
-                        .child(row.detail),
-                ),
-        )
-        .child(
-            m3::Switch::new(row.id, row.label, row.checked)
-                .enabled(row.enabled)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
-                    if root.update_export_config(toggle) {
-                        cx.notify();
-                    }
-                })),
-        )
-}
-
-fn export_side_panel(
+/// What the file will be, its name and its folder.
+#[expect(
+    clippy::too_many_lines,
+    reason = "The column shows the picture, the facts, the name and the folder."
+)]
+fn summary_column(
     view: &ExportView,
     focuses: &ExportInputFocuses,
-    preset_edited: bool,
+    still: gpui::Div,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
     let scheme = &view.scheme;
-    let config = &view.config;
-    let dimensions = if view.kind == SourceKind::Audio {
-        None
-    } else {
-        output_dimensions(config, view.metadata())
-    };
+    let rows = summary_rows(view).into_iter().map(|(label, value)| {
+        let last = label == "File size";
+        div()
+            .flex()
+            .justify_between()
+            .gap(theme::ui_rem(12.0))
+            .m3_type(typography::BODY_SMALL)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(color(scheme.on_surface_variant))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_right()
+                    .font_features(crate::assets::scissors_tabular_number_font_features())
+                    .when(last, |value| value.m3_type(typography::TITLE_SMALL))
+                    .child(value),
+            )
+    });
     div()
         .id("export-dialog-summary")
-        .w(theme::ui_rem(SIDE_PANEL_WIDTH))
+        .w(theme::ui_rem(SUMMARY_WIDTH))
         .flex_none()
         .overflow_y_scroll()
         .flex()
         .flex_col()
         .gap(theme::ui_rem(16.0))
-        .p(theme::ui_rem(SIDE_PANEL_PADDING))
-        .bg(color(scheme.surface_container))
-        .text_color(color(scheme.on_surface))
-        .child(preview_frame(view.kind, dimensions, scheme))
-        .child(export_text_field(
-            ExportTextField {
-                id: "export-name",
-                input_id: "export-name-input",
-                label: "File name",
-                value: view.output_name.clone(),
-                kind: ScissorsTextInputKind::ExportOutputName,
-                suffix: Some(format!(".{}", config.container)),
-                supporting: None,
-                error: view.name_error().map(str::to_string),
-                container: scheme.surface_container,
-            },
-            &focuses.name,
-            view.disabled,
-            scheme,
-            window,
-            cx,
-        ))
+        .child(still)
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_col()
+                .gap(theme::ui_rem(6.0))
+                .children(rows),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(theme::ui_rem(6.0))
+                .child(export_text_field(
+                    ExportTextField {
+                        id: "export-name",
+                        input_id: "export-name-input",
+                        label: "File name",
+                        value: view.output_name.clone(),
+                        placeholder: "",
+                        kind: ScissorsTextInputKind::ExportOutputName,
+                        error: view.name_error().map(str::to_string),
+                    },
+                    &focuses.name,
+                    view.disabled,
+                    scheme,
+                    window,
+                    cx,
+                ))
                 .children(
-                    summary_rows(view, dimensions)
-                        .into_iter()
-                        .map(|(key, value)| {
-                            div()
-                                .min_h(theme::ui_rem(SUMMARY_ROW_HEIGHT))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(theme::ui_rem(12.0))
-                                .m3_type(typography::BODY_MEDIUM)
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(color(scheme.on_surface_variant))
-                                        .child(key),
-                                )
-                                .child(div().min_w_0().text_right().child(value))
-                        }),
+                    view.name_error()
+                        .is_none()
+                        .then(|| m3::caption(format!("Saved as {}", view.file_name()), scheme)),
                 ),
         )
-        .child(div().flex_1())
         .child(
-            m3::Button::new(
-                "export-revert-preset",
-                "Revert to preset",
-                m3::ButtonVariant::Text,
-            )
-            .icon(Symbol::RestartAlt)
-            .enabled(!view.disabled && preset_edited)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                if root.revert_export_preset() {
-                    cx.notify();
-                }
-            })),
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap(theme::ui_rem(6.0))
+                .child(m3::section_heading("Folder", scheme))
+                .child(
+                    m3::m3_surface(scheme.surface_container, shape::CORNER_SMALL)
+                        .flex()
+                        .items_center()
+                        .gap(theme::ui_rem(8.0))
+                        .h(theme::ui_rem(40.0))
+                        .pl(theme::ui_rem(12.0))
+                        .child(
+                            div().flex_1().min_w_0().truncate().child(
+                                view.directory
+                                    .clone()
+                                    .unwrap_or_else(|| "No folder chosen".to_string()),
+                            ),
+                        )
+                        .child(
+                            m3::Button::new(
+                                "export-choose-folder",
+                                "Choose",
+                                m3::ButtonVariant::Tonal,
+                            )
+                            .build(scheme, window, cx)
+                            .on_click(cx.listener(
+                                |_, _: &ClickEvent, window, cx| {
+                                    ScissorsRoot::prompt_export_folder(window, cx);
+                                },
+                            )),
+                        ),
+                ),
         )
 }
 
-/// A placeholder frame drawn at the output aspect ratio, labelled with the output size.
-fn preview_frame(
-    kind: SourceKind,
-    dimensions: Option<(u32, u32)>,
-    scheme: &ColorScheme,
-) -> gpui::Div {
-    let inner_width = SIDE_PANEL_PADDING.mul_add(-2.0, SIDE_PANEL_WIDTH);
-    let (width, height) = dimensions.map_or((16.0, 9.0), |(width, height)| {
-        (f64::from(width), f64::from(height))
-    });
-    let aspect = crate::numeric::f64_to_f32(height / width);
-    let frame_height = (inner_width * aspect).min(PREVIEW_MAX_HEIGHT);
-    let frame_width = frame_height / aspect;
-    div().flex().justify_center().child(
-        m3::m3_surface(scheme.surface_container_highest, shape::CORNER_MEDIUM)
-            .w(theme::ui_rem(frame_width))
-            .h(theme::ui_rem(frame_height))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(theme::ui_rem(4.0))
-            .text_color(color(scheme.on_surface_variant))
-            .child(m3::m3_icon(
-                match kind {
-                    SourceKind::Audio => Symbol::MusicNote,
-                    SourceKind::Image => Symbol::Image,
-                    SourceKind::Video => Symbol::Movie,
-                },
-                false,
-                32.0,
-                color(scheme.on_surface_variant),
-            ))
-            .when_some(dimensions, |this, dimensions| {
-                this.child(
-                    div()
-                        .m3_type(typography::LABEL_MEDIUM)
-                        .child(format_dimensions(Some(dimensions))),
-                )
-            }),
-    )
-}
-
-fn summary_rows(view: &ExportView, dimensions: Option<(u32, u32)>) -> Vec<(&'static str, String)> {
+fn summary_rows(view: &ExportView) -> Vec<(&'static str, String)> {
     let config = &view.config;
-    let mut rows = vec![("Format", config.container.to_uppercase())];
-    if view.kind == SourceKind::Video {
+    let mut rows = Vec::new();
+    if view.kind != SourceKind::Image {
+        rows.push(("Length", format_timecode(view.duration, view.timecode_rate)));
+    }
+    if view.has_picture() || view.kind == SourceKind::Image {
         rows.push((
-            "Video",
-            if view.video_controls {
-                if config.pixel_format == "auto" || is_gif_container(&config.container) {
-                    view.encoder_label().to_string()
-                } else {
-                    format!(
-                        "{} · {}",
-                        view.encoder_label(),
-                        pixel_format_text(&config.pixel_format).0
-                    )
-                }
+            "Size",
+            if custom_dimensions_error(config).is_some() {
+                "Not set".to_string()
             } else {
-                "Copied from source".to_string()
+                output_dimensions(config, view.metadata()).map_or_else(
+                    || "Unknown".to_string(),
+                    |(width, height)| format!("{width} × {height}"),
+                )
             },
         ));
     }
-    if view.kind != SourceKind::Audio {
-        rows.push(("Size", format_dimensions(dimensions)));
-    }
-    if view.kind == SourceKind::Video {
+    if view.has_picture() {
         rows.push((
             "Frame rate",
             output_fps(config, view.metadata()).map_or_else(
-                || "Source".to_string(),
-                |fps| format!("{} fps", format_rate(fps)),
+                || "As source".to_string(),
+                |fps| {
+                    let source = if config.fps == "original" {
+                        ", as source"
+                    } else {
+                        ""
+                    };
+                    format!("{} fps{source}", format_rate(fps))
+                },
             ),
         ));
+        rows.push(("Picture", encoder_name(&config.video_codec)));
     }
     if view.kind != SourceKind::Image {
-        rows.push(("Audio", audio_summary(config, view.metadata())));
-    }
-    if let Some(size) = view.size_estimate() {
-        rows.push(("Est. file size", format!("≈ {size}")));
+        rows.push(("Sound", sound_summary(config, view.metadata())));
+        rows.push(("File size", view.size_text()));
     }
     rows
 }
 
-fn export_footer(
-    view: &ExportView,
-    last_focus: &FocusHandle,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let scheme = &view.scheme;
-    let note = if view.has_output_directory {
-        let mut parts = Vec::new();
-        if let Some(size) = view.size_estimate() {
-            parts.push(format!("About {size}"));
-        }
-        let note = parts.join(" · ");
-        let mut chars = note.chars();
-        chars.next().map_or_else(String::new, |first| {
-            first.to_uppercase().chain(chars).collect()
-        })
-    } else {
-        "Choose an output folder to export to.".to_string()
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(8.0))
-        .px(theme::ui_rem(24.0))
-        .py(theme::ui_rem(16.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .m3_type(typography::BODY_MEDIUM)
-                .text_color(color(scheme.on_surface_variant))
-                .child(note),
-        )
-        .when(!view.has_output_directory, |this| {
-            this.child(
-                m3::Button::new(
-                    "export-choose-folder",
-                    "Choose folder",
-                    m3::ButtonVariant::Text,
-                )
-                .icon(Symbol::FolderOpen)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
-                    ScissorsRoot::prompt_default_output_folder(window, cx);
-                })),
-            )
-        })
-        .child(
-            m3::Button::new("export-cancel-dialog", "Cancel", m3::ButtonVariant::Text)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                    if root.close_export_dialog() {
-                        cx.notify();
-                    }
-                })),
-        )
-        .child(
-            m3::Button::new("export-start", "Export", m3::ButtonVariant::Filled)
-                .icon(Symbol::FileExport)
-                .enabled(view.export_enabled())
-                .focus(last_focus)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                    root.start_export(cx);
-                    cx.notify();
-                })),
-        )
+    #[test]
+    fn folders_show_their_last_two_parts() {
+        let label = |path: &str| folder_label(std::path::Path::new(path));
+        assert_eq!(
+            label("/home/me/Movies/Scissors exports"),
+            "Movies/Scissors exports"
+        );
+        assert_eq!(label("/tmp"), "tmp");
+        assert_eq!(label("/"), "/");
+    }
+
+    #[test]
+    fn a_folder_picked_for_one_export_leaves_the_default_alone() {
+        let mut root = ScissorsRoot::new();
+        root.apply_project_timeline_fixture();
+        root.default_output_directory = Some(PathBuf::from("/tmp/default"));
+        root.open_export_dialog();
+        root.export_ui.directory = Some(PathBuf::from("/tmp/once"));
+        assert_eq!(root.export_directory(), Some(&PathBuf::from("/tmp/once")));
+
+        root.close_export_dialog();
+        root.open_export_dialog();
+        assert_eq!(
+            root.export_directory(),
+            Some(&PathBuf::from("/tmp/default"))
+        );
+    }
+
+    #[test]
+    fn a_project_exports_sound_while_an_unmuted_clip_has_some() {
+        let mut root = ScissorsRoot::new();
+        root.apply_project_timeline_fixture();
+        let scheme = *crate::material::scheme(crate::appearance::ColorTheme::Dark);
+        let sounds = |root: &ScissorsRoot| {
+            let view = root.export_view(&scheme);
+            exports_audio(&view.config, view.metadata())
+        };
+        assert!(sounds(&root));
+        for track in 0..root.project.tracks.len() {
+            root.project.tracks[track].muted = true;
+        }
+        assert!(!sounds(&root));
+    }
+
+    #[test]
+    fn the_quality_slider_runs_from_small_to_good() {
+        let mut config = ConversionConfig::default();
+        apply_quality_position(&mut config, QualityTarget::Crf, 33);
+        assert_eq!(config.crf, 18);
+        apply_quality_position(&mut config, QualityTarget::Crf, 51);
+        assert_eq!(config.crf, 0);
+    }
 }

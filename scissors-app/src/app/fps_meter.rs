@@ -1,6 +1,6 @@
-use super::{ScissorsRoot, ToggleFpsMeter, primitives::color};
-use crate::theme;
-use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div, px};
+use super::{ScissorsRoot, ToggleFpsMeter, m3};
+use crate::{material::ColorScheme, theme};
+use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Styled, Window, div};
 use std::time::{Duration, Instant};
 
 const SAMPLE_DURATION: Duration = Duration::from_millis(500);
@@ -50,12 +50,12 @@ impl FpsMeter {
         *self = Self::default();
     }
 
-    pub(super) fn overlay(&self, palette: &'static theme::ThemePalette) -> impl IntoElement {
+    pub(super) fn overlay(&self, scheme: &ColorScheme) -> impl IntoElement {
         let text = self.reading.map_or_else(
-            || "FPS sampling...".to_string(),
+            || "Measuring interface speed".to_string(),
             |reading| {
                 format!(
-                    "{:.0} FPS  |  {:.1} ms avg  |  {:.1} ms max",
+                    "Interface {:.0} fps, average {:.1} ms, slowest {:.1} ms",
                     reading.fps, reading.average_ms, reading.slowest_ms
                 )
             },
@@ -63,23 +63,15 @@ impl FpsMeter {
         div()
             .id("fps-meter")
             .absolute()
-            .bottom(px(8.0))
-            .left(px(8.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(theme::RADIUS_SM))
-            .border_1()
-            .border_color(color(palette.fill_selected))
-            .bg(color(palette.canvas))
-            .text_color(color(palette.text_primary))
-            .text_size(px(12.0))
+            .bottom(theme::ui_rem(10.0))
+            .left_0()
+            .right_0()
             .flex()
-            .flex_col()
-            .child(text)
+            .justify_center()
             .child(
-                div()
-                    .text_color(color(palette.text_muted))
-                    .child("UI redraws · F12 to hide"),
+                m3::media_tag(text, scheme)
+                    .px(theme::ui_rem(10.0))
+                    .py(theme::ui_rem(4.0)),
             )
     }
 }

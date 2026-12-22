@@ -1,10 +1,11 @@
-use super::super::primitives::card_surface_shadows;
+use super::super::m3;
 use super::{
-    Context, Duration, FluentBuilder, INTERACTION_MOTION_DURATION, InteractiveElement, IntoElement,
-    ParentElement, ScissorsRoot, StatefulInteractiveElement, Styled, TooltipUiState, Window, color,
+    Context, Duration, FluentBuilder, INTERACTION_MOTION_DURATION, InteractiveElement,
+    ParentElement, ScissorsRoot, StatefulInteractiveElement, Styled, TooltipUiState, Window,
     deferred, div, ease_in_out, motion_target, set_motion_target, theme,
 };
-use gpui::{Entity, FocusHandle, Subscription};
+use crate::material::{ColorScheme, Symbol, shape, state as state_tokens};
+use gpui::{Entity, FocusHandle, SharedString, Subscription};
 use std::time::Instant;
 
 const TOOLTIP_HOVER_DELAY: Duration = Duration::from_millis(500);
@@ -13,17 +14,12 @@ const TOOLTIP_OFFSET: f32 = 6.0;
 const TOOLTIP_ENTER_DISTANCE: f32 = 4.0;
 const TOOLTIP_DEFERRED_PRIORITY: usize = 20;
 
-#[derive(Clone, Copy)]
-pub(in crate::app) enum TooltipPlacement {
-    Above,
-    Right,
-}
-
 pub(in crate::app) struct ScissorsTooltip {
     pub(in crate::app) id: String,
-    pub(in crate::app) label: String,
+    pub(in crate::app) label: SharedString,
+    /// The key that does the same thing, shown after the label.
+    pub(in crate::app) shortcut: Option<SharedString>,
     pub(in crate::app) hovered: bool,
-    pub(in crate::app) placement: TooltipPlacement,
     pub(in crate::app) anchor_size: f32,
 }
 
@@ -57,7 +53,7 @@ impl ScissorsTooltip {
         button: gpui::Stateful<gpui::Div>,
         focus: Option<&FocusHandle>,
         enabled: bool,
-        palette: &'static theme::ThemePalette,
+        scheme: &ColorScheme,
         window: &mut Window,
         cx: &mut Context<ScissorsRoot>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -75,7 +71,7 @@ impl ScissorsTooltip {
             };
         let focus = state.focus.clone().tab_stop(enabled);
         let button = button.track_focus(&focus).tab_stop(enabled);
-        self.render(button, visible, Some(focus_state), palette, window, cx)
+        self.render(button, visible, Some(focus_state), scheme, window, cx)
     }
 
     fn render(
@@ -83,7 +79,7 @@ impl ScissorsTooltip {
         anchor: gpui::Stateful<gpui::Div>,
         visible: bool,
         focus_state: Option<Entity<TooltipFocusState>>,
-        palette: &'static theme::ThemePalette,
+        scheme: &ColorScheme,
         window: &mut Window,
         cx: &mut Context<ScissorsRoot>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -139,58 +135,133 @@ impl ScissorsTooltip {
                     .debug_selector(|| format!("tooltip-{}", self.id))
                     .absolute()
                     .flex()
-                    .map(|this| match self.placement {
-                        TooltipPlacement::Above => this
-                            .bottom(theme::ui_rem(offset))
-                            .left_0()
-                            .right_0()
-                            .justify_center(),
-                        TooltipPlacement::Right => this
-                            .left(theme::ui_rem(offset))
-                            .top_0()
-                            .h_full()
-                            .items_center(),
-                    })
+                    .bottom(theme::ui_rem(offset))
+                    .left_0()
+                    .right_0()
+                    .justify_center()
                     .child(
-                        div()
+                        m3::tooltip_bubble(self.label, self.shortcut, scheme)
                             .debug_selector(|| "scissors-tooltip-bubble".to_string())
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .rounded(theme::ui_rem(theme::RADIUS_SM))
-                            .bg(color(palette.text_primary))
-                            .px_2()
-                            .py(theme::ui_rem(2.0))
-                            .text_size(theme::ui_rem(theme::TEXT_UI_BASE_SIZE))
-                            .font_weight(theme::TEXT_WEIGHT_MEDIUM)
-                            .text_color(color(palette.canvas))
-                            .opacity(progress)
-                            .shadow(card_surface_shadows(palette))
-                            .child(theme::ui_text_owned(self.label)),
+                            .opacity(progress),
                     );
                 this.child(deferred(bubble).with_priority(TOOLTIP_DEFERRED_PRIORITY))
             })
     }
 }
 
-pub(in crate::app) fn scissors_tooltip(
-    id: impl Into<String>,
-    label: impl Into<String>,
-    is_visible: bool,
-    child: impl IntoElement,
-    palette: &'static theme::ThemePalette,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let id = id.into();
-    let anchor = div().id(format!("tooltip-{id}-anchor")).child(child);
-    ScissorsTooltip {
-        id,
-        label: label.into(),
-        hovered: is_visible,
-        placement: TooltipPlacement::Above,
-        anchor_size: super::super::SETTINGS_TAB_BUTTON_SIZE,
+/// An icon button that names itself, and its shortcut, on hover and keyboard focus.
+pub(in crate::app) struct TooltipButton<'a> {
+    id: String,
+    symbol: Symbol,
+    label: SharedString,
+    accessible_label: Option<SharedString>,
+    shortcut: Option<SharedString>,
+    variant: m3::IconButtonVariant,
+    size: m3::IconButtonSize,
+    toggle: Option<bool>,
+    enabled: bool,
+    visible_id: Option<&'a str>,
+}
+
+impl<'a> TooltipButton<'a> {
+    /// `visible_id` is the root's `tooltip_ui.visible_id`.
+    pub(in crate::app) fn new(
+        id: impl Into<String>,
+        symbol: Symbol,
+        label: impl Into<SharedString>,
+        visible_id: Option<&'a str>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            symbol,
+            label: label.into(),
+            accessible_label: None,
+            shortcut: None,
+            variant: m3::IconButtonVariant::Tonal,
+            size: m3::IconButtonSize::Small,
+            toggle: None,
+            enabled: true,
+            visible_id,
+        }
     }
-    .render(anchor, is_visible, None, palette, window, cx)
+
+    pub(in crate::app) fn shortcut(mut self, shortcut: &'static str) -> Self {
+        self.shortcut = Some(shortcut.into());
+        self
+    }
+
+    /// What assistive tech announces, when the tooltip alone doesn't say what it acts on.
+    pub(in crate::app) fn accessible_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.accessible_label = Some(label.into());
+        self
+    }
+
+    pub(in crate::app) const fn variant(mut self, variant: m3::IconButtonVariant) -> Self {
+        self.variant = variant;
+        self
+    }
+
+    pub(in crate::app) const fn size(mut self, size: m3::IconButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    /// Makes it a toggle button, which takes the accent while on.
+    pub(in crate::app) const fn toggle(mut self, on: bool) -> Self {
+        self.toggle = Some(on);
+        self
+    }
+
+    pub(in crate::app) const fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    pub(in crate::app) fn build(
+        self,
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<ScissorsRoot>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let visual = m3::IconButton::new(
+            format!("{}-visual", self.id),
+            self.symbol,
+            self.label.clone(),
+        )
+        .variant(self.variant)
+        .size(self.size)
+        .enabled(self.enabled);
+        let visual = match self.toggle {
+            Some(on) => visual.toggle(on),
+            None => visual,
+        };
+        let ring = scheme.secondary;
+        // The wrapper owns focus and hover: the button inside already tracks hover for its fill.
+        let button = div()
+            .id(self.id.clone())
+            .role(gpui::Role::Button)
+            .aria_label(self.accessible_label.unwrap_or_else(|| self.label.clone()))
+            .aria_disabled(!self.enabled)
+            .when_some(self.toggle, |this, on| {
+                this.aria_toggled(gpui::Toggled::from(on))
+            })
+            .flex_none()
+            .rounded(theme::ui_rem(shape::CORNER_SMALL))
+            .focus_visible(move |style| {
+                style
+                    .ring_width(gpui::px(state_tokens::FOCUS_INDICATOR_THICKNESS))
+                    .ring_color(super::color(ring))
+            })
+            .child(visual.build(scheme, window, cx).tab_stop(false));
+        ScissorsTooltip {
+            hovered: self.visible_id == Some(self.id.as_str()),
+            id: self.id,
+            label: self.label,
+            shortcut: self.shortcut,
+            anchor_size: self.size.height(),
+        }
+        .for_control(button, None, self.enabled, scheme, window, cx)
+    }
 }
 
 impl ScissorsRoot {

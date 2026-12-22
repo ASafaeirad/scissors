@@ -216,7 +216,7 @@ fn build_overlay_filter_complex_with_filters(
     let base_chain = labeled_filter_chain(filters, "base");
     let x = overlay.x.clamp(0.0, 1.0);
     let y = overlay.y.clamp(0.0, 1.0);
-    let width = overlay.width.clamp(0.03, 0.8);
+    let width = overlay.width.clamp(0.03, 1.0);
     let opacity = overlay.opacity.clamp(0.0, 1.0);
 
     format!(

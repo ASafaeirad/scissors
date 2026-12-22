@@ -1,4 +1,8 @@
-//! Material 3 type scale: 15 roles (display, headline, title, body, label × large, medium, small).
+//! Solid type, exposed as the Material 3 type scale: 15 roles (display, headline, title, body,
+//! label × large, medium, small) plus the two one-off titles of the editor.
+//!
+//! Solid has few sizes: 14px for controls and body text, 13px for captions and section headings,
+//! 12px for tags and the ruler, 16px and 22px for titles. Line height is 1.35 throughout.
 //!
 //! Sizes are logical pixels at 100% UI scale. Convert them with [`crate::theme::ui_rem`] so they
 //! follow the user's scale preset.
@@ -6,7 +10,7 @@
 use gpui::FontWeight;
 
 /// Brand and plain typeface family (`--md-ref-typeface-brand` / `--md-ref-typeface-plain`).
-pub const TYPEFACE: &str = "Roboto";
+pub const TYPEFACE: &str = "Inter";
 /// Monospaced face for console output, such as encoder logs.
 pub const MONO_TYPEFACE: &str = "Roboto Mono";
 
@@ -31,37 +35,54 @@ const fn style(size: f32, line_height: f32, tracking: f32, weight: FontWeight) -
 
 const REGULAR: FontWeight = FontWeight::NORMAL;
 const MEDIUM: FontWeight = FontWeight::MEDIUM;
+const SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
+const BOLD: FontWeight = FontWeight::BOLD;
 
-pub const DISPLAY_LARGE: TypeStyle = style(57.0, 64.0, -0.25, REGULAR);
-pub const DISPLAY_MEDIUM: TypeStyle = style(45.0, 52.0, 0.0, REGULAR);
-pub const DISPLAY_SMALL: TypeStyle = style(36.0, 44.0, 0.0, REGULAR);
-pub const HEADLINE_LARGE: TypeStyle = style(32.0, 40.0, 0.0, REGULAR);
-pub const HEADLINE_MEDIUM: TypeStyle = style(28.0, 36.0, 0.0, REGULAR);
-pub const HEADLINE_SMALL: TypeStyle = style(24.0, 32.0, 0.0, REGULAR);
-pub const TITLE_LARGE: TypeStyle = style(22.0, 28.0, 0.0, REGULAR);
-pub const TITLE_MEDIUM: TypeStyle = style(16.0, 24.0, 0.15, MEDIUM);
-pub const TITLE_SMALL: TypeStyle = style(14.0, 20.0, 0.1, MEDIUM);
-pub const BODY_LARGE: TypeStyle = style(16.0, 24.0, 0.5, REGULAR);
-pub const BODY_MEDIUM: TypeStyle = style(14.0, 20.0, 0.25, REGULAR);
-pub const BODY_SMALL: TypeStyle = style(12.0, 16.0, 0.4, REGULAR);
-pub const LABEL_LARGE: TypeStyle = style(14.0, 20.0, 0.1, MEDIUM);
-pub const LABEL_MEDIUM: TypeStyle = style(12.0, 16.0, 0.5, MEDIUM);
-pub const LABEL_SMALL: TypeStyle = style(11.0, 16.0, 0.5, MEDIUM);
+/// Scan progress percentage.
+pub const DISPLAY_LARGE: TypeStyle = style(64.0, 68.0, 0.0, BOLD);
+/// Export progress percentage.
+pub const DISPLAY_MEDIUM: TypeStyle = style(44.0, 48.0, 0.0, BOLD);
+pub const DISPLAY_SMALL: TypeStyle = style(36.0, 42.0, 0.0, BOLD);
+pub const HEADLINE_LARGE: TypeStyle = style(32.0, 40.0, 0.0, BOLD);
+pub const HEADLINE_MEDIUM: TypeStyle = style(28.0, 36.0, 0.0, BOLD);
+pub const HEADLINE_SMALL: TypeStyle = style(22.0, 30.0, 0.0, BOLD);
+/// Dialog and sheet titles.
+pub const TITLE_LARGE: TypeStyle = style(22.0, 30.0, 0.0, BOLD);
+/// Panel titles.
+pub const TITLE_MEDIUM: TypeStyle = style(16.0, 22.0, 0.0, SEMIBOLD);
+/// Control values and names that need weight.
+pub const TITLE_SMALL: TypeStyle = style(14.0, 19.0, 0.0, SEMIBOLD);
+pub const BODY_LARGE: TypeStyle = style(16.0, 22.0, 0.0, REGULAR);
+pub const BODY_MEDIUM: TypeStyle = style(14.0, 19.0, 0.0, REGULAR);
+/// Captions and helper text.
+pub const BODY_SMALL: TypeStyle = style(13.0, 18.0, 0.0, REGULAR);
+/// Buttons and other control labels.
+pub const LABEL_LARGE: TypeStyle = style(14.0, 19.0, 0.0, MEDIUM);
+/// Section headings.
+pub const LABEL_MEDIUM: TypeStyle = style(13.0, 18.0, 0.0, SEMIBOLD);
+/// Tags over footage, tooltips and the ruler.
+pub const LABEL_SMALL: TypeStyle = style(12.0, 16.0, 0.0, MEDIUM);
+
+/// The project name in the header.
+pub const PROJECT_TITLE: TypeStyle = style(17.0, 23.0, 0.0, SEMIBOLD);
+/// The playhead position under the preview.
+pub const TIMECODE: TypeStyle = style(18.0, 24.0, 0.0, SEMIBOLD);
+/// A word in the speech transcript.
+pub const TRANSCRIPT: TypeStyle = style(20.0, 27.0, 0.0, REGULAR);
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn labels_and_small_titles_use_medium_weight() {
-        for role in [
-            TITLE_MEDIUM,
-            TITLE_SMALL,
-            LABEL_LARGE,
-            LABEL_MEDIUM,
-            LABEL_SMALL,
+    fn titles_outweigh_controls_and_controls_outweigh_body_text() {
+        for (heavier, lighter) in [
+            (TITLE_LARGE, TITLE_MEDIUM),
+            (TITLE_MEDIUM, LABEL_LARGE),
+            (TITLE_SMALL, LABEL_LARGE),
+            (LABEL_LARGE, BODY_MEDIUM),
         ] {
-            assert_eq!(role.weight, FontWeight::MEDIUM);
+            assert!(heavier.weight > lighter.weight, "{heavier:?} {lighter:?}");
         }
     }
 
@@ -83,6 +104,9 @@ mod tests {
             LABEL_LARGE,
             LABEL_MEDIUM,
             LABEL_SMALL,
+            PROJECT_TITLE,
+            TIMECODE,
+            TRANSCRIPT,
         ] {
             assert!(role.line_height > role.size, "{role:?}");
         }

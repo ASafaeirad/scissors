@@ -1,6 +1,6 @@
 use super::*;
 use crate::{VisualFixture, app::ScissorsRoot};
-use gpui::{AppContext, Modifiers, TestAppContext, VisualTestContext, point, px};
+use gpui::{AppContext, IntoElement, Modifiers, TestAppContext, VisualTestContext, point, px};
 
 struct TooltipTestView {
     root: Entity<ScissorsRoot>,
@@ -16,50 +16,25 @@ impl gpui::Render for TooltipTestView {
                 crate::appearance::BASE_REM_PX * root.appearance.ui_scale.factor()
             ));
             let enabled = !root.is_processing;
-            let palette = crate::theme::palette(crate::appearance::ColorTheme::Dark);
+            let scheme = crate::material::scheme(crate::appearance::ColorTheme::Dark);
             let mut controls = div().flex().flex_col().gap_8().p_8();
-            for (id, label, placement) in [
-                (
-                    "preview-tool-rotate",
-                    "Rotate preview",
-                    TooltipPlacement::Right,
-                ),
-                (
-                    "preview-tool-flip-horizontal",
-                    "Flip horizontally",
-                    TooltipPlacement::Right,
-                ),
-                (
-                    "preview-tool-flip-vertical",
-                    "Flip vertically",
-                    TooltipPlacement::Right,
-                ),
-                ("preview-tool-crop", "Crop", TooltipPlacement::Right),
-                (
-                    "preview-tool-overlay",
-                    "Overlay image",
-                    TooltipPlacement::Right,
-                ),
-                ("preview-zoom-out", "Zoom out", TooltipPlacement::Above),
-                ("preview-zoom-in", "Zoom in", TooltipPlacement::Above),
-                (
-                    "preview-playback-toggle",
-                    "Play preview",
-                    TooltipPlacement::Above,
-                ),
+            for (id, label) in [
+                ("preview-tool-rotate", "Rotate preview"),
+                ("preview-tool-flip-horizontal", "Flip horizontally"),
+                ("preview-tool-flip-vertical", "Flip vertically"),
+                ("preview-tool-crop", "Crop"),
+                ("preview-tool-overlay", "Overlay image"),
+                ("preview-zoom-fit", "Fit the preview"),
+                ("preview-playback-toggle", "Play preview"),
             ] {
-                let button = crate::app::preview_panel::preview_tool_button(
+                let button = TooltipButton::new(
                     id,
-                    crate::assets::ICON_PLUS,
+                    crate::material::Symbol::Add,
                     label,
-                    false,
-                    enabled,
-                    root.tooltip_ui.visible_id.as_deref(),
-                    placement,
-                    palette,
-                    window,
-                    cx,
+                    root.tooltip_ui.visible_id.clone().as_deref(),
                 )
+                .enabled(enabled)
+                .build(scheme, window, cx)
                 .on_click(cx.listener(move |root, _: &gpui::ClickEvent, _, cx| {
                     if id == "preview-tool-flip-horizontal" {
                         root.toggle_selected_flip(crate::app::FlipAxis::Horizontal);
@@ -187,8 +162,7 @@ fn tooltip_zoom_and_playback_are_centered_over_their_controls() {
         });
         draw(cx);
         for (id, tooltip_id) in [
-            ("preview-zoom-out", "tooltip-preview-zoom-out"),
-            ("preview-zoom-in", "tooltip-preview-zoom-in"),
+            ("preview-zoom-fit", "tooltip-preview-zoom-fit"),
             ("preview-playback-toggle", "tooltip-preview-playback-toggle"),
         ] {
             tab_to(cx, tooltip_id);
@@ -219,7 +193,7 @@ fn tooltip_switching_from_hover_to_keyboard_does_not_leave_two_bubbles() {
     tab_to(cx, "tooltip-preview-tool-flip-horizontal");
     let button = cx.debug_bounds("preview-tool-flip-horizontal").unwrap();
     let tooltip = cx.debug_bounds("scissors-tooltip-bubble").unwrap();
-    assert!((button.center().y - tooltip.center().y).abs() <= px(1.0));
+    assert!((button.center().x - tooltip.center().x).abs() <= px(1.0));
     assert!(cx.debug_bounds("tooltip-preview-tool-rotate").is_none());
     cx.simulate_mouse_move(point(px(600.0), px(50.0)), None, Modifiers::default());
     cx.simulate_click(point(px(600.0), px(50.0)), Modifiers::default());

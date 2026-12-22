@@ -1142,8 +1142,8 @@ mod preview_overlay_state {
             anchor: "ignored".to_string(),
         });
 
-        assert_close(overlay.x, 0.6);
-        assert_close(overlay.y, 0.4);
+        assert_close(overlay.x, 0.5);
+        assert_close(overlay.y, 0.5);
         assert_close(overlay.width, MAX_OVERLAY_WIDTH);
         assert_close(overlay.opacity, 1.0);
         assert_eq!(overlay.anchor, "custom");
@@ -1390,7 +1390,7 @@ mod preview_overlay_state {
             path: "/tmp/logo.png".to_string(),
             x: 0.99,
             y: 0.99,
-            width: 0.79,
+            width: 0.99,
             opacity: 1.0,
             anchor: "custom".to_string(),
         }));
@@ -1400,9 +1400,9 @@ mod preview_overlay_state {
             .nudge_size(OverlaySizeDirection::Increase, Some(1.0), false)
             .unwrap();
 
-        assert_close(overlay.width, 0.8);
-        assert_close(overlay.x, 0.6);
-        assert_close(overlay.y, 0.6);
+        assert_close(overlay.width, 1.0);
+        assert_close(overlay.x, 0.5);
+        assert_close(overlay.y, 0.5);
     }
 
     #[test]

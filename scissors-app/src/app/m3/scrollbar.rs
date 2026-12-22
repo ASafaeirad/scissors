@@ -9,8 +9,8 @@ pub(in crate::app) struct ScrollbarColors {
 
 pub(in crate::app) const fn scrollbar_colors(scheme: &ColorScheme) -> ScrollbarColors {
     ScrollbarColors {
-        track: scheme.surface_container_highest,
-        thumb: scheme.outline,
+        track: scheme.transparent,
+        thumb: scheme.surface_container_highest,
     }
 }
 
@@ -46,8 +46,8 @@ mod tests {
             let scheme = scheme(theme);
             let colors = scrollbar_colors(scheme);
 
-            assert_eq!(colors.track, scheme.surface_container_highest);
-            assert_eq!(colors.thumb, scheme.outline);
+            assert_eq!(colors.track, scheme.transparent);
+            assert_eq!(colors.thumb, scheme.surface_container_highest);
             assert_ne!(colors.track, colors.thumb);
         }
     }

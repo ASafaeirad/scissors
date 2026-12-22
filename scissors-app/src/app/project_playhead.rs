@@ -103,7 +103,7 @@ impl ScissorsRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{PreviewMediaKind, SettingsTab, preview_playback_state};
+    use crate::app::{PreviewMediaKind, preview_playback_state};
 
     #[test]
     fn playback_fills_empty_selection_at_start_and_after_a_gap() {
@@ -164,7 +164,7 @@ mod tests {
             );
             assert_eq!(root.file_queue.selected_file_id(), Some(high.as_str()));
             assert_eq!(root.workspace_ui.tool, 1);
-            assert_eq!(root.settings_ui.active_tab, SettingsTab::VideoFilters);
+            assert_eq!(root.workspace_ui.tool, 1);
         }
         assert!(
             root.update_project_playhead(PlayheadChange::Seek(Some(0)), |playback| playback

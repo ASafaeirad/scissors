@@ -2,28 +2,44 @@ use super::{
     App, ColorScheme, Interaction, InteractiveElement, M3Colors, M3Text, Styled, Symbol, Window,
     apply_accessible, color, div, m3_icon, theme,
 };
-use crate::material::{shape, spacing, state, typography};
+use crate::material::{shape, typography};
 use gpui::{
     ParentElement, Role, SharedString, StatefulInteractiveElement, Toggled, prelude::FluentBuilder,
 };
 
 const fn checkbox_colors(checked: bool, enabled: bool, scheme: &ColorScheme) -> M3Colors {
-    if !enabled {
-        return M3Colors::new(
-            scheme.transparent,
-            state::disabled_content(scheme.on_surface),
-        )
-        .outlined(state::disabled_content(scheme.on_surface));
-    }
-    if checked {
-        M3Colors::new(scheme.primary, scheme.on_primary)
-    } else {
-        M3Colors::new(scheme.transparent, scheme.on_surface_variant)
-            .outlined(scheme.on_surface_variant)
+    match (checked, enabled) {
+        (true, true) => M3Colors::accent(scheme),
+        (true, false) => M3Colors::new(scheme.surface_container_highest, scheme.on_surface_variant),
+        (false, _) => M3Colors::new(scheme.surface_container, scheme.on_surface)
+            .outlined(scheme.surface_container_highest),
     }
 }
 
-/// A labeled M3 checkbox with a 48px touch target.
+/// The 24px box on its own, for rows that are the target themselves.
+pub(in crate::app) fn checkbox_mark(
+    checked: bool,
+    enabled: bool,
+    scheme: &ColorScheme,
+) -> gpui::Div {
+    let colors = checkbox_colors(checked, enabled, scheme);
+    div()
+        .flex_none()
+        .size(theme::ui_rem(24.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::ui_rem(shape::CORNER_SLIM))
+        .bg(color(colors.container))
+        .when_some(colors.outline, |mark, outline| {
+            mark.border(theme::ui_rem(1.0)).border_color(color(outline))
+        })
+        .when(checked, |mark| {
+            mark.child(m3_icon(Symbol::Check, false, 18.0, color(colors.content)))
+        })
+}
+
+/// A labeled checkbox with a 40px target.
 pub(in crate::app) struct Checkbox {
     id: SharedString,
     label: SharedString,
@@ -56,30 +72,19 @@ impl Checkbox {
         window: &mut Window,
         cx: &mut App,
     ) -> gpui::Stateful<gpui::Div> {
-        let colors = checkbox_colors(self.checked, self.enabled, scheme);
         let interaction = Interaction::new(&self.id, window, cx);
-        let mark = div()
-            .flex_none()
-            .size(theme::ui_rem(18.0))
-            .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-            .bg(color(colors.container))
-            .when_some(colors.outline, |mark, outline| {
-                mark.border(theme::ui_rem(2.0)).border_color(color(outline))
-            })
-            .when(self.checked, |mark| {
-                mark.child(m3_icon(Symbol::Check, false, 18.0, color(colors.content)))
-            });
+        let mark = checkbox_mark(self.checked, self.enabled, scheme);
         let row = div()
             .id(self.id)
             .flex()
             .items_center()
-            .min_h(theme::ui_rem(48.0))
-            .gap(theme::ui_rem(spacing::SPACE_3))
+            .min_h(theme::ui_rem(40.0))
+            .gap(theme::ui_rem(10.0))
             .m3_type(typography::BODY_MEDIUM)
             .text_color(color(if self.enabled {
                 scheme.on_surface
             } else {
-                state::disabled_content(scheme.on_surface)
+                scheme.on_surface_variant
             }))
             .when(self.enabled, gpui::Styled::cursor_pointer)
             .child(mark)
@@ -102,13 +107,9 @@ mod tests {
             let checked = checkbox_colors(true, true, scheme);
             assert_eq!(checked.container, scheme.primary);
             assert_eq!(checked.content, scheme.on_primary);
-            assert_eq!(
-                checkbox_colors(false, true, scheme).outline,
-                Some(scheme.on_surface_variant)
-            );
-            assert_eq!(
-                checkbox_colors(true, false, scheme).content,
-                state::disabled_content(scheme.on_surface)
+            assert_ne!(
+                checkbox_colors(true, false, scheme),
+                checkbox_colors(false, false, scheme)
             );
         }
     }

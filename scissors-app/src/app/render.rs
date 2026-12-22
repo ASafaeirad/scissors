@@ -1,9 +1,9 @@
 use super::accessibility::{APP_ROOT_FOCUS_ID, handle_tab_navigation};
 use super::files::FileDropLifecycleProbe;
-use super::preview_panel::{
-    PreviewEditToolbarFocus, PreviewEditToolbarFocuses, PreviewToolFocuses, PreviewViewportFocuses,
-};
+use super::inspector::InspectorFocuses;
 use super::*;
+use crate::material::{ColorScheme, typography};
+use m3::M3Text;
 
 impl Render for ScissorsRoot {
     #[expect(
@@ -25,7 +25,7 @@ impl Render for ScissorsRoot {
             self.appearance.color_theme = super::settings_actions::system_color_theme(window);
         }
         m3::update_color_schemes(self.appearance.accent_color, cx);
-        let palette = theme::palette(self.appearance.color_theme);
+        let scheme = m3::scheme(self.appearance.color_theme, cx);
         self.begin_accessibility_frame();
         let app_root_focus = self.ensure_focus(
             ScissorsFocusKey::Control(APP_ROOT_FOCUS_ID.to_string()),
@@ -39,11 +39,9 @@ impl Render for ScissorsRoot {
         self.reconcile_text_input_focus(window, cx);
 
         self.schedule_clip_settings(window, cx);
-        let state = self.app_state();
         let source_metadata_entry = self.selected_source_metadata_entry();
         let source_metadata = source_metadata_entry.metadata.clone();
         self.normalize_selected_config();
-        self.resolve_selected_settings_tab(source_metadata.as_ref());
         let selected_file_id = self.file_queue.selected_file_id().map(str::to_string);
         let selected_config_snapshot = self.selected_config().cloned().unwrap_or_default();
 
@@ -101,189 +99,134 @@ impl Render for ScissorsRoot {
             preview_viewport_pan_enabled,
             cx,
         );
-        let preview_crop_tool_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-tool-crop".to_string()),
-            crop_tool_enabled,
-            cx,
-        );
-        let preview_overlay_tool_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-tool-overlay".to_string()),
-            overlay_tool_enabled,
-            cx,
-        );
-        let crop_toolbar_active = preview_crop.crop_mode && preview_crop.draft_crop.is_some();
-        let crop_toolbar_panel_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-crop-toolbar".to_string()),
-            false,
-            cx,
-        );
-        let crop_toolbar_first_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-crop-action-free".to_string()),
-            crop_toolbar_active,
-            cx,
-        );
-        let crop_toolbar_last_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-crop-action-apply".to_string()),
-            crop_toolbar_active,
-            cx,
-        );
-        let overlay_toolbar_active =
-            preview_overlay.overlay_mode && preview_overlay.overlay.is_some();
-        let overlay_toolbar_panel_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-overlay-toolbar".to_string()),
-            false,
-            cx,
-        );
-        let overlay_toolbar_first_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-overlay-replace".to_string()),
-            overlay_toolbar_active,
-            cx,
-        );
-        let overlay_toolbar_last_focus = self.ensure_focus(
-            ScissorsFocusKey::Control("preview-overlay-done".to_string()),
-            overlay_toolbar_active,
-            cx,
-        );
-        if !crop_toolbar_active
-            && !overlay_toolbar_active
-            && (crop_toolbar_first_focus.is_focused(window)
-                || crop_toolbar_last_focus.is_focused(window))
-        {
-            if crop_tool_enabled {
-                preview_crop_tool_focus.focus(window, cx);
-            } else {
-                app_root_focus.focus(window, cx);
-            }
-        }
-        if !overlay_toolbar_active
-            && !crop_toolbar_active
-            && (overlay_toolbar_first_focus.is_focused(window)
-                || overlay_toolbar_last_focus.is_focused(window))
-        {
-            if overlay_tool_enabled {
-                preview_overlay_tool_focus.focus(window, cx);
-            } else {
-                app_root_focus.focus(window, cx);
-            }
-        }
+        let crop_active = preview_crop.crop_mode && preview_crop.draft_crop.is_some();
+        let overlay_active = preview_overlay.picking
+            || (preview_overlay.overlay_mode && preview_overlay.overlay.is_some());
+        let seek_enabled = self.preview_timeline_enabled();
+        let mut control = |id: &str, tab_stop: bool| {
+            self.ensure_focus(ScissorsFocusKey::Control(id.to_string()), tab_stop, cx)
+        };
+        let crop_tool_focus = control("preview-tool-crop", crop_tool_enabled);
+        let overlay_tool_focus = control("preview-tool-overlay", overlay_tool_enabled);
+        let crop_panel_focus = control("preview-crop-toolbar", false);
+        let crop_first_focus = control("preview-crop-action-free", crop_active);
+        let overlay_panel_focus = control("preview-overlay-toolbar", false);
+        let overlay_first_focus = control("preview-overlay-replace", overlay_active);
+        let preview_seek_focus = control(hotkeys::PREVIEW_SEEK_FOCUS_ID, seek_enabled);
         if !preview_viewport_pan_enabled && preview_viewport_focus.is_focused(window) {
             app_root_focus.focus(window, cx);
         }
-        if crop_toolbar_active && !crop_toolbar_panel_focus.contains_focused(window, cx) {
-            crop_toolbar_first_focus.focus(window, cx);
+        // Opening an edit replaces the controls that opened it, and ending it brings them back,
+        // so the keyboard follows. Focus elsewhere stays where it is.
+        if crop_active && (app_root_focus.is_focused(window) || crop_tool_focus.is_focused(window))
+        {
+            crop_first_focus.focus(window, cx);
         }
-        if overlay_toolbar_active && !overlay_toolbar_panel_focus.contains_focused(window, cx) {
-            overlay_toolbar_first_focus.focus(window, cx);
+        if overlay_active
+            && (app_root_focus.is_focused(window) || overlay_tool_focus.is_focused(window))
+        {
+            overlay_first_focus.focus(window, cx);
         }
-        let content = div().flex_1().min_h_0();
-        let active_content_view = if state.file_count == 0 && !self.project.enabled {
-            None
-        } else {
-            Some(state.active_view)
-        };
-        let content = match active_content_view {
-            None => content.child(welcome_view(palette, window, cx)),
-            Some(ActiveView::Workspace) => {
-                let preview_seek_focus = self.ensure_focus(
-                    ScissorsFocusKey::Control(hotkeys::PREVIEW_SEEK_FOCUS_ID.to_string()),
-                    self.preview_timeline_enabled(),
-                    cx,
-                );
-                let video_width_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::VideoCustomWidth, cx);
-                let video_height_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::VideoCustomHeight, cx);
-                let metadata_title_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::MetadataTitle, cx);
-                let metadata_artist_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::MetadataArtist, cx);
-                let metadata_album_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::MetadataAlbum, cx);
-                let metadata_genre_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::MetadataGenre, cx);
-                let metadata_date_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::MetadataDate, cx);
-                let metadata_comment_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::MetadataComment, cx);
-                let metadata_service_name_focus =
-                    self.ensure_text_input_focus(ScissorsTextInputKind::MetadataServiceName, cx);
-                let metadata_service_provider_focus = self
-                    .ensure_text_input_focus(ScissorsTextInputKind::MetadataServiceProvider, cx);
-                let settings = SettingsRenderState {
-                    palette,
-                    active_tab: self.settings_ui.active_tab,
-                    tooltip_visible_id: self.tooltip_ui.visible_id.as_deref(),
-                    config: &selected_config_snapshot,
-                    metadata: source_metadata.as_ref(),
-                    metadata_status: source_metadata_entry.status,
-                    metadata_error: source_metadata_entry.error.as_deref(),
-                    settings_disabled: self.file_queue.selected_file_locked(),
-                    video_width_focus: Some(&video_width_focus),
-                    video_height_focus: Some(&video_height_focus),
-                    metadata_focuses: SettingsMetadataInputFocuses {
-                        title: Some(&metadata_title_focus),
-                        artist: Some(&metadata_artist_focus),
-                        album: Some(&metadata_album_focus),
-                        genre: Some(&metadata_genre_focus),
-                        date: Some(&metadata_date_focus),
-                        comment: Some(&metadata_comment_focus),
-                        service_name: Some(&metadata_service_name_focus),
-                        service_provider: Some(&metadata_service_provider_focus),
-                    },
-                    available_filters: &self.available_filters,
-                };
-                content.child(workspace_view(
-                    super::media_assets::MediaAssetsProps {
-                        state: &self.media_assets,
-                        delete_enabled: !self.project.enabled || !self.is_processing,
-                    },
-                    &self.file_queue,
-                    &settings,
-                    PreviewPanelProps {
-                        project: self.project_render_state(cx),
-                        canvas: preview_canvas,
-                        crop: preview_crop,
-                        overlay: preview_overlay,
-                        viewport_focuses: PreviewViewportFocuses {
-                            viewport: &preview_viewport_focus,
-                            tools: PreviewToolFocuses {
-                                crop: &preview_crop_tool_focus,
-                                overlay: &preview_overlay_tool_focus,
-                            },
-                            edit_toolbars: PreviewEditToolbarFocuses {
-                                crop: PreviewEditToolbarFocus {
-                                    panel: &crop_toolbar_panel_focus,
-                                    first: &crop_toolbar_first_focus,
-                                    last: &crop_toolbar_last_focus,
-                                },
-                                overlay: PreviewEditToolbarFocus {
-                                    panel: &overlay_toolbar_panel_focus,
-                                    first: &overlay_toolbar_first_focus,
-                                    last: &overlay_toolbar_last_focus,
-                                },
-                            },
-                        },
-                        seek_focus: &preview_seek_focus,
-                        playback: preview_playback,
-                        playback_rate: self.preview_playback_rate(),
-                        presentation: preview_presentation,
-                        render_image: preview_render_image,
-                        runtime_error: preview_runtime_error,
-                    },
-                    workspace::WorkspaceState {
-                        export_enabled: if self.project.enabled {
-                            !self.project.clips.is_empty()
-                        } else {
-                            self.file_queue.selected_file().is_some()
-                        },
-                        ..self.workspace_ui
-                    },
-                    &self.project_header_props(),
-                    window,
-                    cx,
-                ))
+        for (active, panel, opener, enabled) in [
+            (
+                crop_active,
+                &crop_panel_focus,
+                &crop_tool_focus,
+                crop_tool_enabled,
+            ),
+            (
+                overlay_active,
+                &overlay_panel_focus,
+                &overlay_tool_focus,
+                overlay_tool_enabled,
+            ),
+        ] {
+            if !active && panel.contains_focused(window, cx) {
+                if enabled {
+                    opener.focus(window, cx);
+                } else {
+                    app_root_focus.focus(window, cx);
+                }
             }
+        }
+
+        let frame_rate = self.project_frame_rate();
+        let project = self.project_render_state(cx);
+        let playhead = self.displayed_project_time();
+        let duration = if project.is_some() {
+            self.project_duration()
+        } else {
+            preview_playback.duration()
         };
+        let settings = SettingsRenderState {
+            scheme,
+            tooltip_visible_id: self.tooltip_ui.visible_id.as_deref(),
+            config: &selected_config_snapshot,
+            metadata: source_metadata.as_ref(),
+            metadata_status: source_metadata_entry.status,
+            metadata_error: source_metadata_entry.error.as_deref(),
+            settings_disabled: self.file_queue.selected_file_locked(),
+            available_filters: &self.available_filters,
+        };
+        let header = self.project_header_props();
+        let content = div().flex_1().min_h_0().child(workspace_view(
+            &workspace::WorkspaceProps {
+                state: workspace::WorkspaceState {
+                    export_enabled: if project.is_some() {
+                        !self.project.clips.is_empty()
+                    } else {
+                        self.file_queue.selected_file().is_some()
+                    },
+                    ..self.workspace_ui
+                },
+                file_queue: &self.file_queue,
+                settings: &settings,
+                assets: &self.media_assets,
+                metadata: &self.source_metadata,
+                drag: &self.drag_drop_ui,
+                focuses: InspectorFocuses {
+                    crop: &crop_tool_focus,
+                    overlay: &overlay_tool_focus,
+                    crop_panel: &crop_panel_focus,
+                    crop_first: &crop_first_focus,
+                    overlay_panel: &overlay_panel_focus,
+                    overlay_first: &overlay_first_focus,
+                },
+                header: workspace::HeaderProps {
+                    project: &header,
+                    menu: self.popup_menu.open.as_ref(),
+                    can_undo: self.project.history.can_undo(),
+                    can_redo: self.project.history.can_redo(),
+                    export_progress: self.export_progress(),
+                },
+            },
+            PreviewPanelProps {
+                project: project.as_ref(),
+                canvas: preview_canvas,
+                crop: preview_crop,
+                overlay: preview_overlay,
+                viewport_focus: &preview_viewport_focus,
+                seek_focus: &preview_seek_focus,
+                playback: preview_playback,
+                playback_rate: self.preview_playback_rate(),
+                time: (
+                    labels::format_timecode(playhead, frame_rate),
+                    labels::format_timecode(duration, frame_rate),
+                ),
+                axis_label: self
+                    .preview_ui
+                    .preview_axis_time
+                    .filter(|_| self.preview_ui.preview_axis_enabled)
+                    .map(|time| labels::format_timecode(time, frame_rate)),
+                zoom: self.preview_canvas_zoom(),
+                menu: self.popup_menu.open.as_ref(),
+                presentation: preview_presentation,
+                render_image: preview_render_image,
+                runtime_error: preview_runtime_error,
+            },
+            window,
+            cx,
+        ));
         let content = if self.project.enabled && self.project.cleanup.open {
             div()
                 .flex_1()
@@ -310,11 +253,10 @@ impl Render for ScissorsRoot {
             .flex_col()
             .overflow_hidden()
             .group(ROOT_DROP_GROUP)
-            .bg(color(palette.canvas))
-            .text_color(color(palette.text_primary))
-            .text_size(theme::ui_rem(theme::TEXT_UI_BASE_SIZE))
+            .bg(color(scheme.surface))
+            .text_color(color(scheme.on_surface))
             .font_family(assets::SCISSORS_FONT_FAMILY)
-            .font_weight(theme::TEXT_WEIGHT_REGULAR)
+            .m3_type(typography::BODY_MEDIUM)
             .font_features(assets::scissors_font_features())
             .on_action(cx.listener(Self::increase_ui_scale))
             .on_action(cx.listener(Self::decrease_ui_scale))
@@ -340,18 +282,19 @@ impl Render for ScissorsRoot {
                 Self::import_source_paths(paths.paths().to_vec(), cx);
                 cx.notify();
             }))
-            .on_drag_move(cx.listener(
-                |root, _event: &DragMoveEvent<ExternalPaths>, _window, cx| {
-                    if root.open_drag_drop_overlay() {
+            .on_drag_move(
+                cx.listener(|root, event: &DragMoveEvent<ExternalPaths>, _window, cx| {
+                    let paths = event.drag(cx).paths().to_vec();
+                    if root.preview_file_drop(&paths, cx) {
                         cx.notify();
                     }
-                },
-            ))
+                }),
+            )
             .child(content)
             .child(FileDropLifecycleProbe { owner: cx.entity() });
 
         if self.settings_ui.is_present {
-            let theme_option_focuses = ["light", "dark", "system"].map(|name| {
+            let theme_option_focuses = ["dark", "light", "system"].map(|name| {
                 self.ensure_focus(
                     ScissorsFocusKey::Control(format!("app-settings-theme-{name}")),
                     true,
@@ -433,13 +376,19 @@ impl Render for ScissorsRoot {
             root = root.child(self.render_discard_project_dialog(window, cx));
         }
 
-        if self.drag_drop_ui.is_present {
-            root = root.child(drag_drop_overlay(
-                self.drag_drop_ui.is_open,
-                palette,
-                window,
-                cx,
-            ));
+        root = root.children(self.applied_cuts_toast(&scheme, cx).map(|toast| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(theme::ui_rem(44.0))
+                .flex()
+                .justify_center()
+                .child(toast.w(theme::ui_rem(420.0)).justify_between())
+        }));
+
+        if self.project.missing_dialog && self.project.confirm_discard.is_none() {
+            root = root.child(self.render_missing_media_dialog(window, cx));
         }
 
         if let Some(meter) = self.fps_meter.as_mut() {
@@ -449,12 +398,12 @@ impl Render for ScissorsRoot {
             } else {
                 meter.reset();
             }
-            root = root.child(meter.overlay(palette));
+            root = root.child(meter.overlay(&scheme));
         }
 
         self.finish_accessibility_frame(window, cx, Some(&app_root_focus));
 
-        linux_window_frame(root, window, palette)
+        linux_window_frame(root, window, &scheme)
     }
 }
 
@@ -462,8 +411,8 @@ impl Render for ScissorsRoot {
 fn linux_window_frame(
     root: gpui::Stateful<gpui::Div>,
     window: &Window,
-    palette: &'static theme::ThemePalette,
-) -> impl IntoElement {
+    scheme: &ColorScheme,
+) -> impl IntoElement + use<> {
     let should_draw_frame = matches!(
         window.window_decorations(),
         gpui::Decorations::Client { tiling }
@@ -477,8 +426,8 @@ fn linux_window_frame(
     div().size_full().p(px(LINUX_WINDOW_FRAME_INSET)).child(
         root.rounded(px(theme::RADIUS_LG))
             .border_1()
-            .border_color(color(palette.fill_selected))
-            .shadow(linux_window_frame_shadows(palette)),
+            .border_color(color(scheme.surface_container_high))
+            .shadow(linux_window_frame_shadows(scheme)),
     )
 }
 
@@ -486,30 +435,30 @@ fn linux_window_frame(
 fn linux_window_frame(
     root: gpui::Stateful<gpui::Div>,
     _window: &Window,
-    _palette: &'static theme::ThemePalette,
-) -> impl IntoElement {
+    _scheme: &ColorScheme,
+) -> impl IntoElement + use<> {
     root
 }
 
 #[cfg(target_os = "linux")]
-fn linux_window_frame_shadows(palette: &'static theme::ThemePalette) -> Vec<BoxShadow> {
+fn linux_window_frame_shadows(scheme: &ColorScheme) -> Vec<BoxShadow> {
     vec![
         BoxShadow {
-            color: color(palette.shadow.with_alpha(0.28)).into(),
+            color: color(scheme.scrim.with_alpha(0.28)).into(),
             offset: point(px(0.0), px(8.0)),
             blur_radius: px(8.0),
             spread_radius: px(-7.0),
             inset: false,
         },
         BoxShadow {
-            color: color(palette.shadow.with_alpha(0.18)).into(),
+            color: color(scheme.scrim.with_alpha(0.18)).into(),
             offset: point(px(0.0), px(3.0)),
             blur_radius: px(5.0),
             spread_radius: px(-3.0),
             inset: false,
         },
         BoxShadow {
-            color: color(palette.fill_selected).into(),
+            color: color(scheme.surface_container_high).into(),
             offset: point(px(0.0), px(0.0)),
             blur_radius: px(0.0),
             spread_radius: px(1.0),

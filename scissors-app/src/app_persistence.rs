@@ -18,7 +18,9 @@ use crate::{
 
 pub(crate) const DEFAULT_PERSIAN_FILLERS: &str = "مثلا، درواقع، اِ، عه، اوکی";
 
-const APP_SETTINGS_VERSION: u32 = 5;
+const APP_SETTINGS_VERSION: u32 = 6;
+/// The accent every settings file before version 6 held unless the user chose another.
+const FORMER_DEFAULT_ACCENT: &str = "#0061A4";
 const SETTINGS_FILE_NAME: &str = "settings.json";
 const LEGACY_APP_SETTINGS_FILE_NAME: &str = "app-settings.dat";
 const LEGACY_PRESETS_FILE_NAME: &str = "presets.dat";
@@ -336,6 +338,8 @@ impl PersistedAppSettings {
                 accent_color: self
                     .accent_color
                     .as_deref()
+                    // Settings that were saved with the old default follow the new one.
+                    .filter(|hex| self.version >= 6 || *hex != FORMER_DEFAULT_ACCENT)
                     .and_then(crate::appearance::AccentColor::from_hex)
                     .unwrap_or_default(),
             },
@@ -874,7 +878,22 @@ mod tests {
     }
 
     #[test]
-    fn custom_accent_round_trips_and_invalid_or_missing_values_use_blue() {
+    fn the_former_default_accent_moves_to_the_new_default_once() {
+        let accent = |version: u32| {
+            let persisted: PersistedAppSettings = serde_json::from_value(serde_json::json!({
+                "version": version,
+                "accentColor": FORMER_DEFAULT_ACCENT,
+            }))
+            .unwrap();
+            persisted.into_app_settings().appearance.accent_color
+        };
+        assert_eq!(accent(5), crate::appearance::AccentColor::default());
+        // Choosing blue again after that sticks.
+        assert_eq!(accent(6).hex(), FORMER_DEFAULT_ACCENT);
+    }
+
+    #[test]
+    fn custom_accent_round_trips_and_invalid_or_missing_values_use_the_default() {
         let mut settings = AppSettings::default();
         settings.appearance.accent_color =
             crate::appearance::AccentColor::from_hex("#006A60").unwrap();

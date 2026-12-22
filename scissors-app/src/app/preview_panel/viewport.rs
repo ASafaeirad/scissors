@@ -1,15 +1,16 @@
 use super::{
-    App, Arc, Bounds, ColorTheme, Context, DragMoveEvent, Element, ElementId, Entity,
-    GlobalElementId, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels, Point,
-    Position, PreviewCanvasRenderState, PreviewCropDrag, PreviewMediaKind, PreviewMediaRenderState,
-    PreviewMetadataStatus, PreviewOverlayDrag, PreviewPoint, PreviewRenderPresentation,
-    PreviewShellState, PreviewTransform, PreviewViewportFocuses, RenderImage, Rgba, ScissorsRoot,
-    StatefulInteractiveElement, Style, Styled, TransformationMatrix, Window, assets, color, div,
-    icon_svg, overlay_drag_point_from_bounds, point, preview_crop_aspect_bar, preview_crop_overlay,
-    preview_overlay_controls, preview_overlay_layer, preview_presented_frame, preview_toolbar,
-    preview_zoom_toolbar, px, radians, relative, size, theme,
+    App, Arc, Bounds, Context, DragMoveEvent, Element, ElementId, Entity, FluentBuilder,
+    FocusHandle, GlobalElementId, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels,
+    Point, Position, PreviewCanvasRenderState, PreviewCropDrag, PreviewMediaKind,
+    PreviewMediaRenderState, PreviewMetadataStatus, PreviewOverlayDrag, PreviewPoint,
+    PreviewRenderPresentation, PreviewShellState, PreviewTransform, RenderImage, Rgba,
+    ScissorsRoot, StatefulInteractiveElement, Style, Styled, TransformationMatrix, Window, color,
+    div, overlay_drag_point_from_bounds, point, preview_crop_overlay, preview_overlay_layer,
+    preview_presented_frame, px, radians, relative, size, theme,
 };
+use crate::app::m3::{self, M3Text};
 use crate::app::preview_actions::preview_canvas_layout_metrics;
+use crate::material::{Symbol, shape, typography};
 use crate::numeric::{f64_to_f32, u32_to_f32, usize_to_f32};
 
 struct PreviewCanvasBoundsProbe {
@@ -265,7 +266,7 @@ impl Element for PreviewViewportRoundedClip {
     ) {
         // GPUI clips overflow to a rectangular content mask, so the media layer needs
         // exact rounded-corner cutouts painted above it.
-        let radius = theme::ui_rem(theme::RADIUS_MD).to_pixels(window.rem_size());
+        let radius = theme::ui_rem(shape::CORNER_SMALL).to_pixels(window.rem_size());
         if let Some(path) = preview_viewport_rounded_clip_path(bounds, radius) {
             window.paint_path(path, self.color);
         }
@@ -290,73 +291,143 @@ pub(in crate::app) fn normalized_point_from_bounds(
     }
 }
 
+/// The width over height of the area the picture plays in.
+const STAGE_ASPECT: f32 = 16.0 / 9.0;
+
+/// Centres its child in the largest `aspect` box that fits.
+struct AspectFit {
+    aspect: f32,
+    child: gpui::AnyElement,
+}
+
+impl IntoElement for AspectFit {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+fn aspect_fit_bounds(outer: Bounds<Pixels>, aspect: f32) -> Bounds<Pixels> {
+    let width = outer
+        .size
+        .width
+        .as_f32()
+        .min(outer.size.height.as_f32() * aspect);
+    let fitted = size(px(width), px(width / aspect));
+    Bounds {
+        origin: point(
+            outer.origin.x + (outer.size.width - fitted.width) / 2.0,
+            outer.origin.y + (outer.size.height - fitted.height) / 2.0,
+        ),
+        size: fitted,
+    }
+}
+
+impl Element for AspectFit {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let style = Style {
+            size: size(relative(1.0).into(), relative(1.0).into()),
+            ..Style::default()
+        };
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let fitted = aspect_fit_bounds(bounds, self.aspect);
+        self.child
+            .prepaint_as_root(fitted.origin, fitted.size.into(), window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// The picture on its stage, or what is missing before there is one.
 pub(in crate::app) fn preview_viewport(
     state: &PreviewShellState,
-    focuses: PreviewViewportFocuses<'_>,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    let scheme = &crate::app::m3::scheme(
-        if state.palette.is_light() {
-            ColorTheme::Light
-        } else {
-            ColorTheme::Dark
-        },
-        cx,
-    );
-    let mut viewport = div()
+    focus: &FocusHandle,
+    cx: &Context<ScissorsRoot>,
+) -> gpui::Div {
+    let scheme = &state.scheme;
+    let has_picture = state.render_image.is_some() && state.media.is_some();
+    let canvas = div()
         .id("preview-viewport")
+        .debug_selector(|| "preview-viewport".to_string())
         .relative()
-        .flex_1()
-        .min_h_0()
-        .w_full()
+        .size_full()
         .flex()
         .items_center()
         .justify_center()
         .overflow_hidden()
-        .rounded(theme::ui_rem(crate::material::shape::CORNER_MEDIUM))
-        .bg(color(scheme.surface_container_high))
-        .track_focus(focuses.viewport)
+        .rounded(theme::ui_rem(shape::CORNER_SMALL))
+        .bg(color(if has_picture {
+            scheme.scrim
+        } else {
+            scheme.surface_container_low
+        }))
+        .track_focus(focus)
         .tab_stop(false)
         .role(gpui::Role::Pane)
         .aria_label("Preview canvas")
-        .child(preview_viewport_content(state, cx));
-
-    if state.render_image.is_some() && state.media.is_some() {
-        viewport = viewport.child(PreviewViewportRoundedClip {
-            color: color(scheme.surface_container_lowest),
-        });
-    }
-
-    if state.crop.crop_mode && state.crop.draft_crop.is_some() {
-        viewport = viewport.child(preview_crop_aspect_bar(
-            state,
-            focuses.edit_toolbars.crop,
-            window,
-            cx,
-        ));
-    }
-
-    if let Some(overlay_controls) =
-        preview_overlay_controls(state, focuses.edit_toolbars.overlay, window, cx)
-    {
-        viewport = viewport.child(overlay_controls);
-    }
-
-    if preview_visual_controls_visible(state) {
-        viewport = viewport
-            .child(preview_toolbar(state, focuses.tools, window, cx))
-            .child(preview_zoom_toolbar(state, window, cx));
-    }
-
-    viewport
+        .child(preview_viewport_content(state, cx))
+        .when(has_picture, |canvas| {
+            canvas.child(PreviewViewportRoundedClip {
+                color: color(scheme.surface),
+            })
+        })
+        .children(state.axis_label.clone().map(|time| {
+            m3::media_tag(format!("Preview axis {time}"), scheme)
+                .absolute()
+                .left(theme::ui_rem(10.0))
+                .top(theme::ui_rem(10.0))
+        }));
+    div().flex_1().min_h_0().w_full().child(AspectFit {
+        aspect: STAGE_ASPECT,
+        child: canvas.into_any_element(),
+    })
 }
 
-pub(in crate::app) fn preview_viewport_content(
+fn preview_viewport_content(
     state: &PreviewShellState,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::AnyElement {
-    let palette = state.palette;
+    let scheme = &state.scheme;
     if let (Some(render_image), Some(media)) = (&state.render_image, state.media) {
         let content = div()
             .id("preview-canvas-layer")
@@ -384,73 +455,54 @@ pub(in crate::app) fn preview_viewport_content(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap_3()
+        .gap(theme::ui_rem(6.0))
+        .p(theme::ui_rem(20.0))
         .text_center()
-        .text_size(theme::ui_rem(theme::TEXT_UI_BASE_SIZE))
-        .text_color(color(palette.text_muted));
-
-    if state.selected_file_name.is_none() {
-        return content
-            .child(theme::ui_text("Drop files or use Add Source"))
-            .into_any_element();
-    }
-
-    let content = match state.metadata_status {
-        PreviewMetadataStatus::Idle | PreviewMetadataStatus::Loading => {
-            content.child(theme::ui_text("Analyzing source..."))
-        }
-        PreviewMetadataStatus::Error => {
-            let mut error = content
-                .role(gpui::Role::Alert)
-                .aria_label("Preview unavailable")
-                .text_color(color(palette.danger))
-                .child(theme::ui_text("Preview unavailable"));
-            if let Some(message) = state.metadata_error.as_deref() {
-                error = error.child(
-                    div()
-                        .max_w(theme::ui_rem(320.0))
-                        .truncate()
-                        .text_color(color(palette.text_muted))
-                        .child(message.to_string()),
-                );
-            }
-            error
-        }
-        PreviewMetadataStatus::Ready => {
-            if let Some(message) = state.runtime_error.as_deref() {
-                return content
-                    .role(gpui::Role::Alert)
-                    .aria_label("Preview unavailable")
-                    .text_color(color(palette.danger))
-                    .child(theme::ui_text("Preview unavailable"))
-                    .child(
-                        div()
-                            .max_w(theme::ui_rem(320.0))
-                            .truncate()
-                            .text_color(color(palette.text_muted))
-                            .child(message.to_string()),
-                    )
-                    .into_any_element();
-            }
-
-            if preview_waiting_for_visual_render(state) {
-                return div().into_any_element();
-            }
-
-            if state.availability.media_kind == PreviewMediaKind::Unknown {
-                return content
-                    .child(theme::ui_text("Preview unavailable"))
-                    .into_any_element();
-            }
-
-            content.child(preview_media_placeholder(
-                state.availability.media_kind,
-                palette,
-            ))
-        }
+        .m3_type(typography::BODY_MEDIUM)
+        .text_color(color(scheme.on_surface_variant));
+    let failed = |content: gpui::Stateful<gpui::Div>, message: Option<&str>| {
+        content
+            .role(gpui::Role::Alert)
+            .aria_label("Preview unavailable")
+            .child(
+                div()
+                    .m3_type(typography::TITLE_SMALL)
+                    .text_color(color(scheme.error))
+                    .child("Preview unavailable"),
+            )
+            .children(message.map(|message| m3::caption(message.to_string(), scheme)))
     };
 
-    content.into_any_element()
+    if state.selected_file_name.is_none() {
+        return content.child("Your edit plays here").into_any_element();
+    }
+    match state.metadata_status {
+        PreviewMetadataStatus::Idle | PreviewMetadataStatus::Loading => {
+            content.child("Reading the file")
+        }
+        PreviewMetadataStatus::Error => failed(content, state.metadata_error.as_deref()),
+        PreviewMetadataStatus::Ready => {
+            if let Some(message) = state.runtime_error.as_deref() {
+                failed(content, Some(message))
+            } else if preview_waiting_for_visual_render(state) {
+                return div().into_any_element();
+            } else if state.availability.media_kind == PreviewMediaKind::Unknown {
+                failed(content, None)
+            } else {
+                content.child(m3::m3_icon(
+                    match state.availability.media_kind {
+                        PreviewMediaKind::Audio => Symbol::MusicNote,
+                        PreviewMediaKind::Image => Symbol::Image,
+                        PreviewMediaKind::Video | PreviewMediaKind::Unknown => Symbol::Movie,
+                    },
+                    false,
+                    32.0,
+                    color(scheme.on_surface_variant),
+                ))
+            }
+        }
+    }
+    .into_any_element()
 }
 
 pub(in crate::app) fn preview_media_stage(
@@ -652,25 +704,6 @@ fn preview_viewport_corner_cutout(
     builder.close();
 }
 
-pub(in crate::app) fn preview_media_placeholder(
-    media_kind: PreviewMediaKind,
-    palette: &'static theme::ThemePalette,
-) -> gpui::Div {
-    div().flex().items_center().justify_center().child(icon_svg(
-        preview_media_icon(media_kind),
-        32.0,
-        color(palette.text_muted),
-    ))
-}
-
-pub(in crate::app) const fn preview_media_icon(media_kind: PreviewMediaKind) -> &'static str {
-    match media_kind {
-        PreviewMediaKind::Video | PreviewMediaKind::Unknown => assets::ICON_FILE_VIDEO,
-        PreviewMediaKind::Audio => assets::ICON_MUSIC,
-        PreviewMediaKind::Image => assets::ICON_FILE_IMAGE,
-    }
-}
-
 pub(in crate::app) fn preview_visual_controls_visible(state: &PreviewShellState) -> bool {
     state.availability.media_kind != PreviewMediaKind::Unknown
         && !state.availability.hide_visual_controls
@@ -707,6 +740,20 @@ mod tests {
     }
 
     #[test]
+    fn the_stage_keeps_its_shape_in_wide_and_tall_areas() {
+        let area = |width: f32, height: f32| Bounds {
+            origin: point(px(10.0), px(20.0)),
+            size: size(px(width), px(height)),
+        };
+        let wide = aspect_fit_bounds(area(1000.0, 360.0), STAGE_ASPECT);
+        assert_eq!(wide.size, size(px(640.0), px(360.0)));
+        assert_eq!(wide.origin, point(px(190.0), px(20.0)));
+        let tall = aspect_fit_bounds(area(640.0, 1000.0), STAGE_ASPECT);
+        assert_eq!(tall.size, size(px(640.0), px(360.0)));
+        assert_eq!(tall.origin, point(px(10.0), px(340.0)));
+    }
+
+    #[test]
     fn preview_canvas_layout_ready_requires_measured_viewport() {
         assert!(!preview_canvas_layout_ready(
             PreviewCanvasRenderState::default()
@@ -723,7 +770,8 @@ mod tests {
     fn preview_waiting_for_visual_render_only_hides_visual_media_without_frame() {
         let mut state = PreviewShellState {
             tooltip_visible_id: None,
-            palette: theme::palette(crate::appearance::ColorTheme::Dark),
+            scheme: *crate::material::scheme(crate::appearance::ColorTheme::Dark),
+            axis_label: None,
             selected_file_name: Some("sample.mov".to_string()),
             waveforms: Vec::new(),
             filmstrip: None,
@@ -749,7 +797,8 @@ mod tests {
                 crop_aspect: "free".to_string(),
                 has_crop_dimensions: false,
                 draft_size: None,
-                status: None,
+                detecting_bars: false,
+                detect_notice: None,
                 can_detect_bars: false,
                 rotation: "0".to_string(),
                 flip_horizontal: false,
@@ -757,6 +806,7 @@ mod tests {
             },
             overlay: PreviewOverlayRenderState {
                 overlay_mode: false,
+                picking: false,
                 has_overlay: false,
                 overlay: None,
                 image_dimensions: None,

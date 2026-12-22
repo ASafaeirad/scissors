@@ -152,6 +152,19 @@ pub async fn pick_project_file(dialog: AsyncFileDialog) -> Option<PathBuf> {
     dialog.pick_file().await.as_ref().map(file_handle_to_path)
 }
 
+/// Choose the file that replaces a missing one.
+#[must_use]
+pub fn missing_file_dialog(parent: &Window, name: &str) -> AsyncFileDialog {
+    AsyncFileDialog::new()
+        .set_title(format!("Find {name}"))
+        .add_filter("Media", SOURCE_FILE_EXTENSIONS)
+        .set_parent(parent)
+}
+
+pub async fn pick_missing_file(dialog: AsyncFileDialog) -> Option<PathBuf> {
+    dialog.pick_file().await.as_ref().map(file_handle_to_path)
+}
+
 /// Choose audio clips to place alongside the selected visual source.
 #[must_use]
 pub fn timeline_audio_dialog(parent: &Window) -> AsyncFileDialog {

@@ -6,18 +6,17 @@
 //! the cut first.
 use super::{
     project_timeline::{
-        CLIP_INSET, MediaDragPreview, ProjectTimelineState, TRIM_HANDLE_WIDTH, TrimPointer,
-        trim_handle,
+        MediaDragPreview, ProjectTimelineState, TRIM_HANDLE_WIDTH, TrimPointer, trim_handle,
     },
     review::{DecisionKey, Kind},
     *,
 };
-use crate::material::{ColorScheme, Symbol, shape, spacing, typography};
-use m3::{Button, ButtonSize, ButtonVariant, IconButton, IconButtonSize, M3Text};
+use crate::material::{ColorScheme, Symbol, shape, typography};
+use m3::{Button, ButtonVariant, M3Text};
 
 /// A review on V1, as the editor's timeline draws it.
 pub(in crate::app) struct Suggestions {
-    /// The bands and the review bar are showing. The toolbar chip toggles them.
+    /// The bands and the review bar are showing. The toolbar toggles them.
     pub(super) visible: bool,
     pub(super) bands: Vec<Band>,
     pub(super) current: Option<Current>,
@@ -55,23 +54,31 @@ pub(super) struct Current {
 }
 
 impl Current {
-    const fn status(&self) -> &'static str {
-        match self.fate {
-            Fate::Keep => "Kept",
-            Fate::Remove if self.shortened && !self.refined => "Remove shortens it to 0.2 s",
-            Fate::Remove => "Remove cuts it from V1",
-            Fate::Off => "Not selected by your settings",
+    /// `4 of 9, filler word, 0.6 s`, and anything unusual about the cut.
+    fn summary(&self, shown: usize) -> String {
+        let mut parts = Vec::new();
+        if let Some(position) = self.position {
+            parts.push(format!(
+                "{} of {}",
+                review::count(position),
+                review::count(shown)
+            ));
         }
-    }
-
-    fn summary(&self) -> String {
-        format!(
-            "{}, {:.1} s long{}. {}.",
-            review::clock(self.range.0, true),
-            self.range.1 - self.range.0,
-            if self.refined { ", edges adjusted" } else { "" },
-            self.status()
-        )
+        match self.kind {
+            Kind::Filler => parts.push("filler word".to_owned()),
+            Kind::Unsure => parts.push("short sound, unsure".to_owned()),
+            Kind::Pause => {}
+        }
+        parts.push(labels::format_length(self.range.1 - self.range.0));
+        if self.refined {
+            parts.push("edges adjusted".to_owned());
+        } else if self.shortened && self.fate == Fate::Remove {
+            parts.push("0.2 s stays".to_owned());
+        }
+        if self.fate == Fate::Off {
+            parts.push("not selected by your settings".to_owned());
+        }
+        parts.join(", ")
     }
 }
 
@@ -251,8 +258,8 @@ impl ScissorsRoot {
     }
 }
 
-/// The toolbar's way into the review: a chip that shows or hides the suggestions on V1.
-pub(in crate::app) fn toolbar_chip(
+/// Shows or hides the suggestions on V1 once a scan has found some.
+pub(in crate::app) fn suggestions_toggle(
     state: &ProjectTimelineState,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
@@ -261,12 +268,12 @@ pub(in crate::app) fn toolbar_chip(
         return None;
     };
     Some(
-        m3::Chip::new(
+        m3::Toggle::new(
             "timeline-cleanup-suggestions",
-            format!("Speech suggestions ({})", review::count(suggestions.shown)),
-            m3::ChipKind::Filter,
+            "Suggestions",
+            Symbol::GraphicEq,
+            suggestions.visible,
         )
-        .selected(suggestions.visible)
         .enabled(state.enabled)
         .build(&state.scheme, window, cx)
         .debug_selector(|| "timeline-cleanup-suggestions".into())
@@ -277,50 +284,43 @@ pub(in crate::app) fn toolbar_chip(
     )
 }
 
-/// The row under the toolbar: the scan's progress, or the review bar.
+/// The row under the toolbar: a review, or a scan that needs attention.
 pub(in crate::app) fn toolbar(
     state: &ProjectTimelineState,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> Option<gpui::Div> {
     let scheme = &state.scheme;
-    let (status, progress, action) = match &state.cleanup {
-        View::Closed => return None,
+    let (status, action) = match &state.cleanup {
+        // A running scan shows its progress on the toolbar button.
+        View::Closed | View::Scanning(_) => return None,
         View::Ready(suggestions) if !suggestions.visible => return None,
         View::Ready(suggestions) => return Some(review_bar(state, suggestions, window, cx)),
-        View::Scanning(fraction) => (
-            format!("Scanning speech, {:.0}%", fraction * 100.0),
-            Some(*fraction),
-            "Show scan",
-        ),
-        View::Loading => ("Loading V1 clips…".into(), None, "Resume"),
-        View::Paused => ("Scan paused".into(), None, "Resume scan"),
-        View::Changed => (CHANGED.to_owned(), None, "Scan again"),
+        View::Loading => ("Loading V1 clips…", "Resume scan"),
+        View::Paused => ("The scan is paused.", "Resume scan"),
+        View::Changed => (CHANGED, "Scan again"),
     };
     Some(
         bar(scheme)
             .child(
                 div()
-                    .m3_type(typography::TITLE_SMALL)
-                    .child("Clean up speech"),
-            )
-            .child(
-                div()
                     .flex_1()
-                    .min_w(theme::ui_rem(160.0))
-                    .text_color(color(scheme.on_surface_variant))
+                    .min_w_0()
+                    .truncate()
+                    .px(theme::ui_rem(10.0))
                     .child(status),
             )
-            .children(progress.map(|fraction| {
-                div().w(theme::ui_rem(160.0)).child(
-                    m3::LinearProgress::new("cleanup-mini-progress", "Scan progress", fraction)
-                        .build(scheme),
-                )
-            }))
             .child(
-                Button::new("cleanup-show", action, ButtonVariant::Tonal)
-                    .size(ButtonSize::ExtraSmall)
-                    .icon(Symbol::RateReview)
+                Button::new("cleanup-discard", "Discard scan", ButtonVariant::Tonal)
+                    .build(scheme, window, cx)
+                    .debug_selector(|| "cleanup-discard".into())
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.close_cleanup(true, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("cleanup-show", action, ButtonVariant::Filled)
                     .enabled(state.enabled && !matches!(state.cleanup, View::Loading))
                     .build(scheme, window, cx)
                     .debug_selector(|| "cleanup-show".into())
@@ -328,63 +328,111 @@ pub(in crate::app) fn toolbar(
                         root.open_cleanup(cx);
                         cx.notify();
                     })),
-            )
-            .child(discard(scheme, window, cx)),
+            ),
     )
 }
 
 fn bar(scheme: &ColorScheme) -> gpui::Div {
-    div()
+    m3::panel(scheme)
         .w_full()
         .min_w_0()
+        .flex_none()
         .flex()
-        .flex_wrap()
         .items_center()
-        .gap(theme::ui_rem(spacing::SPACE_3))
-        .px(theme::ui_rem(spacing::SPACE_3))
-        .py(theme::ui_rem(spacing::SPACE_2))
-        .rounded(theme::ui_rem(shape::CORNER_LARGE))
-        .bg(color(scheme.surface_container))
+        .gap(theme::ui_rem(6.0))
+        .p(theme::ui_rem(6.0))
         .m3_type(typography::BODY_MEDIUM)
         .text_color(color(scheme.on_surface))
 }
 
-fn discard(
-    scheme: &ColorScheme,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Stateful<gpui::Div> {
-    IconButton::new("cleanup-discard", Symbol::Close, "Discard the scan")
-        .size(IconButtonSize::ExtraSmall)
-        .build(scheme, window, cx)
-        .debug_selector(|| "cleanup-discard".into())
-        .on_click(cx.listener(|root, _, _, cx| {
-            root.close_cleanup(true, cx);
-            cx.notify();
-        }))
+/// The pattern a kind of suggestion is drawn with. Kinds differ by pattern, never by color.
+/// The element fills its positioned parent.
+fn pattern(kind: Kind, ink: gpui::Rgba, ground: gpui::Rgba) -> gpui::AnyElement {
+    let fill = div()
+        .absolute()
+        .inset_0()
+        .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL));
+    match kind {
+        Kind::Pause => fill
+            .bg(ground)
+            .child(
+                div()
+                    .size_full()
+                    .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
+                    .bg(gpui::pattern_slash(ink, 2.0, 5.0)),
+            )
+            .into_any_element(),
+        Kind::Filler => fill.bg(ink).into_any_element(),
+        Kind::Unsure => fill
+            .bg(ground)
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| dots(bounds, ink, window),
+                )
+                .size_full(),
+            )
+            .into_any_element(),
+    }
 }
 
-const fn kind_colors(
-    scheme: &ColorScheme,
-    kind: Kind,
-) -> (theme::RgbaToken, theme::RgbaToken, Symbol) {
-    match kind {
-        Kind::Pause => (
-            scheme.secondary_container,
-            scheme.on_secondary_container,
-            Symbol::Pause,
-        ),
-        Kind::Filler => (
-            scheme.tertiary_container,
-            scheme.on_tertiary_container,
-            Symbol::ChatBubble,
-        ),
-        Kind::Unsure => (
-            scheme.tertiary_container,
-            scheme.on_tertiary_container,
-            Symbol::Help,
-        ),
+/// Paints a grid of small dots over the visible part of `bounds`.
+pub(super) fn dots(bounds: Bounds<Pixels>, ink: gpui::Rgba, window: &mut Window) {
+    let scale = window.rem_size().as_f32() / crate::appearance::BASE_REM_PX;
+    let (step, dot) = (6.0 * scale, 2.4 * scale);
+    let visible = bounds.intersect(&window.content_mask().bounds);
+    let count = |start: Pixels, end: Pixels| {
+        crate::numeric::f64_to_u32(f64::from(((end - start).as_f32() / step).floor().max(0.0)))
+    };
+    let first_column = crate::numeric::f64_to_u32(f64::from(
+        ((visible.left() - bounds.left()).as_f32() / step)
+            .floor()
+            .max(0.0),
+    ));
+    for column in first_column..count(bounds.left(), visible.right()) {
+        for row in 0..count(bounds.top(), visible.bottom()) {
+            let offset = |index: u32| {
+                px((crate::numeric::u32_to_f32(index) + 0.5).mul_add(step, -dot / 2.0))
+            };
+            window.paint_quad(
+                gpui::fill(
+                    Bounds::new(
+                        point(bounds.left() + offset(column), bounds.top() + offset(row)),
+                        gpui::size(px(dot), px(dot)),
+                    ),
+                    ink,
+                )
+                .corner_radii(px(dot / 2.0)),
+            );
+        }
     }
+}
+
+/// A small sample of a suggestion's pattern, beside its text.
+pub(super) fn mark(kind: Kind, kept: bool, scheme: &ColorScheme) -> gpui::Div {
+    let ink = color(scheme.on_surface);
+    div()
+        .flex_none()
+        .w(theme::ui_rem(12.0))
+        .h(theme::ui_rem(24.0))
+        .relative()
+        .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
+        .overflow_hidden()
+        .map(|mark| {
+            if kept {
+                mark.border_2().border_dashed().border_color(ink)
+            } else {
+                mark.child(pattern(kind, ink, color(scheme.transparent)))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
+                            .border_1()
+                            .border_color(ink),
+                    )
+            }
+        })
 }
 
 #[expect(
@@ -400,41 +448,25 @@ fn review_bar(
     let scheme = &state.scheme;
     let enabled = state.enabled;
     let current = suggestions.current.as_ref();
-    let row = || {
-        div()
-            .flex()
-            .items_center()
-            .gap(theme::ui_rem(spacing::SPACE_1))
-    };
-    let (title, summary, (container, content, symbol)) = current.map_or_else(
-        || {
-            (
-                "Speech suggestions".to_owned(),
-                "Click a band on V1, or step through the suggestions.".to_owned(),
-                (
-                    scheme.secondary_container,
-                    scheme.on_secondary_container,
-                    Symbol::GraphicEq,
-                ),
-            )
-        },
-        |current| {
-            (
-                current.title.clone(),
-                current.summary(),
-                kind_colors(scheme, current.kind),
-            )
-        },
-    );
+    let playing = current.and_then(|current| current.playing);
+    let kept = current.is_some_and(|current| current.fate == Fate::Keep);
+    let cuts = suggestions.cuts;
     let step = |id: &'static str,
-                symbol: Symbol,
                 text: &'static str,
                 forward: bool,
                 window: &mut Window,
                 cx: &mut Context<ScissorsRoot>| {
-        IconButton::new(id, symbol, text)
-            .size(IconButtonSize::ExtraSmall)
-            .enabled(enabled && suggestions.shown > 0)
+        let at_end = current
+            .and_then(|current| current.position)
+            .is_some_and(|at| {
+                if forward {
+                    at == suggestions.shown
+                } else {
+                    at == 1
+                }
+            });
+        Button::new(id, text, ButtonVariant::Tonal)
+            .enabled(enabled && suggestions.shown > 0 && !at_end)
             .build(scheme, window, cx)
             .debug_selector(move || id.into())
             .on_click(cx.listener(move |root, _, _, cx| {
@@ -442,18 +474,13 @@ fn review_bar(
                 cx.notify();
             }))
     };
-    let playing = current.and_then(|current| current.playing);
     let listen = |id: &'static str,
                   text: &'static str,
-                  symbol: Symbol,
-                  variant: ButtonVariant,
                   cut: bool,
                   window: &mut Window,
                   cx: &mut Context<ScissorsRoot>| {
         let active = playing == Some(cut);
-        Button::new(id, if active { "Stop" } else { text }, variant)
-            .icon(if active { Symbol::Stop } else { symbol })
-            .size(ButtonSize::ExtraSmall)
+        Button::new(id, if active { "Stop" } else { text }, ButtonVariant::Tonal)
             .enabled(enabled && current.is_some())
             .build(scheme, window, cx)
             .debug_selector(move || id.into())
@@ -462,209 +489,115 @@ fn review_bar(
                 cx.notify();
             }))
     };
-    let decide = |id: &'static str,
-                  text: &'static str,
-                  symbol: Symbol,
-                  value: Fate,
-                  window: &mut Window,
-                  cx: &mut Context<ScissorsRoot>| {
-        // Keep is a choice that stays; Remove is an action that cuts.
-        let chosen = value == Fate::Keep && current.is_some_and(|current| current.fate == value);
-        Button::new(
-            id,
-            text,
-            if chosen || value == Fate::Remove {
-                ButtonVariant::Filled
-            } else {
-                ButtonVariant::Outlined
-            },
-        )
-        .icon(symbol)
-        .size(ButtonSize::ExtraSmall)
-        .selected(chosen)
-        .enabled(enabled && current.is_some())
-        .build(scheme, window, cx)
-        .debug_selector(move || id.into())
-        .on_click(cx.listener(move |root, _, _, cx| {
-            if value == Fate::Remove {
-                root.remove_suggestion_now(cx);
-            } else {
-                root.decide_entry(value, cx);
-            }
-            cx.notify();
-        }))
-    };
-    let cuts = suggestions.cuts;
-    bar(scheme)
-        .debug_selector(|| "timeline-cleanup-bar".into())
-        .child(
-            div()
-                .flex_1()
-                .min_w(theme::ui_rem(220.0))
-                .flex()
-                .items_center()
-                .gap(theme::ui_rem(spacing::SPACE_3))
+    let previous = step("timeline-cleanup-prev", "Previous", false, window, cx);
+    let next = step("timeline-cleanup-next", "Next", true, window, cx);
+    let hear = listen("timeline-cleanup-listen", "Listen", false, window, cx);
+    let hear_cut = listen("timeline-cleanup-hear-cut", "Hear it cut", true, window, cx);
+    let about = div()
+        .flex_1()
+        .min_w_0()
+        .px(theme::ui_rem(10.0))
+        .flex()
+        .items_center()
+        .gap(theme::ui_rem(12.0))
+        .map(|about| match current {
+            None => about.child(
+                div()
+                    .truncate()
+                    .m3_type(typography::BODY_SMALL)
+                    .text_color(color(scheme.on_surface_variant))
+                    .child("Pick a marked spot on V1, or step through them."),
+            ),
+            Some(current) => about
+                .child(mark(current.kind, kept, scheme))
                 .child(
                     div()
                         .flex_none()
-                        .size(theme::ui_rem(32.0))
-                        .rounded(theme::ui_rem(shape::CORNER_SMALL))
-                        .bg(color(container))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(m3::m3_icon(symbol, false, 18.0, color(content))),
+                        .max_w(gpui::relative(0.5))
+                        .truncate()
+                        .m3_type(typography::PROJECT_TITLE)
+                        .child(current.title.clone()),
                 )
                 .child(
                     div()
-                        .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .m3_type(typography::TITLE_SMALL)
-                                .truncate()
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .m3_type(typography::BODY_SMALL)
-                                .text_color(color(scheme.on_surface_variant))
-                                .truncate()
-                                .child(summary),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .child(step(
-                    "timeline-cleanup-prev",
-                    Symbol::ChevronLeft,
-                    "Previous suggestion",
-                    false,
-                    window,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .min_w(theme::ui_rem(48.0))
-                        .text_center()
-                        .m3_type(typography::LABEL_MEDIUM)
+                        .truncate()
+                        .m3_type(typography::BODY_SMALL)
                         .text_color(color(scheme.on_surface_variant))
-                        .child(current.and_then(|current| current.position).map_or_else(
-                            || review::count(suggestions.shown),
-                            |at| {
-                                format!(
-                                    "{} of {}",
-                                    review::count(at),
-                                    review::count(suggestions.shown)
-                                )
-                            },
-                        )),
-                )
-                .child(step(
-                    "timeline-cleanup-next",
-                    Symbol::ChevronRight,
-                    "Next suggestion",
-                    true,
-                    window,
-                    cx,
-                )),
-        )
-        .child(
-            row()
-                .gap(theme::ui_rem(spacing::SPACE_2))
-                .child(listen(
-                    "timeline-cleanup-listen",
-                    "Listen",
-                    Symbol::PlayArrow,
-                    ButtonVariant::Tonal,
-                    false,
-                    window,
-                    cx,
-                ))
-                .child(listen(
-                    "timeline-cleanup-hear-cut",
-                    "Hear it cut",
-                    Symbol::ContentCut,
-                    ButtonVariant::Text,
-                    true,
-                    window,
-                    cx,
-                )),
-        )
-        .child(
-            row()
-                .gap(theme::ui_rem(spacing::SPACE_2))
-                .child(decide(
-                    "timeline-cleanup-keep",
-                    "Keep",
-                    Symbol::Check,
-                    Fate::Keep,
-                    window,
-                    cx,
-                ))
-                .child(decide(
-                    "timeline-cleanup-remove",
-                    "Remove",
-                    Symbol::ContentCut,
-                    Fate::Remove,
-                    window,
-                    cx,
-                ))
-                .child(
-                    IconButton::new(
-                        "timeline-cleanup-reset",
-                        Symbol::RestartAlt,
-                        "Reset the edges",
-                    )
-                    .size(IconButtonSize::ExtraSmall)
-                    .enabled(enabled && current.is_some_and(|current| current.refined))
-                    .build(scheme, window, cx)
-                    .debug_selector(|| "timeline-cleanup-reset".into())
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        root.reset_cleanup_edges(cx);
-                        cx.notify();
-                    })),
+                        .child(current.summary(suggestions.shown)),
                 ),
+        });
+    let reset = current.filter(|current| current.refined).map(|_| {
+        Button::new(
+            "timeline-cleanup-reset",
+            "Reset edges",
+            ButtonVariant::Tonal,
+        )
+        .enabled(enabled)
+        .build(scheme, window, cx)
+        .debug_selector(|| "timeline-cleanup-reset".into())
+        .on_click(cx.listener(|root, _, _, cx| {
+            root.reset_cleanup_edges(cx);
+            cx.notify();
+        }))
+    });
+    bar(scheme)
+        .debug_selector(|| "timeline-cleanup-bar".into())
+        .child(previous)
+        .child(next)
+        .child(about)
+        .children(reset)
+        .child(hear)
+        .child(hear_cut)
+        .child(
+            Button::new("timeline-cleanup-keep", "Keep", ButtonVariant::Tonal)
+                .selected(kept)
+                .enabled(enabled && current.is_some())
+                .build(scheme, window, cx)
+                .aria_toggled(gpui::Toggled::from(kept))
+                .debug_selector(|| "timeline-cleanup-keep".into())
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.decide_entry(Fate::Keep, cx);
+                    cx.notify();
+                })),
         )
         .child(
-            row()
-                .gap(theme::ui_rem(spacing::SPACE_2))
-                .child(
-                    Button::new(
-                        "timeline-cleanup-apply",
-                        if cuts == 1 {
-                            "Remove the last one".to_owned()
-                        } else {
-                            format!("Remove all {}", review::count(cuts))
-                        },
-                        ButtonVariant::Tonal,
-                    )
-                    .icon(Symbol::ContentCut)
-                    .size(ButtonSize::ExtraSmall)
-                    .enabled(enabled && cuts > 0)
-                    .build(scheme, window, cx)
-                    .debug_selector(|| "timeline-cleanup-apply".into())
-                    .on_click(cx.listener(|root, _, _, cx| {
-                        root.apply_cleanup(cx);
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    Button::new("cleanup-show", "Full review", ButtonVariant::Text)
-                        .icon(Symbol::RateReview)
-                        .size(ButtonSize::ExtraSmall)
-                        .enabled(enabled)
-                        .build(scheme, window, cx)
-                        .debug_selector(|| "cleanup-show".into())
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            root.open_cleanup(cx);
-                            cx.notify();
-                        })),
-                )
-                .child(discard(scheme, window, cx)),
+            Button::new("timeline-cleanup-remove", "Remove", ButtonVariant::Filled)
+                .enabled(enabled && current.is_some())
+                .build(scheme, window, cx)
+                .debug_selector(|| "timeline-cleanup-remove".into())
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.remove_suggestion_now(cx);
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::new(
+                "timeline-cleanup-apply",
+                if cuts == 1 {
+                    "Remove the last one".to_owned()
+                } else {
+                    format!("Remove all {}", review::count(cuts))
+                },
+                ButtonVariant::Tonal,
+            )
+            .enabled(enabled && cuts > 0)
+            .build(scheme, window, cx)
+            .debug_selector(|| "timeline-cleanup-apply".into())
+            .on_click(cx.listener(|root, _, _, cx| {
+                root.apply_cleanup(cx);
+                cx.notify();
+            })),
+        )
+        .child(
+            Button::new("cleanup-show", "Full review", ButtonVariant::Tonal)
+                .enabled(enabled)
+                .build(scheme, window, cx)
+                .debug_selector(|| "cleanup-show".into())
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.open_cleanup(cx);
+                    cx.notify();
+                })),
         )
 }
 
@@ -708,6 +641,36 @@ pub(in crate::app) fn bands(
     elements
 }
 
+/// How a suggestion looks over footage. The caller places and sizes it.
+pub(super) fn band_shape(kind: Kind, kept: bool, current: bool, scheme: &ColorScheme) -> gpui::Div {
+    let over = scheme.on_media_scrim;
+    let corner = theme::ui_rem(shape::CORNER_EXTRA_SMALL);
+    let layer = || div().absolute().inset_0().rounded(corner);
+    let shape = layer().overflow_hidden();
+    let shape = if kept {
+        shape
+            .border_2()
+            .border_dashed()
+            .border_color(color(over.with_alpha(0.9)))
+    } else {
+        let ink = match kind {
+            Kind::Filler => 0.62,
+            Kind::Pause => 0.75,
+            Kind::Unsure => 0.95,
+        };
+        shape
+            .child(pattern(
+                kind,
+                color(over.with_alpha(ink)),
+                color(scheme.media_scrim.with_alpha(0.6)),
+            ))
+            .child(layer().border_1().border_color(color(over.with_alpha(0.8))))
+    };
+    div().child(shape).when(current, |band| {
+        band.child(layer().border_3().border_color(color(scheme.on_surface)))
+    })
+}
+
 fn band(
     state: &ProjectTimelineState,
     band: &Band,
@@ -716,39 +679,19 @@ fn band(
 ) -> gpui::Stateful<gpui::Div> {
     let scheme = &state.scheme;
     let view = state.view;
-    let accent = match (band.fate, band.kind) {
-        (Fate::Keep, _) => scheme.outline,
-        (_, Kind::Pause) => scheme.secondary,
-        _ => scheme.tertiary,
-    };
-    let fill = match band.fate {
-        Fate::Keep => 0.12,
-        _ if current => 0.45,
-        _ => 0.32,
-    };
     let index = band.index;
     let (start, end) = band.range;
-    div()
+    band_shape(band.kind, band.fate == Fate::Keep, current, scheme)
         .id(format!("cleanup-band-{index}"))
         .debug_selector(move || format!("cleanup-band-{index}"))
         .absolute()
-        .top(theme::ui_rem(CLIP_INSET))
-        .bottom(theme::ui_rem(CLIP_INSET))
+        .top_0()
+        .bottom_0()
         .left(gpui::relative(view.fraction(start)))
         .w(gpui::relative(crate::numeric::f64_to_f32(
             (end - start) / view.span(),
         )))
-        .min_w(theme::ui_rem(3.0))
-        .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-        .bg(color(accent.with_alpha(fill)))
-        .when(current, |band| {
-            band.border_2().border_color(color(scheme.primary))
-        })
-        .when(!current, |band| band.border_1().border_color(color(accent)))
-        .when(
-            band.fate == Fate::Keep || band.kind == Kind::Unsure,
-            gpui::Styled::border_dashed,
-        )
+        .min_w(theme::ui_rem(6.0))
         .role(gpui::Role::Button)
         .aria_label(format!(
             "{}, {}{}",
@@ -814,8 +757,8 @@ fn edge_grip(
         move || id
     })
     .role(gpui::Role::Splitter)
-    .top(theme::ui_rem(CLIP_INSET))
-    .bottom(theme::ui_rem(CLIP_INSET))
+    .top_0()
+    .bottom_0()
     .left(gpui::relative(view.fraction(edge)))
     .w(theme::ui_rem(TRIM_HANDLE_WIDTH))
     // Center the rail on the edge.

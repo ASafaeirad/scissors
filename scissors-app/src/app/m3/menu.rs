@@ -1,9 +1,9 @@
 //! M3 menu container and keyboard-accessible action rows.
 use super::{
     App, ColorScheme, InteractiveElement, M3Colors, M3Text, SelectHandler, Styled, Symbol, Window,
-    apply_accessible, color, div, m3_icon, theme,
+    apply_accessible, color, div, m3_icon, menu_shadows, theme,
 };
-use crate::material::{shape, state, typography};
+use crate::material::{shape, typography};
 use gpui::{
     FocusHandle, ParentElement, Role, SharedString, StatefulInteractiveElement,
     prelude::FluentBuilder,
@@ -11,29 +11,51 @@ use gpui::{
 
 pub(in crate::app) const fn menu_colors(enabled: bool, scheme: &ColorScheme) -> M3Colors {
     M3Colors::new(
-        scheme.surface_container,
+        scheme.surface_container_low,
         if enabled {
             scheme.on_surface
         } else {
-            state::disabled_content(scheme.on_surface)
+            scheme.on_surface_variant
         },
     )
+    .states(scheme.surface_container, scheme.surface_container_high)
 }
 
 pub(in crate::app) struct MenuItem {
     label: SharedString,
-    icon: Symbol,
+    icon: Option<Symbol>,
+    shortcut: Option<SharedString>,
+    checked: bool,
     enabled: bool,
     focus: Option<FocusHandle>,
 }
 impl MenuItem {
-    pub(in crate::app) fn new(label: impl Into<SharedString>, icon: Symbol) -> Self {
+    pub(in crate::app) fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
-            icon,
+            icon: None,
+            shortcut: None,
+            checked: false,
             enabled: true,
             focus: None,
         }
+    }
+    pub(in crate::app) const fn icon(mut self, icon: Symbol) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+    pub(in crate::app) const fn label(&self) -> &SharedString {
+        &self.label
+    }
+    /// Marks the current choice of a menu that picks a value.
+    pub(in crate::app) const fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+    /// The key combination that does the same thing, shown at the trailing edge.
+    pub(in crate::app) fn shortcut(mut self, shortcut: impl Into<SharedString>) -> Self {
+        self.shortcut = Some(shortcut.into());
+        self
     }
     pub(in crate::app) const fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
@@ -65,6 +87,10 @@ impl Menu {
         self.on_select = Some(std::rc::Rc::new(handler));
         self
     }
+    #[expect(
+        clippy::too_many_lines,
+        reason = "A menu item sets its colors, shortcut, checkmark and keyboard handling."
+    )]
     pub(in crate::app) fn build(
         self,
         scheme: &ColorScheme,
@@ -82,9 +108,11 @@ impl Menu {
             .id(self.id.clone())
             .flex()
             .flex_col()
-            .w(theme::ui_rem(192.0))
-            .py(theme::ui_rem(8.0))
-            .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
+            .min_w(theme::ui_rem(200.0))
+            .p(theme::ui_rem(6.0))
+            .rounded(theme::ui_rem(shape::CORNER_SMALL))
+            .shadow(menu_shadows(scheme))
+            .occlude()
             .bg(color(colors.container))
             .text_color(color(colors.content));
         for (index, item) in self.items.into_iter().enumerate() {
@@ -99,13 +127,29 @@ impl Menu {
                 .debug_selector(move || row_id)
                 .flex()
                 .items_center()
-                .h(theme::ui_rem(48.0))
-                .px(theme::ui_rem(12.0))
-                .gap(theme::ui_rem(12.0))
+                .h(theme::ui_rem(40.0))
+                .rounded(theme::ui_rem(shape::CORNER_SLIM))
+                .whitespace_nowrap()
+                .px(theme::ui_rem(10.0))
+                .gap(theme::ui_rem(10.0))
                 .m3_type(typography::LABEL_LARGE)
                 .text_color(color(colors.content))
-                .child(m3_icon(item.icon, false, 24.0, color(colors.content)))
-                .child(item.label.clone())
+                .when_some(item.icon, |row, icon| {
+                    row.child(m3_icon(icon, false, 18.0, color(colors.content)))
+                })
+                .child(div().flex_1().child(item.label.clone()))
+                .when(item.checked, |row| {
+                    row.child(m3_icon(Symbol::Check, false, 16.0, color(colors.content)))
+                })
+                .when_some(item.shortcut, |row, shortcut| {
+                    row.child(
+                        div()
+                            .pl(theme::ui_rem(14.0))
+                            .m3_type(typography::BODY_SMALL)
+                            .text_color(color(scheme.on_surface_variant))
+                            .child(shortcut),
+                    )
+                })
                 .when(item.enabled, |row| {
                     row.cursor_pointer()
                         .hover(move |style| style.bg(color(colors.hovered())))
@@ -169,10 +213,10 @@ mod tests {
             let scheme = crate::material::scheme(theme);
             let enabled = menu_colors(true, scheme);
             let disabled = menu_colors(false, scheme);
-            assert_eq!(enabled.container, scheme.surface_container);
+            assert_eq!(enabled.container, scheme.surface_container_low);
             assert_eq!(enabled.content, scheme.on_surface);
             assert_eq!(disabled.container, enabled.container);
-            assert_eq!(disabled.content, state::disabled_content(scheme.on_surface));
+            assert_eq!(disabled.content, scheme.on_surface_variant);
         }
     }
 }

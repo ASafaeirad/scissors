@@ -1,6 +1,5 @@
 //! Finds black bars in the selected source and loads them into the draft crop.
 
-use super::preview_panel::{CropSourceDimensions, crop_size_label};
 use super::*;
 use scissors_core::cropdetect::{self, DetectedCrop};
 
@@ -18,21 +17,19 @@ pub(in crate::app) enum CropDetectState {
     },
 }
 
-/// What the crop toolbar's status pill shows: detection progress or failure, otherwise the
-/// crop's output size.
-pub(in crate::app) fn crop_status_label(
+/// What a finished detection has to say, until the crop changes.
+pub(in crate::app) fn crop_detect_notice(
     detect: &CropDetectState,
     draft_crop: Option<CropRect>,
-    draft_size: Option<CropSourceDimensions>,
-) -> Option<String> {
+) -> Option<&'static str> {
     match detect {
-        CropDetectState::Running(_) => Some("Detecting black bars…".to_string()),
-        CropDetectState::Notice { draft, message } if *draft == draft_crop => {
-            Some((*message).to_string())
-        }
-        _ => draft_size.map(crop_size_label),
+        CropDetectState::Notice { draft, message } if *draft == draft_crop => Some(message),
+        _ => None,
     }
 }
+
+const NO_BARS: &str = "No black bars found. The crop is unchanged.";
+const DETECTION_FAILED: &str = "Couldn't check for black bars. The crop is unchanged.";
 
 /// Converts a detected crop in source pixels to a normalized draft crop rect.
 pub(in crate::app) fn detected_crop_rect(crop: DetectedCrop, width: u32, height: u32) -> CropRect {
@@ -148,8 +145,8 @@ impl ScissorsRoot {
                 self.preview_ui.crop_aspect = "free".to_string();
                 return true;
             }
-            Ok(Some(_)) => "No black bars found",
-            Ok(None) | Err(_) => "Couldn't detect black bars",
+            Ok(Some(_)) => NO_BARS,
+            Ok(None) | Err(_) => DETECTION_FAILED,
         };
         self.preview_ui.crop_detect = CropDetectState::Notice {
             draft: self.preview_ui.draft_crop,
@@ -241,8 +238,8 @@ mod tests {
 
         assert_eq!(root.preview_ui.draft_crop, draft);
         assert_eq!(
-            crop_status_label(&root.preview_ui.crop_detect, draft, None).as_deref(),
-            Some("No black bars found")
+            crop_detect_notice(&root.preview_ui.crop_detect, draft),
+            Some(NO_BARS)
         );
     }
 
@@ -256,16 +253,12 @@ mod tests {
 
         assert_eq!(root.preview_ui.draft_crop, draft);
         assert_eq!(
-            crop_status_label(&root.preview_ui.crop_detect, draft, None).as_deref(),
-            Some("Couldn't detect black bars")
+            crop_detect_notice(&root.preview_ui.crop_detect, draft),
+            Some(DETECTION_FAILED)
         );
         assert!(root.reset_preview_crop_selection());
         assert_eq!(
-            crop_status_label(
-                &root.preview_ui.crop_detect,
-                root.preview_ui.draft_crop,
-                None
-            ),
+            crop_detect_notice(&root.preview_ui.crop_detect, root.preview_ui.draft_crop),
             None
         );
     }
@@ -286,7 +279,7 @@ mod tests {
         let mut root = root_with_video();
         root.preview_ui.crop_detect = CropDetectState::Notice {
             draft: Some(default_crop_rect()),
-            message: "No black bars found",
+            message: NO_BARS,
         };
         assert!(root.toggle_selected_crop_mode());
         assert!(root.toggle_selected_crop_mode());
@@ -308,15 +301,12 @@ mod tests {
     }
 
     #[test]
-    fn running_detection_shows_progress_and_blocks_a_second_run() {
+    fn running_detection_blocks_a_second_run() {
         let mut root = root_with_video();
         assert!(root.crop_detection_available());
         root.preview_ui.crop_detect = CropDetectState::Running("video".to_string());
 
         assert!(!root.crop_detection_available());
-        assert_eq!(
-            crop_status_label(&root.preview_ui.crop_detect, None, None).as_deref(),
-            Some("Detecting black bars…")
-        );
+        assert_eq!(crop_detect_notice(&root.preview_ui.crop_detect, None), None);
     }
 }

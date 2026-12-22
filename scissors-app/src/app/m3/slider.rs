@@ -1,30 +1,51 @@
 use super::{ColorScheme, M3Text, Styled, apply_focus, color, div, theme};
-use crate::material::{shape, state, typography};
+use crate::material::{shape, typography};
 use gpui::{
     FocusHandle, InteractiveElement, Orientation, ParentElement, Role, SharedString,
     StatefulInteractiveElement, prelude::FluentBuilder, relative,
 };
 
-pub(in crate::app) const M3_SLIDER_HEIGHT: f32 = 44.0;
-const TRACK_HEIGHT: f32 = 16.0;
-const TRACK_TOP: f32 = (M3_SLIDER_HEIGHT - TRACK_HEIGHT) / 2.0;
-const TRACK_OUTER_CORNER: f32 = TRACK_HEIGHT / 2.0;
-const TRACK_INNER_CORNER: f32 = 2.0;
+pub(in crate::app) const M3_SLIDER_HEIGHT: f32 = 40.0;
+/// The filled part never gets narrower than this, so the handle stays inside the corner.
+const FILLED_MIN_WIDTH: f32 = 8.0;
 const HANDLE_WIDTH: f32 = 4.0;
-/// Space between the handle and each track segment.
-const HANDLE_GAP: f32 = 6.0;
-const STOP_SIZE: f32 = 4.0;
-const STOP_INSET: f32 = (TRACK_HEIGHT - STOP_SIZE) / 2.0;
-/// Stops this close to the handle (as a track fraction) are hidden behind it.
-const STOP_HANDLE_TOLERANCE: f32 = 0.005;
-const VALUE_LABEL_HEIGHT: f32 = 44.0;
-const VALUE_LABEL_MIN_WIDTH: f32 = 48.0;
-const VALUE_LABEL_GAP: f32 = 8.0;
+/// Height of each half of the split handle, at rest and under the pointer.
+const HANDLE_NOTCH: f32 = 9.0;
+const HANDLE_NOTCH_HOVERED: f32 = 13.0;
+const HANDLE_INSET: f32 = 2.0;
 
-/// An M3 slider: an active track, a 4px bar handle and an inactive track, separated by gaps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) struct SliderColors {
+    pub(in crate::app) container: theme::RgbaToken,
+    /// The part up to the value. Disabled sliders have none.
+    pub(in crate::app) filled: Option<theme::RgbaToken>,
+    pub(in crate::app) handle: theme::RgbaToken,
+    pub(in crate::app) text: theme::RgbaToken,
+}
+
+pub(in crate::app) const fn slider_colors(enabled: bool, scheme: &ColorScheme) -> SliderColors {
+    SliderColors {
+        container: scheme.surface_container,
+        filled: if enabled {
+            Some(scheme.surface_container_highest)
+        } else {
+            None
+        },
+        handle: scheme.primary,
+        text: if enabled {
+            scheme.on_surface
+        } else {
+            scheme.on_surface_variant
+        },
+    }
+}
+
+/// A slider block: one 40px control that carries its own name and value. The part up to the
+/// value is filled, and a handle split into a top and a bottom mark sits at its edge, clear of
+/// the text.
 ///
-/// Like the Scissors slider, this draws state only. The caller owns pointer and keyboard input,
-/// typically by converting mouse positions with the slider's bounds.
+/// This draws state only. The caller owns pointer and keyboard input, typically by converting
+/// mouse positions with the slider's bounds.
 pub(in crate::app) struct Slider {
     id: SharedString,
     label: SharedString,
@@ -32,14 +53,12 @@ pub(in crate::app) struct Slider {
     min: f64,
     max: f64,
     value_text: Option<String>,
-    show_value_label: bool,
-    stops: Vec<f32>,
     enabled: bool,
     focus: Option<FocusHandle>,
 }
 
 impl Slider {
-    /// `label` is announced to assistive tech. Values outside `min..=max` are clamped.
+    /// `label` is the visible name. Values outside `min..=max` are clamped.
     pub(in crate::app) fn new(
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
@@ -54,30 +73,14 @@ impl Slider {
             min,
             max,
             value_text: None,
-            show_value_label: false,
-            stops: Vec::new(),
             enabled: true,
             focus: None,
         }
     }
 
-    /// Text announced for the current value, and shown in the value label. Defaults to the
-    /// rounded number.
+    /// The value as shown and announced. Defaults to the rounded number.
     pub(in crate::app) fn value_text(mut self, text: impl Into<String>) -> Self {
         self.value_text = Some(text.into());
-        self
-    }
-
-    /// Shows the value in an `inverse_surface` bubble above the handle, e.g. while dragging.
-    pub(in crate::app) const fn show_value_label(mut self, show: bool) -> Self {
-        self.show_value_label = show;
-        self
-    }
-
-    /// Stop indicators for a discrete slider, as track fractions in `0..=1`. Without stops, only
-    /// the maximum is marked.
-    pub(in crate::app) fn stops(mut self, stops: impl IntoIterator<Item = f32>) -> Self {
-        self.stops = stops.into_iter().collect();
         self
     }
 
@@ -99,8 +102,6 @@ impl Slider {
             min,
             max,
             value_text,
-            show_value_label,
-            stops,
             enabled,
             focus,
         } = self;
@@ -108,67 +109,60 @@ impl Slider {
         // `max`/`min` rather than `clamp`: clamp panics on NaN bounds.
         let value = value.max(min.min(max)).min(max.max(min));
         let value_text = value_text.unwrap_or_else(|| format!("{value:.0}"));
-
-        let active = div()
-            .absolute()
-            .left_0()
-            .top(theme::ui_rem(TRACK_TOP))
-            .w(relative(fraction))
-            .h(theme::ui_rem(TRACK_HEIGHT))
-            .flex()
-            .pr(theme::ui_rem(HANDLE_GAP))
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .rounded_l(theme::ui_rem(TRACK_OUTER_CORNER))
-                    .rounded_r(theme::ui_rem(TRACK_INNER_CORNER))
-                    .bg(color(scheme.primary)),
-            );
-        let inactive = div()
-            .absolute()
-            .left(relative(fraction))
-            .right_0()
-            .top(theme::ui_rem(TRACK_TOP))
-            .h(theme::ui_rem(TRACK_HEIGHT))
-            .flex()
-            .pl(theme::ui_rem(HANDLE_GAP))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .h_full()
-                    .rounded_l(theme::ui_rem(TRACK_INNER_CORNER))
-                    .rounded_r(theme::ui_rem(TRACK_OUTER_CORNER))
-                    .bg(color(scheme.secondary_container)),
-            );
-        let stops = stop_dots(stops, fraction, scheme);
-        let handle = div()
-            .absolute()
-            .top_0()
-            .left(relative(fraction))
-            .ml(theme::ui_rem(-HANDLE_WIDTH / 2.0))
-            .w(theme::ui_rem(HANDLE_WIDTH))
-            .h(theme::ui_rem(M3_SLIDER_HEIGHT))
-            .rounded(theme::ui_rem(HANDLE_WIDTH / 2.0))
-            .bg(color(scheme.primary));
+        let colors = slider_colors(enabled, scheme);
+        let group = id.clone();
 
         let slider = div()
             .id(id)
+            .group(group.clone())
             .relative()
+            .flex_none()
             .w_full()
             .h(theme::ui_rem(M3_SLIDER_HEIGHT))
-            .when(!enabled, |this| {
-                this.opacity(state::DISABLED_CONTENT_OPACITY)
-            })
+            .rounded(theme::ui_rem(shape::CORNER_SMALL))
+            .overflow_hidden()
+            .bg(color(colors.container))
+            .text_color(color(colors.text))
             .when(enabled, gpui::Styled::cursor_pointer)
-            .child(active)
-            .child(inactive)
-            .child(stops)
-            .child(handle)
-            .when(show_value_label, |this| {
-                this.child(value_label(value_text.clone(), fraction, scheme))
-            });
+            .when_some(colors.filled, |this, filled| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(fraction))
+                        .min_w(theme::ui_rem(FILLED_MIN_WIDTH))
+                        .rounded(theme::ui_rem(shape::CORNER_SMALL))
+                        .bg(color(filled))
+                        .child(handle_notch(true, &group, colors.handle))
+                        .child(handle_notch(false, &group, colors.handle)),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .px(theme::ui_rem(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(theme::ui_rem(8.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .m3_type(typography::LABEL_LARGE)
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .m3_type(typography::TITLE_SMALL)
+                            .font_features(crate::assets::scissors_tabular_number_font_features())
+                            .child(value_text.clone()),
+                    ),
+            );
 
         apply_focus(
             slider
@@ -186,69 +180,25 @@ impl Slider {
     }
 }
 
-/// Bubble centered over the handle. A zero-width anchor at the handle position centers the
-/// bubble without knowing its rendered width.
-fn value_label(text: String, fraction: f32, scheme: &ColorScheme) -> gpui::Div {
+/// One half of the split handle.
+fn handle_notch(top: bool, group: &SharedString, handle: theme::RgbaToken) -> gpui::Div {
     div()
         .absolute()
-        .left(relative(fraction))
-        .bottom(theme::ui_rem(M3_SLIDER_HEIGHT + VALUE_LABEL_GAP))
-        .w_0()
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .min_w(theme::ui_rem(VALUE_LABEL_MIN_WIDTH))
-                .h(theme::ui_rem(VALUE_LABEL_HEIGHT))
-                .px(theme::ui_rem(16.0))
-                .rounded(theme::ui_rem(VALUE_LABEL_HEIGHT / 2.0))
-                .bg(color(scheme.inverse_surface))
-                .text_color(color(scheme.inverse_on_surface))
-                .m3_type(typography::LABEL_LARGE)
-                .whitespace_nowrap()
-                .child(text),
-        )
-}
-
-/// Stop indicators, spaced between the end stops, which sit inside the rounded track ends.
-/// Without stops, only the maximum is marked.
-fn stop_dots(stops: Vec<f32>, fraction: f32, scheme: &ColorScheme) -> gpui::Div {
-    let stops = if stops.is_empty() { vec![1.0] } else { stops };
-    div()
-        .absolute()
-        .top(theme::ui_rem(TRACK_TOP + STOP_INSET))
-        .left(theme::ui_rem(STOP_INSET + STOP_SIZE / 2.0))
-        .right(theme::ui_rem(STOP_INSET + STOP_SIZE / 2.0))
-        .h(theme::ui_rem(STOP_SIZE))
-        .children(stops.into_iter().filter_map(|stop| {
-            let on_active = stop_on_active_track(stop, fraction)?;
-            Some(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left(relative(stop.clamp(0.0, 1.0)))
-                    .ml(theme::ui_rem(-STOP_SIZE / 2.0))
-                    .size(theme::ui_rem(STOP_SIZE))
-                    .rounded(theme::ui_rem(shape::CORNER_FULL))
-                    .bg(color(if on_active {
-                        scheme.on_primary
-                    } else {
-                        scheme.on_secondary_container
-                    })),
-            )
-        }))
-}
-
-/// Whether a stop at `stop` sits on the active track, or `None` when the handle covers it.
-fn stop_on_active_track(stop: f32, fraction: f32) -> Option<bool> {
-    if !stop.is_finite() || (stop - fraction).abs() < STOP_HANDLE_TOLERANCE {
-        return None;
-    }
-    Some(stop < fraction)
+        .right(theme::ui_rem(HANDLE_INSET))
+        .w(theme::ui_rem(HANDLE_WIDTH))
+        .h(theme::ui_rem(HANDLE_NOTCH))
+        .bg(color(handle))
+        .group_hover(group.clone(), |style| {
+            style.h(theme::ui_rem(HANDLE_NOTCH_HOVERED))
+        })
+        .map(|this| {
+            if top {
+                this.top_0().rounded_b(theme::ui_rem(shape::CORNER_HANDLE))
+            } else {
+                this.bottom_0()
+                    .rounded_t(theme::ui_rem(shape::CORNER_HANDLE))
+            }
+        })
 }
 
 /// Position of `value` along the track, in `0..=1`. A zero-width range sits at the start.
@@ -288,15 +238,13 @@ mod tests {
     }
 
     #[test]
-    fn stops_switch_color_at_the_handle_and_hide_under_it() {
-        assert_eq!(stop_on_active_track(0.0, 0.5), Some(true));
-        assert_eq!(stop_on_active_track(0.75, 0.5), Some(false));
-        assert_eq!(stop_on_active_track(0.5, 0.5), None);
-        assert_eq!(stop_on_active_track(f32::NAN, 0.5), None);
-    }
-
-    #[test]
-    fn track_is_vertically_centered() {
-        assert!((TRACK_TOP.mul_add(2.0, TRACK_HEIGHT) - M3_SLIDER_HEIGHT).abs() < f32::EPSILON);
+    fn only_enabled_sliders_show_how_far_they_are() {
+        let scheme = crate::material::scheme(crate::appearance::ColorTheme::Dark);
+        let on = slider_colors(true, scheme);
+        let off = slider_colors(false, scheme);
+        assert_eq!(on.filled, Some(scheme.surface_container_highest));
+        assert_eq!(on.handle, scheme.primary);
+        assert_eq!(off.filled, None);
+        assert_eq!(off.text, scheme.on_surface_variant);
     }
 }

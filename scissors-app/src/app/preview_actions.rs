@@ -1,6 +1,6 @@
 use super::project_playhead::PlayheadChange;
 use super::*;
-use crate::app::crop_detect::{CropDetectState, crop_status_label};
+use crate::app::crop_detect::{CropDetectState, crop_detect_notice};
 use crate::app::preview_panel::{CropSourceDimensions, preview_presented_frame};
 use crate::conversion_runner::core_config_from_gpui;
 use crate::numeric::rounded_f64_to_u64;
@@ -131,6 +131,10 @@ impl ScissorsRoot {
         false
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Every state the runtime can be in is compared with the selection here."
+    )]
     pub(super) fn sync_preview_runtime_for_selection(
         &mut self,
         request: Option<PreviewRuntimeRequest>,
@@ -212,7 +216,12 @@ impl ScissorsRoot {
 
         let key = request.key.clone();
         let position = (key.file_id == "project" && key.source_kind == PreviewSourceKind::Video)
-            .then(|| self.project_playhead_seconds());
+            .then(|| self.project_playhead_seconds())
+            .or_else(|| {
+                (key.source_kind == PreviewSourceKind::Video)
+                    .then_some(self.preview_ui.source_edit_position)
+                    .flatten()
+            });
         self.preview_ui.pending_runtime_key = Some(key.clone());
         cx.spawn(async move |this, cx| {
             let config = request.config;
@@ -334,37 +343,22 @@ impl ScissorsRoot {
         }
     }
 
-    pub(super) fn zoom_preview_canvas(
-        &mut self,
-        direction: PreviewCanvasZoomDirection,
-        cx: &Context<Self>,
-    ) -> bool {
-        let multiplier = match direction {
-            PreviewCanvasZoomDirection::In => PREVIEW_CANVAS_ZOOM_STEP,
-            PreviewCanvasZoomDirection::Out => 1.0 / PREVIEW_CANVAS_ZOOM_STEP,
-        };
-        let current_zoom = self.preview_ui.canvas.target_zoom;
-        let next_zoom = clamp_preview_canvas_zoom(current_zoom * multiplier);
-        if (next_zoom - current_zoom).abs() <= f64::EPSILON {
-            return false;
-        }
+    /// The picture scale relative to fitting the preview, or `None` while it fits.
+    pub(super) fn preview_canvas_zoom(&self) -> Option<f64> {
+        let zoom = self.preview_ui.canvas.target_zoom;
+        (!self.preview_ui.canvas.auto_fit_pending
+            && (zoom - PREVIEW_CANVAS_INITIAL_CONTAIN_SCALE).abs() > 0.001)
+            .then_some(zoom)
+    }
 
-        let zoom_ratio = if current_zoom > f64::EPSILON {
-            next_zoom / current_zoom
-        } else {
-            1.0
-        };
-        let target_pan_x = self.preview_ui.canvas.target_pan_x * zoom_ratio;
-        let target_pan_y = self.preview_ui.canvas.target_pan_y * zoom_ratio;
-        let (target_pan_x, target_pan_y) =
-            self.clamp_preview_canvas_pan_for_state(target_pan_x, target_pan_y, next_zoom);
-
-        self.preview_ui.canvas.target_zoom = next_zoom;
-        self.preview_ui.canvas.target_pan_x = target_pan_x;
-        self.preview_ui.canvas.target_pan_y = target_pan_y;
+    /// Scales the picture around its centre. `None` fits it to the preview.
+    pub(super) fn set_preview_canvas_zoom(&mut self, zoom: Option<f64>, cx: &Context<Self>) {
+        self.preview_ui.canvas.target_zoom =
+            clamp_preview_canvas_zoom(zoom.unwrap_or(PREVIEW_CANVAS_INITIAL_CONTAIN_SCALE));
+        self.preview_ui.canvas.target_pan_x = 0.0;
+        self.preview_ui.canvas.target_pan_y = 0.0;
         self.preview_ui.canvas.auto_fit_pending = false;
         self.schedule_preview_frame_tick(cx);
-        true
     }
 
     pub(in crate::app) fn set_preview_canvas_bounds(
@@ -382,26 +376,6 @@ impl ScissorsRoot {
         }
         let auto_fit_changed = self.apply_preview_canvas_auto_fit();
         bounds_changed || auto_fit_changed
-    }
-
-    fn clamp_preview_canvas_pan_for_state(&self, pan_x: f64, pan_y: f64, zoom: f64) -> (f64, f64) {
-        let Some(bounds) = self.preview_ui.canvas_bounds else {
-            return (0.0, 0.0);
-        };
-        let Some((media_width, media_height)) = self.preview_canvas_media_dimensions() else {
-            return (0.0, 0.0);
-        };
-        let Some((max_x, max_y)) = preview_canvas_pan_limits(
-            f64::from(bounds.size.width.as_f32()),
-            f64::from(bounds.size.height.as_f32()),
-            media_width,
-            media_height,
-            zoom,
-        ) else {
-            return (0.0, 0.0);
-        };
-
-        (pan_x.clamp(-max_x, max_x), pan_y.clamp(-max_y, max_y))
     }
 
     fn preview_canvas_media_dimensions(&self) -> Option<(f64, f64)> {
@@ -561,6 +535,7 @@ impl ScissorsRoot {
             && !self.preview_ui.crop_mode
             && !self.preview_ui.overlay.overlay_mode()
         {
+            self.preview_ui.source_edit_position = None;
             if self.preview_ui.playback_file_id.as_deref() != Some("project") {
                 self.init_project_playback(self.preview_ui.project_playhead_seconds);
             }
@@ -625,6 +600,10 @@ impl ScissorsRoot {
             self.preview_ui
                 .playback
                 .sync_cut_segments(&config.cut_segments);
+            if let Some(time) = self.preview_ui.source_edit_position {
+                // The session opens here too, so this only sets the state shown until then.
+                let _ = self.preview_ui.playback.seek_once_to_time(time);
+            }
             return;
         }
 
@@ -900,17 +879,11 @@ impl ScissorsRoot {
             has_crop_dimensions: preview_crop_source_dimensions(metadata, &config.rotation)
                 .is_some(),
             draft_size,
-            status: self
-                .preview_ui
-                .crop_mode
-                .then(|| {
-                    crop_status_label(
-                        &self.preview_ui.crop_detect,
-                        self.preview_ui.draft_crop,
-                        draft_size,
-                    )
-                })
-                .flatten(),
+            detecting_bars: matches!(self.preview_ui.crop_detect, CropDetectState::Running(_)),
+            detect_notice: crop_detect_notice(
+                &self.preview_ui.crop_detect,
+                self.preview_ui.draft_crop,
+            ),
             can_detect_bars: self.crop_detection_available(),
             rotation: config.rotation.clone(),
             flip_horizontal: config.flip_horizontal,
@@ -927,6 +900,7 @@ impl ScissorsRoot {
         if self.preview_ui.overlay_file_id.as_deref() != selected_file_id {
             self.preview_ui.overlay_file_id = selected_file_id.map(str::to_string);
             self.preview_ui.overlay = PreviewOverlayState::new();
+            self.preview_ui.overlay_picker = false;
             self.clear_preview_overlay_dimensions();
         }
 
@@ -942,6 +916,7 @@ impl ScissorsRoot {
 
     pub(super) fn preview_overlay_render_state(&self) -> PreviewOverlayRenderState {
         PreviewOverlayRenderState {
+            picking: self.preview_ui.overlay_picker,
             overlay_mode: self.preview_ui.overlay.overlay_mode(),
             has_overlay: self.preview_ui.overlay.has_overlay(),
             overlay: self.preview_ui.overlay.render_overlay().cloned(),
@@ -949,25 +924,97 @@ impl ScissorsRoot {
         }
     }
 
-    pub(super) fn trigger_selected_overlay(&mut self, window: &Window, cx: &Context<Self>) -> bool {
+    /// Opens the overlay controls, or closes them and keeps the changes.
+    pub(super) fn trigger_selected_overlay(&mut self) -> bool {
         if !self.selected_preview_overlay_controls_enabled() {
             return false;
         }
-
+        if self.overlay_editor_open() {
+            return self.finish_overlay_editor();
+        }
+        self.preview_ui.crop_mode = false;
+        self.preview_ui.draft_crop = None;
+        self.preview_ui.crop_drag = None;
         if self.preview_ui.overlay.overlay().is_none() {
-            self.prompt_selected_overlay_image(window, cx);
-            return false;
+            self.hold_playhead_in_selected_clip();
+            self.preview_ui.overlay_picker = true;
+            return true;
         }
-
-        if self.preview_ui.overlay.overlay_mode() {
-            return self.set_selected_overlay_mode(false);
-        }
-
+        self.begin_source_edit();
         let change = self
             .preview_ui
             .overlay
             .toggle_overlay_mode(self.file_queue.selected_file_locked());
         self.apply_preview_overlay_mode_change(change)
+    }
+
+    pub(super) const fn overlay_editor_open(&self) -> bool {
+        self.preview_ui.overlay_picker || self.preview_ui.overlay.overlay_mode()
+    }
+
+    /// Closes the overlay controls. Keeps what was edited.
+    pub(super) fn finish_overlay_editor(&mut self) -> bool {
+        let picking = std::mem::take(&mut self.preview_ui.overlay_picker);
+        self.set_selected_overlay_mode(false) || picking
+    }
+
+    /// The selected clip as the project plays it.
+    fn selected_project_source(&self) -> Option<scissors_core::types::TimelineSource> {
+        if !self.project.enabled {
+            return None;
+        }
+        let id = self.file_queue.selected_file_id()?;
+        self.project_timeline_clips()
+            .into_iter()
+            .find(|(placement, _)| placement.id == id)
+            .map(|(_, source)| source)
+    }
+
+    /// Moves the playhead into the selected clip when it is elsewhere, so an edit of the
+    /// picture can be seen.
+    fn hold_playhead_in_selected_clip(&mut self) {
+        let Some(source) = self.selected_project_source() else {
+            return;
+        };
+        let (start, length) = super::timeline_edit::clip_extent(&source);
+        let current = self.project_playhead_seconds();
+        if (start..start + length).contains(&current) {
+            return;
+        }
+        // Its first frame, unless the playhead is past the clip.
+        let time = if current < start {
+            start
+        } else {
+            (start + length - 0.1).max(start)
+        };
+        let command = self.preview_ui.playback.seek_once_to_time(time);
+        self.apply_preview_media_command(command, true, None);
+        self.reveal_project_playhead();
+    }
+
+    /// Crop and overlay edits show the clip's own file. Opens it on the frame the project
+    /// shows at the playhead.
+    fn begin_source_edit(&mut self) {
+        self.hold_playhead_in_selected_clip();
+        self.preview_ui.source_edit_position = self.selected_project_source().map(|source| {
+            scissors_core::clip_time::source_time(&source, self.project_playhead_seconds())
+        });
+    }
+
+    /// The project time on show, also while the preview plays a clip's own file.
+    pub(super) fn displayed_project_time(&self) -> f64 {
+        match self.preview_ui.playback_file_id.as_deref() {
+            None | Some("project") => self.preview_ui.playback.current_time(),
+            Some(_) => self.selected_project_source().map_or(
+                self.preview_ui.project_playhead_seconds,
+                |source| {
+                    scissors_core::clip_time::project_time(
+                        &source,
+                        self.preview_ui.playback.current_time(),
+                    )
+                },
+            ),
+        }
     }
 
     pub(super) fn prompt_timeline_audio(&self, window: &Window, cx: &Context<Self>) {
@@ -1052,9 +1099,19 @@ impl ScissorsRoot {
             let Some(path) = pick_overlay_image_file(dialog).await else {
                 return;
             };
-            if !is_supported_overlay_image_path(&path) {
-                return;
-            }
+            this.update(cx, |root, cx| root.use_overlay_image(path, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Puts the image at `path` over the selected clip, replacing the one it has.
+    pub(super) fn use_overlay_image(&self, path: PathBuf, cx: &Context<Self>) {
+        if !is_supported_overlay_image_path(&path) {
+            return;
+        }
+        let file_id = self.file_queue.selected_file_id().map(str::to_string);
+        cx.spawn(async move |this, cx| {
             let dimensions = cx
                 .background_spawn({
                     let path = path.clone();
@@ -1064,25 +1121,30 @@ impl ScissorsRoot {
             let path = path.to_string_lossy().to_string();
 
             this.update(cx, move |root, cx| {
-                if !root.selected_preview_overlay_controls_enabled() {
+                // The selection can change while the image is read.
+                if root.file_queue.selected_file_id() != file_id.as_deref()
+                    || !root.selected_preview_overlay_controls_enabled()
+                {
                     return;
                 }
-
-                let Some(overlay) = root
+                if !root.preview_ui.overlay.overlay_mode() {
+                    root.begin_source_edit();
+                }
+                if root
                     .preview_ui
                     .overlay
                     .set_overlay_from_path(path.clone(), root.file_queue.selected_file_locked())
-                else {
+                    .is_none()
+                {
                     return;
-                };
+                }
+                root.preview_ui.overlay_picker = false;
                 root.preview_ui.crop_mode = false;
                 root.preview_ui.draft_crop = None;
                 root.preview_ui.crop_drag = None;
-                root.preview_ui.overlay_dimensions_key = Some(path.clone());
+                root.preview_ui.overlay_dimensions_key = Some(path);
                 root.preview_ui.pending_overlay_dimensions_key = None;
                 root.preview_ui.overlay_image_dimensions = dimensions;
-
-                let _ = overlay;
                 cx.notify();
             })
             .ok();
@@ -1151,22 +1213,17 @@ impl ScissorsRoot {
         true
     }
 
-    pub(in crate::app) const fn set_preview_overlay_opacity_slider_bounds(
+    /// `width` is a fraction of the picture's width.
+    pub(super) fn set_selected_overlay_size(
         &mut self,
-        bounds: Bounds<Pixels>,
-    ) {
-        self.preview_ui.overlay_opacity_slider_bounds = Some(bounds);
-    }
-
-    pub(super) fn commit_preview_overlay_opacity_at_position(
-        &mut self,
-        position: Point<Pixels>,
+        width: f64,
+        media: Option<PreviewMediaRenderState>,
     ) -> bool {
-        let Some(bounds) = self.preview_ui.overlay_opacity_slider_bounds else {
-            return false;
-        };
-        let opacity = timeline_slider_percent_from_bounds(position, bounds);
-        self.set_selected_overlay_opacity(opacity)
+        let height_ratio = self.preview_overlay_height_ratio(media);
+        self.preview_ui
+            .overlay
+            .set_size(width, height_ratio, self.file_queue.selected_file_locked())
+            .is_some()
     }
 
     pub(super) fn apply_preview_overlay_drag(
@@ -1363,6 +1420,8 @@ impl ScissorsRoot {
             return true;
         }
 
+        self.finish_overlay_editor();
+        self.begin_source_edit();
         self.preview_ui.crop_mode = true;
         self.preview_ui.draft_crop = Some(applied_crop.unwrap_or_else(default_crop_rect));
         self.preview_ui.crop_aspect = crop_aspect;
@@ -2249,14 +2308,6 @@ impl ScissorsRoot {
             container: Some(config.container.as_str()),
         }))
     }
-    pub(super) fn resolve_selected_settings_tab(&mut self, metadata: Option<&SourceMetadata>) {
-        let next_tab = self
-            .selected_config()
-            .map_or(SettingsTab::VideoFilters, |config| {
-                resolve_active_settings_tab(self.settings_ui.active_tab, config, metadata)
-            });
-        self.settings_ui.active_tab = next_tab;
-    }
 }
 
 fn preview_runtime_request(
@@ -2335,11 +2386,14 @@ pub(super) fn preview_runtime_dimensions(
     } else {
         1.0
     };
+    // Projects render onto the whole frame, so it needs the stage's exact shape. Any other
+    // shape would show bars around the picture.
+    let stage_width = canvas_width.max(canvas_height * 16.0 / 9.0);
+    let max_width = quantized_preview_dimension(stage_width * zoom * PREVIEW_ADAPTIVE_SCALE)
+        .clamp(PREVIEW_MIN_ADAPTIVE_WIDTH, DEFAULT_PREVIEW_MAX_WIDTH);
     PreviewRuntimeDimensions {
-        max_width: quantized_preview_dimension(canvas_width * zoom * PREVIEW_ADAPTIVE_SCALE)
-            .clamp(PREVIEW_MIN_ADAPTIVE_WIDTH, DEFAULT_PREVIEW_MAX_WIDTH),
-        max_height: quantized_preview_dimension(canvas_height * zoom * PREVIEW_ADAPTIVE_SCALE)
-            .clamp(PREVIEW_MIN_ADAPTIVE_HEIGHT, DEFAULT_PREVIEW_MAX_HEIGHT),
+        max_width,
+        max_height: max_width / 16 * 9,
     }
 }
 
@@ -2606,28 +2660,6 @@ pub(in crate::app) fn preview_canvas_initial_zoom(
 
     Some(clamp_preview_canvas_zoom(
         PREVIEW_CANVAS_INITIAL_CONTAIN_SCALE,
-    ))
-}
-
-pub(in crate::app) fn preview_canvas_pan_limits(
-    viewport_width: f64,
-    viewport_height: f64,
-    media_width: f64,
-    media_height: f64,
-    zoom: f64,
-) -> Option<(f64, f64)> {
-    let metrics = preview_canvas_layout_metrics(
-        viewport_width,
-        viewport_height,
-        media_width,
-        media_height,
-        zoom,
-        0.0,
-        0.0,
-    )?;
-    Some((
-        (viewport_width * PREVIEW_CANVAS_MAX_PAN).max(metrics.width) / 2.0,
-        (viewport_height * PREVIEW_CANVAS_MAX_PAN).max(metrics.height) / 2.0,
     ))
 }
 

@@ -650,34 +650,6 @@ const LEGACY_THEME_TOKENS: [&str; 12] = [
     "SCISSORS_AMBER",
 ];
 
-struct ApprovedUiColorLiteral {
-    path: &'static str,
-    function: &'static str,
-    constructor: &'static str,
-    arguments: &'static [f64],
-}
-
-const APPROVED_UI_COLOR_LITERALS: [ApprovedUiColorLiteral; 3] = [
-    ApprovedUiColorLiteral {
-        path: "scissors-app/src/app/preview_panel/crop_overlay.rs",
-        function: "crop_mask_rect",
-        constructor: "hsla",
-        arguments: &[0.0, 0.0, 0.0, 0.55],
-    },
-    ApprovedUiColorLiteral {
-        path: "scissors-app/src/app/preview_panel/crop_overlay.rs",
-        function: "preview_crop_handle",
-        constructor: "hsla",
-        arguments: &[0.0, 0.0, 0.0, 0.45],
-    },
-    ApprovedUiColorLiteral {
-        path: "scissors-app/src/app/preview_panel/overlay.rs",
-        function: "preview_overlay_handle",
-        constructor: "hsla",
-        arguments: &[0.0, 0.0, 0.0, 0.45],
-    },
-];
-
 #[derive(Debug, PartialEq)]
 struct UiColorLiteralCall {
     function: Option<String>,
@@ -801,22 +773,12 @@ fn analyze_theme_color_source(source: &str) -> syn::Result<ThemeColorAudit> {
     Ok(visitor.audit)
 }
 
-fn approved_ui_color_literal_index(path: &str, literal: &UiColorLiteralCall) -> Option<usize> {
-    APPROVED_UI_COLOR_LITERALS.iter().position(|approved| {
-        approved.path == path
-            && literal.function.as_deref() == Some(approved.function)
-            && literal.constructor == approved.constructor
-            && literal.arguments == approved.arguments
-    })
-}
-
 fn check_theme_color_literals() -> Result<()> {
     let root = repo_root()?;
     let mut source_paths = Vec::new();
     collect_rust_sources(&root.join("scissors-app/src"), &mut source_paths)?;
     source_paths.sort();
 
-    let mut approved_counts = vec![0_usize; APPROVED_UI_COLOR_LITERALS.len()];
     let mut violations = Vec::new();
 
     for path in source_paths {
@@ -844,35 +806,22 @@ fn check_theme_color_literals() -> Result<()> {
             continue;
         }
         for literal in audit.color_literals {
-            if let Some(index) = approved_ui_color_literal_index(&relative_path, &literal) {
-                approved_counts[index] += 1;
-            } else {
-                let function = literal.function.as_deref().unwrap_or("<module>");
-                let arguments = literal
-                    .arguments
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                violations.push(format!(
-                    "{relative_path}: unapproved {}({arguments}) in `{function}`",
-                    literal.constructor
-                ));
-            }
-        }
-    }
-
-    for (approved, actual_count) in APPROVED_UI_COLOR_LITERALS.iter().zip(approved_counts) {
-        if actual_count != 1 {
+            let function = literal.function.as_deref().unwrap_or("<module>");
+            let arguments = literal
+                .arguments
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
             violations.push(format!(
-                "{}: expected one approved {} literal in `{}`, found {actual_count}",
-                approved.path, approved.constructor, approved.function
+                "{relative_path}: color literal {}({arguments}) in `{function}`",
+                literal.constructor
             ));
         }
     }
 
     if violations.is_empty() {
-        println!("Theme color audit passed: no legacy tokens or unapproved UI literals.");
+        println!("Theme color audit passed: no legacy tokens or UI color literals.");
         Ok(())
     } else {
         Err(XtaskError::ThemeColorAudit {
@@ -1101,27 +1050,6 @@ mod tests {
                 constructor: "RgbaToken::from_rgb",
                 arguments: vec![255.0, 255.0, 255.0],
             }]
-        );
-    }
-
-    #[test]
-    fn theme_color_allowlist_requires_the_exact_function_context() {
-        let audit = analyze_theme_color_source(
-            r"
-            fn wrong_function() {
-                let _overlay = hsla(0.0, 0.0, 0.0, 0.55);
-            }
-            ",
-        )
-        .unwrap();
-        let literal = audit.color_literals.first().unwrap();
-
-        assert_eq!(
-            approved_ui_color_literal_index(
-                "scissors-app/src/app/preview_panel/crop_overlay.rs",
-                literal,
-            ),
-            None
         );
     }
 

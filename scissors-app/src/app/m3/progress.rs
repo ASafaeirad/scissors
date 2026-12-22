@@ -1,31 +1,26 @@
 use super::{ColorScheme, InteractiveElement, Styled, color, div, theme};
 use crate::material::shape;
 use gpui::{
-    ParentElement, Role, SharedString, StatefulInteractiveElement, prelude::FluentBuilder, relative,
+    ParentElement, Role, SharedString, StatefulInteractiveElement, prelude::FluentBuilder as _,
+    relative,
 };
 
-const TRACK_HEIGHT: f32 = 4.0;
-/// Space between the active indicator and the track.
-const TRACK_GAP: f32 = 4.0;
-const STOP_SIZE: f32 = 4.0;
+const TRACK_HEIGHT: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) struct ProgressColors {
     pub(in crate::app) active: theme::RgbaToken,
     pub(in crate::app) track: theme::RgbaToken,
-    pub(in crate::app) stop: theme::RgbaToken,
 }
 
 pub(in crate::app) const fn progress_colors(scheme: &ColorScheme) -> ProgressColors {
     ProgressColors {
         active: scheme.primary,
-        track: scheme.secondary_container,
-        stop: scheme.primary,
+        track: scheme.surface_container_highest,
     }
 }
 
-/// An M3 determinate linear progress indicator: a `primary` bar, a gap, the
-/// `secondary_container` track and a stop dot at the end.
+/// A 12px determinate progress bar: the accent over a neutral track.
 pub(in crate::app) struct LinearProgress {
     id: SharedString,
     label: SharedString,
@@ -50,7 +45,7 @@ impl LinearProgress {
     pub(in crate::app) fn build(self, scheme: &ColorScheme) -> gpui::Stateful<gpui::Div> {
         let colors = progress_colors(scheme);
         let value = progress_fraction(self.value);
-        let corner = theme::ui_rem(TRACK_HEIGHT / 2.0);
+        let corner = theme::ui_rem(shape::CORNER_EXTRA_SMALL);
         div()
             .id(self.id)
             .role(Role::ProgressIndicator)
@@ -58,38 +53,21 @@ impl LinearProgress {
             .aria_numeric_value(f64::from(value) * 100.0)
             .aria_min_numeric_value(0.0)
             .aria_max_numeric_value(100.0)
-            .relative()
+            .flex_none()
             .w_full()
             .h(theme::ui_rem(TRACK_HEIGHT))
-            .flex()
-            .items_center()
-            .when(value > 0.0, |this| {
-                this.gap(theme::ui_rem(TRACK_GAP)).child(
-                    div()
-                        .flex_none()
-                        .w(relative(value))
-                        .h_full()
-                        .rounded(corner)
-                        .bg(color(colors.active)),
-                )
-            })
-            .when(value < 1.0, |this| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .rounded(corner)
-                        .bg(color(colors.track)),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .right_0()
-                        .size(theme::ui_rem(STOP_SIZE))
-                        .rounded(theme::ui_rem(shape::CORNER_FULL))
-                        .bg(color(colors.stop)),
-                )
-            })
+            .rounded(corner)
+            .overflow_hidden()
+            .bg(color(colors.track))
+            .child(
+                // GPUI clips to a rectangle, so the fill rounds its own ends.
+                div()
+                    .w(relative(value))
+                    .h_full()
+                    .rounded_l(corner)
+                    .when(value >= 1.0, |fill| fill.rounded_r(corner))
+                    .bg(color(colors.active)),
+            )
     }
 }
 
@@ -109,12 +87,11 @@ mod tests {
     use crate::material;
 
     #[test]
-    fn indicator_is_primary_on_secondary_container_track() {
+    fn indicator_is_the_accent_on_a_neutral_track() {
         let scheme = material::scheme(ColorTheme::Dark);
         let colors = progress_colors(scheme);
         assert_eq!(colors.active, scheme.primary);
-        assert_eq!(colors.track, scheme.secondary_container);
-        assert_eq!(colors.stop, scheme.primary);
+        assert_eq!(colors.track, scheme.surface_container_highest);
     }
 
     #[test]

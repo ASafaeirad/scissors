@@ -1,9 +1,13 @@
-//! Material Symbols (Outlined, weight 400, 24px optical size) bundled as SVG assets.
+//! Bundled icons as SVG assets.
 //!
-//! Each symbol ships outlined and filled. Filled means selected or active: the current navigation
-//! destination, a toggled icon button. Use outlined otherwise.
+//! The everyday editing icons (transport, clips, tracks) are Solid glyphs: 24px, filled shapes
+//! with a 2.4 rounded outline and 2.6 rounded strokes. Solid has no separate selected style, so
+//! both files are the same, except for the toggle pictures (`snap`, `smart_guides`,
+//! `preview_axis`), where the filled file is the switched-on picture. The rest are Material
+//! Symbols (Outlined, weight 400, 24px optical size), outlined and filled.
 //!
-//! To add a symbol, download both styles into `assets/icons/material/` and add a line below:
+//! To add a Solid glyph, write both files by hand. To add a Material Symbol, download both styles
+//! into `assets/icons/material/`. Then add a line below:
 //!
 //! ```sh
 //! base=https://fonts.gstatic.com/s/i/short-term/release/materialsymbolsoutlined
@@ -13,7 +17,7 @@
 
 macro_rules! symbols {
     ($($variant:ident => $name:literal,)+) => {
-        /// A bundled Material Symbol.
+        /// A bundled icon.
         #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
         pub enum Symbol {
             $($variant,)+
@@ -75,6 +79,9 @@ symbols! {
     Add => "add",
     AddPhotoAlternate => "add_photo_alternate",
     ArrowBack => "arrow_back",
+    ArrowDropDown => "arrow_drop_down",
+    ArrowDropRight => "arrow_drop_right",
+    ArrowDropUp => "arrow_drop_up",
     ArrowLeft => "arrow_left",
     ArrowRight => "arrow_right",
     ChatBubble => "chat_bubble",
@@ -116,6 +123,7 @@ symbols! {
     NoteAdd => "note_add",
     Pause => "pause",
     PlayArrow => "play_arrow",
+    PreviewAxis => "preview_axis",
     Public => "public",
     RateReview => "rate_review",
     Redo => "redo",
@@ -127,7 +135,15 @@ symbols! {
     Save => "save",
     Search => "search",
     Settings => "settings",
+    SkipNext => "skip_next",
+    SkipPrevious => "skip_previous",
+    SmartGuides => "smart_guides",
+    Snap => "snap",
+    Sparkle => "sparkle",
+    Split => "split",
     Stop => "stop",
+    TrimEnd => "trim_end",
+    TrimStart => "trim_start",
     Tune => "tune",
     Undo => "undo",
     Upload => "upload",
@@ -173,12 +189,12 @@ mod tests {
 
     #[test]
     fn outlined_and_filled_styles_differ() {
-        // Line-only symbols (`add`, `crop`, `menu`) have no filled form and ship identical files,
+        // Solid glyphs and line-only symbols have no filled form and ship identical files,
         // so only check ones whose filled style is meaningfully different.
         for symbol in [
             Symbol::VideoLibrary,
             Symbol::ClosedCaption,
-            Symbol::VolumeUp,
+            Symbol::Snap,
             Symbol::FileExport,
         ] {
             assert_ne!(

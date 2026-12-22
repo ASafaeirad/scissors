@@ -70,7 +70,7 @@ impl ScissorsRoot {
                 && !select_all
             || self.active_view != ActiveView::Workspace
             || self.settings_ui.is_present
-            || self.drag_drop_ui.is_present
+            || self.drag_drop_ui.is_open
             || self.export_ui.present
             || self.project.confirm_discard.is_some()
         {

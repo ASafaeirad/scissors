@@ -7,8 +7,7 @@ impl ScissorsRoot {
         }
         self.flush_clip_settings();
         let Some(output_directory) = self
-            .default_output_directory
-            .as_ref()
+            .export_directory()
             .map(|path| path.to_string_lossy().into_owned())
         else {
             return Vec::new();
@@ -176,6 +175,7 @@ impl ScissorsRoot {
         );
     }
     pub(super) fn apply_conversion_event(&mut self, event: ConversionEvent) {
+        self.record_export_result(&event);
         self.conversion_events
             .apply_conversion_event(&mut self.file_queue, event);
         self.refresh_processing_state_from_queue();

@@ -1,24 +1,89 @@
-//! Cached source thumbnails and the library action menu state.
-use super::{FocusHandle, RenderImage};
+//! Cached source thumbnails and the media just deleted from the library.
+use super::{Context, FileItem, RenderImage, ScissorsRoot};
+use std::time::Duration;
 use std::{collections::HashMap, process::Command, sync::Arc};
 
 #[derive(Default)]
 pub(super) struct MediaAssetsState {
     pub(super) thumbnails: HashMap<String, Arc<RenderImage>>,
-    pub(super) menu: Option<AssetMenu>,
+    /// The last library entry deleted, while its Undo is on offer.
+    pub(super) removed: Option<RemovedSource>,
+    removals: u64,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct MediaAssetsProps<'a> {
-    pub(super) state: &'a MediaAssetsState,
-    pub(super) delete_enabled: bool,
+/// How long a deleted library entry can be brought back.
+const UNDO_REMOVAL_WINDOW: Duration = Duration::from_secs(8);
+
+/// A library entry with everything needed to put it back.
+pub(super) struct RemovedSource {
+    pub(super) file: FileItem,
+    index: usize,
+    selected: bool,
+    thumbnail: Option<Arc<RenderImage>>,
+    removal: u64,
 }
 
-#[derive(Clone)]
-pub(super) struct AssetMenu {
-    pub(super) source_id: String,
-    pub(super) focuses: [FocusHandle; 2],
-    pub(super) trigger: FocusHandle,
+impl ScissorsRoot {
+    /// Deletes a library entry and offers to undo that for a while. Clips made from it stay.
+    pub(super) fn remove_library_source_with_undo(&mut self, id: &str, cx: &Context<Self>) -> bool {
+        let library = &self.project.library;
+        let Some(index) = library.files().iter().position(|file| file.id == id) else {
+            return false;
+        };
+        let file = library.files()[index].clone();
+        let selected = library.selected_file_id() == Some(id);
+        let thumbnail = self.media_assets.thumbnails.get(id).cloned();
+        if !self.remove_library_source(id) {
+            return false;
+        }
+        self.media_assets.removals += 1;
+        let removal = self.media_assets.removals;
+        self.media_assets.removed = Some(RemovedSource {
+            file,
+            index,
+            selected,
+            thumbnail,
+            removal,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UNDO_REMOVAL_WINDOW).await;
+            this.update(cx, |root, cx| {
+                if root
+                    .media_assets
+                    .removed
+                    .as_ref()
+                    .is_some_and(|removed| removed.removal == removal)
+                {
+                    root.media_assets.removed = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    pub(super) fn restore_removed_library_source(&mut self) -> bool {
+        // An export keeps the project as it was when it started.
+        if self.is_processing {
+            return false;
+        }
+        let Some(removed) = self.media_assets.removed.take() else {
+            return false;
+        };
+        let id = removed.file.id.clone();
+        if let Some(thumbnail) = removed.thumbnail {
+            self.media_assets.thumbnails.insert(id.clone(), thumbnail);
+        }
+        self.project
+            .library
+            .insert_file(removed.index, removed.file);
+        if removed.selected {
+            self.project.library.select_existing_file(&id);
+        }
+        true
+    }
 }
 
 /// Decode a single small frame off the UI thread. GPUI uploads BGRA pixels.
@@ -61,6 +126,45 @@ pub(super) fn video_thumbnail(path: &str) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext;
+
+    #[gpui::test]
+    fn a_deleted_library_entry_comes_back_in_place(cx: &mut gpui::TestAppContext) {
+        let root = cx.new(|_| {
+            let mut root = ScissorsRoot::new();
+            root.project.enabled = true;
+            for id in ["a", "b", "c"] {
+                root.project
+                    .library
+                    .add_file(FileItem::from_path(id, format!("/tmp/{id}.mp4"), 1));
+            }
+            root.project.library.select_existing_file("b");
+            root
+        });
+        let ids = |root: &ScissorsRoot| {
+            root.project
+                .library
+                .files()
+                .iter()
+                .map(|file| file.id.clone())
+                .collect::<Vec<_>>()
+        };
+        root.update(cx, |root, cx| {
+            assert!(root.remove_library_source_with_undo("b", cx));
+            assert_eq!(ids(root), ["a", "c"]);
+            assert!(root.restore_removed_library_source());
+            assert_eq!(ids(root), ["a", "b", "c"]);
+            assert_eq!(root.project.library.selected_file_id(), Some("b"));
+            assert!(root.remove_library_source_with_undo("a", cx));
+        });
+        cx.executor().advance_clock(UNDO_REMOVAL_WINDOW);
+        cx.run_until_parked();
+        root.update(cx, |root, _| {
+            assert!(!root.restore_removed_library_source());
+            assert_eq!(ids(root), ["b", "c"]);
+        });
+    }
+
     #[test]
     #[ignore = "requires FFmpeg; run with --ignored"]
     fn video_thumbnail_decodes_a_bounded_bgra_frame_and_handles_missing_media() {

@@ -74,6 +74,43 @@ fn collect_supported_source_paths_in_directory(root: &Path, paths: &mut Vec<Path
     }
 }
 
+/// What a set of dropped files and folders holds.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DroppedFiles {
+    pub supported: usize,
+    pub skipped: usize,
+}
+
+/// Counts the files that would be imported and the ones that would be skipped.
+#[must_use]
+pub fn count_dropped_files(paths: &[PathBuf]) -> DroppedFiles {
+    fn count(path: &Path, is_dir: bool, total: &mut DroppedFiles) {
+        if is_dir {
+            for entry in std::fs::read_dir(path)
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+            {
+                // Like the import, this doesn't follow links inside a folder.
+                if let Ok(kind) = entry.file_type()
+                    && (kind.is_dir() || kind.is_file())
+                {
+                    count(&entry.path(), kind.is_dir(), total);
+                }
+            }
+        } else if is_supported_source_path(path) {
+            total.supported += 1;
+        } else {
+            total.skipped += 1;
+        }
+    }
+    let mut total = DroppedFiles::default();
+    for path in paths {
+        count(path, path.is_dir(), &mut total);
+    }
+    total
+}
+
 fn path_has_extension(path: &Path, allowed_extensions: &[&str]) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -152,8 +189,17 @@ mod tests {
 
         let paths = discover_supported_source_paths(vec![root.clone()]);
 
+        let counts = count_dropped_files(std::slice::from_ref(&root));
+
         std::fs::remove_dir_all(&root).expect("test media directory should be removed");
         assert_eq!(paths, [root.join("clip.mp4"), nested.join("still.PNG")]);
+        assert_eq!(
+            counts,
+            DroppedFiles {
+                supported: 2,
+                skipped: 1
+            }
+        );
     }
 
     #[test]

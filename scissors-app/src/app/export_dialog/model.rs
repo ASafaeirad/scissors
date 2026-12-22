@@ -3,51 +3,20 @@
 
 use super::super::settings_panel::is_lossless_audio_codec;
 use crate::file_queue::{FileItem, FileStatus};
-use crate::material::Symbol;
-use crate::numeric::{
-    rounded_f64_to_u32, rounded_f64_to_u64, u32_to_f32, u64_to_f64, usize_to_f32,
-};
+use crate::numeric::{rounded_f64_to_u32, u32_to_f32, usize_to_f32};
 use crate::preview::parse_time_to_seconds;
 use crate::settings::{
     AudioQualityRange, ConversionConfig, DEFAULT_VIDEO_BITRATE, ProcessingMode, SourceMetadata,
     audio_codec_supports_vbr, audio_quality_range, container_supports_audio, is_gif_container,
-    is_hardware_video_codec, is_video_preset_allowed, mp2_original_channels_are_unsupported,
+    is_hardware_video_codec, is_video_preset_allowed,
 };
 
-/// One of the format cards at the top of the dialog.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct ExportFormat {
-    pub(super) container: &'static str,
-    pub(super) label: &'static str,
-    pub(super) symbol: Symbol,
-    pub(super) description: &'static str,
-}
-
-pub(super) const EXPORT_FORMATS: [ExportFormat; 4] = [
-    ExportFormat {
-        container: "mp4",
-        label: "MP4",
-        symbol: Symbol::Movie,
-        description: "Share anywhere",
-    },
-    ExportFormat {
-        container: "webm",
-        label: "WebM",
-        symbol: Symbol::Public,
-        description: "Web and browsers",
-    },
-    ExportFormat {
-        container: "mov",
-        label: "MOV",
-        symbol: Symbol::VideoFile,
-        description: "Keep editing",
-    },
-    ExportFormat {
-        container: "gif",
-        label: "GIF",
-        symbol: Symbol::GifBox,
-        description: "Short loops",
-    },
+/// The containers the Format menu always offers, with their names.
+pub(super) const EXPORT_FORMATS: [(&str, &str); 4] = [
+    ("mp4", "MP4"),
+    ("webm", "WebM"),
+    ("mov", "MOV"),
+    ("gif", "GIF"),
 ];
 
 pub(super) const RESOLUTION_OPTIONS: [(&str, &str); 5] = [
@@ -102,7 +71,7 @@ pub(super) fn fps_option_label(fps: &str, source_fps: Option<f64>) -> String {
     if fps == "original" {
         source_fps.map_or_else(
             || "Source".to_string(),
-            |rate| format!("Source ({})", format_rate(rate)),
+            |rate| format!("Source, {} fps", format_rate(rate)),
         )
     } else {
         format!("{fps} fps")
@@ -127,24 +96,6 @@ pub(super) fn output_fps(
         metadata.and_then(|metadata| metadata.frame_rate)
     } else {
         config.fps.parse().ok()
-    }
-}
-
-/// Note next to the frame rate heading and whether it should draw attention.
-pub(super) fn fps_note(
-    config: &ConversionConfig,
-    metadata: Option<&SourceMetadata>,
-) -> (&'static str, bool) {
-    let source = metadata.and_then(|metadata| metadata.frame_rate);
-    let (Some(source), Some(output)) = (source, output_fps(config, metadata)) else {
-        return ("", false);
-    };
-    if output > source + 0.01 {
-        ("Higher than source. Frames will be duplicated.", true)
-    } else if output < source - 0.01 {
-        ("Lower than source. Motion may look less smooth.", false)
-    } else {
-        ("Matches source", false)
     }
 }
 
@@ -224,47 +175,7 @@ pub(super) fn custom_dimensions_error(config: &ConversionConfig) -> Option<&'sta
     let invalid = |value: Option<u32>| {
         value.is_some_and(|value| value < MIN_CUSTOM_DIMENSION || value % 2 != 0)
     };
-    (invalid(width) || invalid(height)).then_some("Use even numbers, 16 px or more")
-}
-
-pub(super) fn format_dimensions(dimensions: Option<(u32, u32)>) -> String {
-    dimensions.map_or_else(
-        || "Size unknown".to_string(),
-        |(width, height)| format!("{width} × {height}"),
-    )
-}
-
-pub(super) fn resolution_note(
-    config: &ConversionConfig,
-    metadata: Option<&SourceMetadata>,
-) -> String {
-    if let Some(error) = custom_dimensions_error(config) {
-        return error.to_string();
-    }
-    let dimensions = output_dimensions(config, metadata);
-    let text = format_dimensions(dimensions);
-    if dimensions.is_some() && dimensions == source_dimensions(config, metadata) {
-        format!("{text} · same as source")
-    } else {
-        text
-    }
-}
-
-pub(super) fn scaling_note(
-    config: &ConversionConfig,
-    metadata: Option<&SourceMetadata>,
-) -> &'static str {
-    let resizing = config.resolution != "original"
-        && output_dimensions(config, metadata) != source_dimensions(config, metadata);
-    if !resizing {
-        return "Only used when resizing";
-    }
-    match config.scaling_algorithm.as_str() {
-        "lanczos" => "Sharpest, slower",
-        "bilinear" => "Softer, fast",
-        "nearest" => "Pixel art, no smoothing",
-        _ => "Sharp, a good default",
-    }
+    (invalid(width) || invalid(height)).then_some("Use even numbers, 16 or more")
 }
 
 /// What the quality slider edits.
@@ -278,20 +189,6 @@ pub(super) enum QualityTarget {
     Bitrate,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct QualityControl {
-    pub(super) target: QualityTarget,
-    pub(super) value: u32,
-    pub(super) min: u32,
-    pub(super) max: u32,
-    pub(super) badge: String,
-    pub(super) hint: &'static str,
-    pub(super) lower: &'static str,
-    pub(super) upper: &'static str,
-    /// MPEG-2 only encodes at a target bitrate, so it hides the mode choice.
-    pub(super) mode_selectable: bool,
-}
-
 pub(super) fn bitrate_mbps(config: &ConversionConfig) -> u32 {
     let kbps = config
         .video_bitrate
@@ -301,59 +198,163 @@ pub(super) fn bitrate_mbps(config: &ConversionConfig) -> u32 {
     ((kbps + 500) / 1_000).clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)
 }
 
-pub(super) const fn crf_word(crf: u8) -> &'static str {
-    match crf {
-        0..=17 => "Visually lossless",
-        18..=22 => "High",
-        23..=27 => "Balanced",
-        28..=33 => "Small file",
-        _ => "Low",
+/// What the quality slider shows. Its position always runs from smaller file to higher quality,
+/// so CRF, where a lower number is better, is flipped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct QualityControl {
+    pub(super) target: QualityTarget,
+    pub(super) label: &'static str,
+    pub(super) position: u32,
+    pub(super) min: u32,
+    pub(super) max: u32,
+    pub(super) value: String,
+    pub(super) hint: Option<&'static str>,
+    /// MPEG-2 only encodes at a target bitrate, so it hides the mode choice.
+    pub(super) mode_selectable: bool,
+}
+
+/// The highest CRF the slider offers.
+pub(super) const MAX_CRF: u32 = 51;
+
+const QUALITY_CLEAN: &str = "Looks clean at normal viewing size";
+const QUALITY_LARGE: &str = "Hard to tell from the original, large file";
+const QUALITY_SMALL: &str = "Visible loss, small file";
+
+/// `None` for encoders that have no quality setting.
+pub(super) fn quality_control(config: &ConversionConfig) -> Option<QualityControl> {
+    if is_gif_container(&config.container) || config.video_codec == "prores" {
+        return None;
+    }
+    let mode_selectable = config.video_codec != "mpeg2video";
+    if config.video_bitrate_mode == "bitrate" || !mode_selectable {
+        let position = bitrate_mbps(config);
+        return Some(QualityControl {
+            target: QualityTarget::Bitrate,
+            label: "Bitrate",
+            position,
+            min: MIN_BITRATE_MBPS,
+            max: MAX_BITRATE_MBPS,
+            value: format!("{position} Mbps"),
+            hint: None,
+            mode_selectable,
+        });
+    }
+    if is_hardware_video_codec(&config.video_codec) {
+        return Some(QualityControl {
+            target: QualityTarget::Quality,
+            label: "Level",
+            position: config.quality,
+            min: 1,
+            max: 100,
+            value: config.quality.to_string(),
+            hint: Some(match config.quality {
+                76.. => QUALITY_LARGE,
+                40..=75 => QUALITY_CLEAN,
+                _ => QUALITY_SMALL,
+            }),
+            mode_selectable,
+        });
+    }
+    let crf = u32::from(config.crf).min(MAX_CRF);
+    // The CRF where each encoder starts to look clean.
+    let clean = match config.video_codec.as_str() {
+        "libx265" => 22,
+        "vp9" => 31,
+        "libsvtav1" => 30,
+        _ => 18,
+    };
+    Some(QualityControl {
+        target: QualityTarget::Crf,
+        label: "Level",
+        position: MAX_CRF - crf,
+        min: 0,
+        max: MAX_CRF,
+        value: format!("CRF {crf}"),
+        hint: Some(if crf + 4 < clean {
+            QUALITY_LARGE
+        } else if crf > clean + 6 {
+            QUALITY_SMALL
+        } else {
+            QUALITY_CLEAN
+        }),
+        mode_selectable,
+    })
+}
+
+/// How an encoder is written in the dialog: `H.264, NVIDIA`.
+pub(super) fn encoder_name(codec: &str) -> String {
+    match codec {
+        "libx264" => "H.264",
+        "libx265" => "H.265",
+        "libsvtav1" => "AV1",
+        "vp9" => "VP9",
+        "prores" => "ProRes",
+        "mpeg2video" => "MPEG-2",
+        "gif" => "GIF",
+        "h264_videotoolbox" => "H.264, Apple",
+        "hevc_videotoolbox" => "H.265, Apple",
+        "h264_nvenc" => "H.264, NVIDIA",
+        "hevc_nvenc" => "H.265, NVIDIA",
+        "av1_nvenc" => "AV1, NVIDIA",
+        codec => return codec.to_uppercase(),
+    }
+    .to_string()
+}
+
+pub(super) fn pixel_format_label(id: &str) -> &'static str {
+    match id {
+        "yuv420p" => "8-bit 4:2:0",
+        "yuv422p" => "8-bit 4:2:2",
+        "yuv444p" => "8-bit 4:4:4",
+        "yuv420p10le" => "10-bit 4:2:0",
+        "yuv422p10le" => "10-bit 4:2:2",
+        "yuv444p10le" => "10-bit 4:4:4",
+        _ => "Automatic",
     }
 }
 
-const CONSTANT_QUALITY_HINT: &str =
-    "Keeps quality steady; file size varies with motion. 18–28 suits most videos.";
+/// One line summing up the advanced section: `H.264, medium`.
+pub(super) fn advanced_summary(config: &ConversionConfig) -> String {
+    let encoder = encoder_name(&config.video_codec);
+    if is_gif_container(&config.container) {
+        return format!("GIF, {} colors", config.gif_colors);
+    }
+    speed_presets(&config.video_codec)
+        .into_iter()
+        .find(|(preset, _)| *preset == config.preset)
+        .map_or_else(
+            || encoder.clone(),
+            |(preset, label)| {
+                let speed = native_speed_preset(&config.video_codec, preset)
+                    .unwrap_or_else(|| label.to_lowercase());
+                format!("{encoder}, {speed}")
+            },
+        )
+}
 
-pub(super) fn quality_control(config: &ConversionConfig) -> QualityControl {
-    let mode_selectable = config.video_codec != "mpeg2video";
-    if config.video_bitrate_mode == "bitrate" || !mode_selectable {
-        let value = bitrate_mbps(config);
-        return QualityControl {
-            target: QualityTarget::Bitrate,
-            value,
-            min: MIN_BITRATE_MBPS,
-            max: MAX_BITRATE_MBPS,
-            badge: format!("{value} Mb/s"),
-            hint: "Keeps file size predictable; quality varies with motion.",
-            lower: "1 Mb/s",
-            upper: "50 Mb/s",
-            mode_selectable,
-        };
+/// A warning about settings that make the file larger without making it better.
+pub(super) fn settings_note(
+    config: &ConversionConfig,
+    metadata: Option<&SourceMetadata>,
+) -> Option<String> {
+    if let (Some((width, height)), Some((source_width, source_height))) = (
+        output_dimensions(config, metadata),
+        source_dimensions(config, metadata),
+    ) && width > source_width
+        && height > source_height
+    {
+        return Some(format!(
+            "This is larger than your {source_width} × {source_height} footage, so it adds size \
+             but no detail."
+        ));
     }
-    if is_hardware_video_codec(&config.video_codec) {
-        return QualityControl {
-            target: QualityTarget::Quality,
-            value: config.quality,
-            min: 1,
-            max: 100,
-            badge: format!("Quality {}", config.quality),
-            hint: CONSTANT_QUALITY_HINT,
-            lower: "Smallest",
-            upper: "Best",
-            mode_selectable,
-        };
-    }
-    QualityControl {
-        target: QualityTarget::Crf,
-        value: u32::from(config.crf),
-        min: 0,
-        max: 51,
-        badge: format!("{} · CRF {}", crf_word(config.crf), config.crf),
-        hint: CONSTANT_QUALITY_HINT,
-        lower: "Lossless",
-        upper: "Smallest",
-        mode_selectable,
-    }
+    let source = metadata.and_then(|metadata| metadata.frame_rate)?;
+    (output_fps(config, metadata)? > source + 0.01).then(|| {
+        format!(
+            "Your footage has {} fps, so a higher rate repeats frames.",
+            format_rate(source)
+        )
+    })
 }
 
 /// Encoding speed presets the codec accepts, slowest last. Empty when it has no presets.
@@ -380,57 +381,6 @@ pub(super) fn native_speed_preset(codec: &str, preset: &str) -> Option<String> {
             scissors_core::utils::map_svt_av1_preset(preset)
         )
     })
-}
-
-pub(super) fn encoder_description(codec: &str) -> &'static str {
-    match codec {
-        "libx264" => "Plays everywhere",
-        "libx265" => "About 40% smaller, newer devices",
-        "libsvtav1" => "Smallest, slow to encode",
-        "vp9" => "Best browser support",
-        "prores" => "For further editing, very large",
-        "mpeg2video" => "Broadcast and DVD players",
-        "gif" => "256 colors, no sound",
-        "h264_videotoolbox" | "hevc_videotoolbox" => "Hardware, Apple silicon",
-        "h264_nvenc" | "hevc_nvenc" | "av1_nvenc" => "Hardware, NVIDIA",
-        _ => "",
-    }
-}
-
-pub(super) fn pixel_format_text(id: &str) -> (&'static str, &'static str) {
-    match id {
-        "yuv420p" => ("4:2:0 · 8-bit", "Most compatible"),
-        "yuv422p" => ("4:2:2 · 8-bit", "Sharper color edges"),
-        "yuv444p" => ("4:4:4 · 8-bit", "Full color detail"),
-        "yuv420p10le" => ("4:2:0 · 10-bit", "Smoother gradients, HDR"),
-        "yuv422p10le" => ("4:2:2 · 10-bit", "Editing and broadcast"),
-        "yuv444p10le" => ("4:4:4 · 10-bit", "Mastering"),
-        _ => ("Automatic", "Recommended"),
-    }
-}
-
-/// One line summing up the advanced section while it is collapsed.
-pub(super) fn advanced_summary(config: &ConversionConfig, encoder_label: &str) -> String {
-    let mut parts = vec![encoder_label.to_string()];
-    if is_gif_container(&config.container) {
-        parts.push(format!("{} colors", config.gif_colors));
-    } else {
-        parts.push(if config.pixel_format == "auto" {
-            "auto pixel format".to_string()
-        } else {
-            pixel_format_text(&config.pixel_format).0.to_string()
-        });
-    }
-    if let Some((preset, label)) = speed_presets(&config.video_codec)
-        .into_iter()
-        .find(|(preset, _)| *preset == config.preset)
-    {
-        parts.push(
-            native_speed_preset(&config.video_codec, preset)
-                .unwrap_or_else(|| format!("{} preset", label.to_lowercase())),
-        );
-    }
-    parts.join(" · ")
 }
 
 /// Switches the output format. Moving to GIF from full-size, source-rate video picks a smaller
@@ -502,70 +452,20 @@ const MIN_AUDIO_BITRATE_KBPS: u32 = 32;
 const MP2_BITRATES: [&str; 10] = [
     "64", "96", "112", "128", "160", "192", "224", "256", "320", "384",
 ];
-const VBR_LEVEL_WORDS: [&str; 5] = ["Low", "Medium", "Good", "High", "Very high"];
-
-/// Whether the export re-encodes audio, so the audio section's settings apply.
-pub(super) fn encodes_audio(config: &ConversionConfig) -> bool {
-    config.processing_mode != ProcessingMode::Copy && container_supports_audio(&config.container)
-}
 
 pub(super) fn audio_codec_label(codec: &str) -> &'static str {
     match codec {
         "aac" => "AAC",
-        "libfdk_aac" => "AAC (Fraunhofer FDK)",
-        "ac3" => "Dolby Digital (AC-3)",
+        "libfdk_aac" => "AAC, Fraunhofer",
+        "ac3" => "AC-3",
         "libopus" => "Opus",
         "mp3" => "MP3",
-        "alac" => "Apple Lossless",
+        "alac" => "ALAC",
         "flac" => "FLAC",
-        "pcm_s16le" => "PCM 16-bit",
-        "pcm_bluray" => "Blu-ray PCM",
-        "mp2" => "MPEG Layer II",
+        "pcm_s16le" => "PCM",
+        "pcm_bluray" => "PCM, Blu-ray",
+        "mp2" => "MP2",
         _ => "Other codec",
-    }
-}
-
-pub(super) fn audio_codec_description(codec: &str) -> &'static str {
-    match codec {
-        "aac" => "Plays everywhere",
-        "libfdk_aac" => "Higher-quality AAC",
-        "ac3" => "Surround, TVs and discs",
-        "libopus" => "Best quality per bit",
-        "mp3" => "Legacy players",
-        "mp2" => "Broadcast",
-        codec if is_lossless_audio_codec(codec) => "Lossless",
-        _ => "",
-    }
-}
-
-/// The most channels among the source audio tracks being exported.
-fn source_audio_channels(
-    config: &ConversionConfig,
-    metadata: Option<&SourceMetadata>,
-) -> Option<u16> {
-    metadata?
-        .audio_tracks
-        .iter()
-        .filter(|track| config.selected_audio_tracks.contains(&track.index))
-        .filter_map(|track| track.channels.as_deref()?.parse::<u16>().ok())
-        .max()
-}
-
-pub(super) fn audio_channels_note(
-    config: &ConversionConfig,
-    metadata: Option<&SourceMetadata>,
-) -> String {
-    match config.audio_channels.as_str() {
-        "mono" => "Mixes down to 1 channel".to_string(),
-        "stereo" => "2 channels".to_string(),
-        _ if mp2_original_channels_are_unsupported(config, metadata) => {
-            "MP2 keeps at most 2 channels".to_string()
-        }
-        _ => match source_audio_channels(config, metadata) {
-            Some(1) => "Keeps 1 channel from source".to_string(),
-            Some(channels) => format!("Keeps {channels} channels from source"),
-            None => "Keeps the source channels".to_string(),
-        },
     }
 }
 
@@ -586,19 +486,19 @@ pub(super) fn uses_audio_bitrate(config: &ConversionConfig) -> bool {
 
 /// Why the target audio bitrate can't be exported, if it can't.
 pub(super) fn audio_bitrate_error(config: &ConversionConfig) -> Option<String> {
-    if !encodes_audio(config) || !uses_audio_bitrate(config) {
+    if !container_supports_audio(&config.container) || !uses_audio_bitrate(config) {
         return None;
     }
     if config.audio_codec == "mp2" {
         return (!MP2_BITRATES.contains(&config.audio_bitrate.as_str()))
-            .then(|| "Use a standard MP2 rate, like 192 kb/s".to_string());
+            .then(|| "Choose a bitrate MP2 can use".to_string());
     }
     let max = max_audio_bitrate(&config.audio_codec);
     let in_range = config
         .audio_bitrate
         .parse::<u32>()
         .is_ok_and(|kbps| (MIN_AUDIO_BITRATE_KBPS..=max).contains(&kbps));
-    (!in_range).then(|| format!("Enter {MIN_AUDIO_BITRATE_KBPS}–{max} kb/s"))
+    (!in_range).then(|| format!("Choose a bitrate from {MIN_AUDIO_BITRATE_KBPS} to {max} kbps"))
 }
 
 /// Typical stereo bitrate of a VBR quality level, in kb/s.
@@ -611,16 +511,6 @@ fn vbr_kbps(codec: &str, quality: u32) -> Option<u32> {
         _ => return None,
     };
     table.get(quality as usize).copied()
-}
-
-/// The VBR quality slider. Its position always runs from smaller file to higher quality, so
-/// codecs where a lower number is better are flipped.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct AudioVbrControl {
-    pub(super) position: u32,
-    pub(super) min: u32,
-    pub(super) max: u32,
-    pub(super) badge: String,
 }
 
 /// The codec's VBR quality range and the configured level, clamped into it.
@@ -640,53 +530,100 @@ fn vbr_estimate_kbps(config: &ConversionConfig) -> Option<u32> {
     vbr_kbps(&config.audio_codec, quality)
 }
 
-pub(super) fn audio_vbr_control(config: &ConversionConfig) -> Option<AudioVbrControl> {
-    let (range, quality) = audio_vbr_quality(config)?;
-    let position = if range.lower_is_better {
-        range.max + range.min - quality
+/// One entry of the audio Bitrate menu.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum AudioRate {
+    /// A steady bitrate in kb/s.
+    Target(String),
+    /// A variable bitrate at one of the codec's quality levels.
+    Variable(u32),
+}
+
+const AUDIO_BITRATES: [&str; 7] = ["64", "96", "128", "192", "256", "320", "384"];
+
+/// The Bitrate menu: the usual rates the codec takes, the configured one if it is another, then
+/// the codec's variable levels from smallest to best. The flag marks the current choice.
+pub(super) fn audio_rate_options(config: &ConversionConfig) -> Vec<(AudioRate, String, bool)> {
+    let codec = config.audio_codec.as_str();
+    let steady = uses_audio_bitrate(config);
+    let mut rates: Vec<&str> = if codec == "mp2" {
+        MP2_BITRATES.to_vec()
     } else {
-        quality
+        let max = max_audio_bitrate(codec);
+        AUDIO_BITRATES
+            .into_iter()
+            .filter(|rate| rate.parse::<u32>().is_ok_and(|rate| rate <= max))
+            .collect()
     };
-    let span = usize::try_from((range.max - range.min).max(1)).unwrap_or(1);
-    let step = usize::try_from(position - range.min).unwrap_or(0);
-    let word = VBR_LEVEL_WORDS[(step * (VBR_LEVEL_WORDS.len() - 1) + span / 2) / span];
-    let badge = vbr_kbps(&config.audio_codec, quality).map_or_else(
-        || word.to_string(),
-        |kbps| format!("{word} · ≈ {kbps} kb/s"),
-    );
-    Some(AudioVbrControl {
-        position,
-        min: range.min,
-        max: range.max,
-        badge,
-    })
+    if steady && audio_bitrate_error(config).is_none() && !rates.contains(&&*config.audio_bitrate) {
+        rates.push(&config.audio_bitrate);
+        rates.sort_by_key(|rate| rate.parse::<u32>().unwrap_or(0));
+    }
+    let mut options: Vec<_> = rates
+        .into_iter()
+        .map(|rate| {
+            (
+                AudioRate::Target(rate.to_string()),
+                format!("{rate} kbps"),
+                steady && config.audio_bitrate == rate,
+            )
+        })
+        .collect();
+    if audio_codec_supports_vbr(codec)
+        && let Some((range, current)) = audio_vbr_quality(config)
+    {
+        let mut levels: Vec<u32> = (range.min..=range.max).collect();
+        if range.lower_is_better {
+            levels.reverse();
+        }
+        options.extend(levels.into_iter().map(|level| {
+            (
+                AudioRate::Variable(level),
+                vbr_kbps(codec, level).map_or_else(
+                    || format!("Variable, level {level}"),
+                    |kbps| format!("Variable, about {kbps} kbps"),
+                ),
+                !steady && level == current,
+            )
+        }));
+    }
+    options
 }
 
-/// The codec quality value for a VBR slider position.
-pub(super) fn audio_quality_for_position(codec: &str, position: u32) -> Option<u32> {
-    let range = audio_quality_range(codec)?;
-    let position = position.clamp(range.min, range.max);
-    Some(if range.lower_is_better {
-        range.max + range.min - position
+/// `AAC, 256 kbps`, or `None` when the file has no sound.
+pub(super) fn sound_summary(
+    config: &ConversionConfig,
+    metadata: Option<&SourceMetadata>,
+) -> String {
+    if !exports_audio(config, metadata) {
+        return "None".to_string();
+    }
+    let codec = audio_codec_label(&config.audio_codec);
+    if is_lossless_audio_codec(&config.audio_codec) {
+        format!("{codec}, lossless")
+    } else if uses_audio_bitrate(config) {
+        format!("{codec}, {} kbps", config.audio_bitrate)
     } else {
-        position
-    })
+        vbr_estimate_kbps(config).map_or_else(
+            || format!("{codec}, variable"),
+            |kbps| format!("{codec}, about {kbps} kbps"),
+        )
+    }
 }
 
-/// One line summing up the audio section while it is collapsed.
+/// One line summing up the audio section: `Stereo, AAC, 256 kbps`.
 pub(super) fn audio_section_summary(
     config: &ConversionConfig,
     metadata: Option<&SourceMetadata>,
 ) -> String {
     if !exports_audio(config, metadata) {
-        return "No audio tracks selected".to_string();
+        return "No sound".to_string();
     }
-    let channels = match config.audio_channels.as_str() {
-        "stereo" => "stereo",
-        "mono" => "mono",
-        _ => "original channels",
-    };
-    format!("{} · {channels}", audio_summary(config, metadata))
+    let channels = AUDIO_CHANNEL_OPTIONS
+        .iter()
+        .find(|(id, _)| *id == config.audio_channels)
+        .map_or("Original", |(_, label)| label);
+    format!("{channels}, {}", sound_summary(config, metadata))
 }
 
 fn audio_kbps(config: &ConversionConfig) -> f64 {
@@ -708,43 +645,6 @@ fn audio_kbps(config: &ConversionConfig) -> f64 {
         }
         _ if !uses_audio_bitrate(config) => vbr_estimate_kbps(config).map_or(192.0, f64::from),
         _ => config.audio_bitrate.parse().unwrap_or(192.0),
-    }
-}
-
-pub(super) fn audio_summary(
-    config: &ConversionConfig,
-    metadata: Option<&SourceMetadata>,
-) -> String {
-    if config.processing_mode == ProcessingMode::Copy {
-        return if exports_audio(config, metadata) {
-            "Copied from source".to_string()
-        } else {
-            "None".to_string()
-        };
-    }
-    if !exports_audio(config, metadata) {
-        return "None".to_string();
-    }
-    let codec = match config.audio_codec.as_str() {
-        "aac" | "libfdk_aac" => "AAC",
-        "libopus" => "Opus",
-        "mp3" => "MP3",
-        "ac3" => "Dolby Digital",
-        "flac" => "FLAC",
-        "alac" => "ALAC",
-        "mp2" => "MP2",
-        codec if codec.starts_with("pcm") => "PCM",
-        _ => return config.audio_codec.to_uppercase(),
-    };
-    if is_lossless_audio_codec(&config.audio_codec) {
-        format!("{codec} · lossless")
-    } else if uses_audio_bitrate(config) {
-        format!("{codec} · {} kb/s", config.audio_bitrate)
-    } else {
-        vbr_estimate_kbps(config).map_or_else(
-            || format!("{codec} · VBR"),
-            |kbps| format!("{codec} · VBR ≈ {kbps} kb/s"),
-        )
     }
 }
 
@@ -786,7 +686,9 @@ pub(super) fn estimate_size_bytes(
         6_000.0 * pixels * fps * f64::from(config.gif_colors) / 256.0
     } else if config.video_codec == "prores" {
         147_000.0 * pixels * fps
-    } else if quality_control(config).target == QualityTarget::Bitrate {
+    } else if quality_control(config)
+        .is_some_and(|control| control.target == QualityTarget::Bitrate)
+    {
         f64::from(bitrate_mbps(config)) * 1_000.0
     } else {
         let crf = if is_hardware_video_codec(&config.video_codec) {
@@ -808,18 +710,6 @@ pub(super) fn format_size(bytes: f64) -> String {
         format!("{megabytes:.1} MB")
     } else {
         format!("{megabytes:.0} MB")
-    }
-}
-
-/// `00:24.0` under an hour, `1:02:05` past it.
-pub(super) fn format_clock(seconds: f64) -> String {
-    let tenths = rounded_f64_to_u64(seconds.max(0.0) * 10.0);
-    let hours = tenths / 36_000;
-    let minutes = (tenths / 600) % 60;
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{:02}", (tenths / 10) % 60)
-    } else {
-        format!("{minutes:02}:{:04.1}", u64_to_f64(tenths % 600) / 10.0)
     }
 }
 
@@ -1011,51 +901,154 @@ mod tests {
     }
 
     #[test]
-    fn fps_note_compares_against_the_source() {
-        let metadata = video_metadata(1920, 1080, 30.0);
-        let mut config = ConversionConfig::default();
-        assert_eq!(
-            fps_note(&config, Some(&metadata)),
-            ("Matches source", false)
-        );
-        config.fps = "60".to_string();
-        assert!(fps_note(&config, Some(&metadata)).1);
-        config.fps = "24".to_string();
-        assert!(!fps_note(&config, Some(&metadata)).1);
-        assert_eq!(fps_note(&config, None), ("", false));
-    }
-
-    #[test]
     fn rates_format_without_trailing_zeros() {
         assert_eq!(format_rate(30.0), "30");
         assert_eq!(format_rate(29.97), "29.97");
         assert_eq!(format_rate(23.976_023), "23.976");
-        assert_eq!(fps_option_label("original", Some(30.0)), "Source (30)");
+        assert_eq!(fps_option_label("original", Some(30.0)), "Source, 30 fps");
         assert_eq!(fps_option_label("original", None), "Source");
         assert_eq!(fps_option_label("24", None), "24 fps");
     }
 
     #[test]
     fn quality_control_follows_codec_and_mode() {
-        let mut config = ConversionConfig::default();
-        let crf = quality_control(&config);
+        let mut config = ConversionConfig {
+            crf: 18,
+            ..ConversionConfig::default()
+        };
+        let control = |config: &ConversionConfig| quality_control(config).expect("has quality");
+        let crf = control(&config);
         assert_eq!(crf.target, QualityTarget::Crf);
-        assert_eq!(crf.badge, "Balanced · CRF 23");
+        assert_eq!((crf.position, crf.max), (33, 51));
+        assert_eq!(crf.value, "CRF 18");
+        assert_eq!(crf.hint, Some(QUALITY_CLEAN));
+        config.crf = 10;
+        assert_eq!(control(&config).hint, Some(QUALITY_LARGE));
+        config.crf = 30;
+        assert_eq!(control(&config).hint, Some(QUALITY_SMALL));
 
         config.video_codec = "h264_nvenc".to_string();
-        assert_eq!(quality_control(&config).target, QualityTarget::Quality);
+        assert_eq!(control(&config).target, QualityTarget::Quality);
 
         config.video_bitrate_mode = "bitrate".to_string();
         config.video_bitrate = "7500".to_string();
-        let bitrate = quality_control(&config);
+        let bitrate = control(&config);
         assert_eq!(bitrate.target, QualityTarget::Bitrate);
-        assert_eq!(bitrate.value, 8);
+        assert_eq!(bitrate.value, "8 Mbps");
 
         config.video_bitrate_mode = "crf".to_string();
         config.video_codec = "mpeg2video".to_string();
-        let mpeg2 = quality_control(&config);
+        let mpeg2 = control(&config);
         assert_eq!(mpeg2.target, QualityTarget::Bitrate);
         assert!(!mpeg2.mode_selectable);
+
+        config.video_codec = "prores".to_string();
+        assert_eq!(quality_control(&config), None);
+    }
+
+    #[test]
+    fn advanced_summary_names_the_encoder_and_its_speed() {
+        let mut config = ConversionConfig::default();
+        assert_eq!(advanced_summary(&config), "H.264, medium");
+        config.video_codec = "libsvtav1".to_string();
+        config.preset = "slower".to_string();
+        assert_eq!(advanced_summary(&config), "AV1, preset 4");
+        config.video_codec = "prores".to_string();
+        assert_eq!(advanced_summary(&config), "ProRes");
+    }
+
+    #[test]
+    fn settings_that_only_add_size_get_a_note() {
+        let metadata = video_metadata(1920, 1080, 30.0);
+        let mut config = ConversionConfig::default();
+        assert_eq!(settings_note(&config, Some(&metadata)), None);
+        config.fps = "60".to_string();
+        assert!(
+            settings_note(&config, Some(&metadata)).is_some_and(|note| note.contains("30 fps"))
+        );
+        config.resolution = "custom".to_string();
+        config.custom_width = Some("3840".to_string());
+        config.custom_height = Some("2160".to_string());
+        assert!(
+            settings_note(&config, Some(&metadata))
+                .is_some_and(|note| note.contains("1920 × 1080"))
+        );
+        assert_eq!(settings_note(&config, None), None);
+    }
+
+    #[test]
+    fn sound_is_summed_up_with_its_codec_and_rate() {
+        let config = ConversionConfig {
+            audio_bitrate: "256".to_string(),
+            audio_channels: "stereo".to_string(),
+            ..ConversionConfig::default()
+        };
+        assert_eq!(sound_summary(&config, None), "AAC, 256 kbps");
+        assert_eq!(
+            audio_section_summary(&config, None),
+            "Stereo, AAC, 256 kbps"
+        );
+        let silent = SourceMetadata {
+            audio_tracks: Vec::new(),
+            ..video_metadata(1920, 1080, 30.0)
+        };
+        assert_eq!(sound_summary(&config, Some(&silent)), "None");
+        assert_eq!(audio_section_summary(&config, Some(&silent)), "No sound");
+        let flac = ConversionConfig {
+            container: "mkv".to_string(),
+            audio_codec: "flac".to_string(),
+            ..ConversionConfig::default()
+        };
+        assert_eq!(sound_summary(&flac, None), "FLAC, lossless");
+    }
+
+    #[test]
+    fn the_bitrate_menu_holds_steady_and_variable_rates() {
+        let mut config = ConversionConfig {
+            audio_codec: "mp3".to_string(),
+            audio_bitrate: "160".to_string(),
+            ..ConversionConfig::default()
+        };
+        let current = |config: &ConversionConfig| {
+            audio_rate_options(config)
+                .into_iter()
+                .filter(|(_, _, current)| *current)
+                .map(|(rate, label, _)| (rate, label))
+                .collect::<Vec<_>>()
+        };
+        // A rate from a preset or an older project stays selectable.
+        assert_eq!(
+            current(&config),
+            [(AudioRate::Target("160".to_string()), "160 kbps".to_string())]
+        );
+        assert!(
+            audio_rate_options(&config)
+                .iter()
+                .all(|(rate, _, _)| *rate != AudioRate::Target("384".to_string()))
+        );
+
+        config.audio_bitrate_mode = "vbr".to_string();
+        config.audio_quality = "0".to_string();
+        assert_eq!(
+            current(&config),
+            [(
+                AudioRate::Variable(0),
+                "Variable, about 245 kbps".to_string()
+            )]
+        );
+        let options = audio_rate_options(&config);
+        assert_eq!(
+            options.last().map(|(rate, ..)| rate),
+            Some(&AudioRate::Variable(0))
+        );
+
+        config.audio_codec = "aac".to_string();
+        config.audio_bitrate_mode = "bitrate".to_string();
+        assert!(
+            audio_rate_options(&config)
+                .iter()
+                .all(|(rate, _, _)| matches!(rate, AudioRate::Target(_)))
+        );
     }
 
     #[test]
@@ -1070,22 +1063,6 @@ mod tests {
         );
         assert_eq!(native_speed_preset("libx264", "slower"), None);
         assert_eq!(native_speed_preset("hevc_nvenc", "slow"), None);
-    }
-
-    #[test]
-    fn advanced_summary_names_the_svt_av1_preset_number() {
-        let config = ConversionConfig {
-            container: "mkv".to_string(),
-            video_codec: "libsvtav1".to_string(),
-            preset: "slower".to_string(),
-            pixel_format: "yuv420p10le".to_string(),
-            ..ConversionConfig::default()
-        };
-
-        assert_eq!(
-            advanced_summary(&config, "AV1"),
-            "AV1 · 4:2:0 · 10-bit · preset 4"
-        );
     }
 
     #[test]
@@ -1167,13 +1144,6 @@ mod tests {
     }
 
     #[test]
-    fn clock_switches_to_hours_past_an_hour() {
-        assert_eq!(format_clock(24.0), "00:24.0");
-        assert_eq!(format_clock(725.3), "12:05.3");
-        assert_eq!(format_clock(3_725.0), "1:02:05");
-    }
-
-    #[test]
     fn sizes_format_by_magnitude() {
         assert_eq!(format_size(8_400_000.0), "8.4 MB");
         assert_eq!(format_size(54_000_000.0), "54 MB");
@@ -1222,42 +1192,6 @@ mod tests {
     }
 
     #[test]
-    fn audio_summary_reflects_codec_and_tracks() {
-        let config = ConversionConfig::default();
-        assert_eq!(
-            audio_summary(&config, None),
-            format!("AAC · {} kb/s", config.audio_bitrate)
-        );
-        let silent = SourceMetadata {
-            audio_tracks: Vec::new(),
-            ..video_metadata(1920, 1080, 30.0)
-        };
-        assert_eq!(audio_summary(&config, Some(&silent)), "None");
-        let gif = ConversionConfig {
-            container: "gif".to_string(),
-            ..ConversionConfig::default()
-        };
-        assert_eq!(audio_summary(&gif, None), "None");
-        let flac = ConversionConfig {
-            container: "mkv".to_string(),
-            audio_codec: "flac".to_string(),
-            ..ConversionConfig::default()
-        };
-        assert_eq!(audio_summary(&flac, None), "FLAC · lossless");
-        let vbr = ConversionConfig {
-            audio_codec: "mp3".to_string(),
-            audio_bitrate_mode: "vbr".to_string(),
-            audio_quality: "4".to_string(),
-            ..ConversionConfig::default()
-        };
-        assert_eq!(audio_summary(&vbr, None), "MP3 · VBR ≈ 165 kb/s");
-        assert_eq!(
-            audio_section_summary(&vbr, None),
-            "MP3 · VBR ≈ 165 kb/s · original channels"
-        );
-    }
-
-    #[test]
     fn audio_bitrate_is_checked_against_the_codec() {
         let mut config = ConversionConfig {
             audio_bitrate: "192".to_string(),
@@ -1267,7 +1201,7 @@ mod tests {
         config.audio_bitrate = "16".to_string();
         assert_eq!(
             audio_bitrate_error(&config).as_deref(),
-            Some("Enter 32–640 kb/s")
+            Some("Choose a bitrate from 32 to 640 kbps")
         );
         config.audio_bitrate = String::new();
         assert!(audio_bitrate_error(&config).is_some());
@@ -1276,7 +1210,7 @@ mod tests {
         config.audio_bitrate = "600".to_string();
         assert_eq!(
             audio_bitrate_error(&config).as_deref(),
-            Some("Enter 32–512 kb/s")
+            Some("Choose a bitrate from 32 to 512 kbps")
         );
 
         config.audio_codec = "mp2".to_string();
@@ -1292,73 +1226,5 @@ mod tests {
         config.audio_codec = "mp3".to_string();
         config.audio_bitrate_mode = "vbr".to_string();
         assert_eq!(audio_bitrate_error(&config), None);
-        config.processing_mode = ProcessingMode::Copy;
-        config.audio_bitrate_mode = "bitrate".to_string();
-        assert_eq!(audio_bitrate_error(&config), None);
-    }
-
-    #[test]
-    fn vbr_slider_runs_from_small_to_high_quality() {
-        let mut config = ConversionConfig {
-            audio_codec: "mp3".to_string(),
-            audio_bitrate_mode: "vbr".to_string(),
-            audio_quality: "0".to_string(),
-            ..ConversionConfig::default()
-        };
-        let best = audio_vbr_control(&config).expect("mp3 has VBR");
-        assert_eq!((best.position, best.min, best.max), (9, 0, 9));
-        assert_eq!(best.badge, "Very high · ≈ 245 kb/s");
-        assert_eq!(audio_quality_for_position("mp3", 9), Some(0));
-        assert_eq!(audio_quality_for_position("mp3", 0), Some(9));
-
-        config.audio_quality = "9".to_string();
-        assert_eq!(
-            audio_vbr_control(&config).expect("mp3 has VBR").badge,
-            "Low · ≈ 65 kb/s"
-        );
-
-        config.audio_codec = "libfdk_aac".to_string();
-        config.audio_quality = "4".to_string();
-        let fdk = audio_vbr_control(&config).expect("FDK AAC has VBR");
-        assert_eq!(fdk.position, 4);
-        assert_eq!(fdk.badge, "High · ≈ 144 kb/s");
-        assert_eq!(audio_quality_for_position("libfdk_aac", 4), Some(4));
-
-        config.audio_codec = "aac".to_string();
-        assert_eq!(audio_vbr_control(&config), None);
-    }
-
-    #[test]
-    fn channel_note_reads_the_source_tracks() {
-        let metadata = SourceMetadata {
-            audio_tracks: vec![crate::settings::AudioTrack {
-                index: 1,
-                channels: Some("6".to_string()),
-                ..crate::settings::AudioTrack::default()
-            }],
-            ..video_metadata(1920, 1080, 30.0)
-        };
-        let mut config = ConversionConfig {
-            selected_audio_tracks: vec![1],
-            ..ConversionConfig::default()
-        };
-        assert_eq!(
-            audio_channels_note(&config, Some(&metadata)),
-            "Keeps 6 channels from source"
-        );
-        assert_eq!(
-            audio_channels_note(&config, None),
-            "Keeps the source channels"
-        );
-        config.audio_codec = "mp2".to_string();
-        assert_eq!(
-            audio_channels_note(&config, Some(&metadata)),
-            "MP2 keeps at most 2 channels"
-        );
-        config.audio_channels = "mono".to_string();
-        assert_eq!(
-            audio_channels_note(&config, Some(&metadata)),
-            "Mixes down to 1 channel"
-        );
     }
 }

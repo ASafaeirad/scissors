@@ -1,14 +1,10 @@
-//! The track speed card shown above a selected clip's settings.
+//! The track speed slider in the inspector.
 //!
 //! The slider is discrete: its stops are spread evenly along the track, so the common slow
 //! and near-original speeds get as much room as the large multipliers.
 
-use super::{Context, InteractiveElement, ParentElement, ScissorsRoot, Styled, Window, color, div};
-use super::{
-    m3::{self, M3Text},
-    theme,
-};
-use crate::material::{ColorScheme, Symbol, shape, spacing, typography};
+use super::{Context, InteractiveElement, ScissorsRoot, m3};
+use crate::material::ColorScheme;
 use gpui::{AppContext, StatefulInteractiveElement, prelude::FluentBuilder};
 
 /// Speeds the slider snaps to, in order. Must start at the minimum and end at the maximum
@@ -16,114 +12,13 @@ use gpui::{AppContext, StatefulInteractiveElement, prelude::FluentBuilder};
 const SPEED_STOPS: [f64; 18] = [
     0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 15.0, 20.0,
 ];
-/// One-tap presets shown as chips under the slider.
-const SPEED_PRESETS: [f64; 6] = [0.5, 1.2, 1.5, 2.0, 10.0, 20.0];
-const PRESET_COLUMNS: u16 = 3;
 const SPEED_EPSILON: f64 = 1e-6;
-const READOUT_MIN_WIDTH: f32 = 80.0;
-const READOUT_HEIGHT: f32 = 40.0;
-
 #[derive(Clone)]
 struct TrackSpeedDrag(String);
 
-pub(super) fn track_speed_control(
-    clip: &super::project::ClipPlacement,
-    source: Option<&scissors_core::types::TimelineSource>,
-    enabled: bool,
-    scheme: &ColorScheme,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    let speed = clip.speed;
-    let label = format_speed(speed);
-    let summary = source.map_or_else(
-        || speed_summary(speed).to_string(),
-        |source| {
-            let millis = scissors_core::project_timeline::clip_duration_millis(source);
-            format!(
-                "{} · {}",
-                speed_summary(speed),
-                format_duration(std::time::Duration::from_millis(millis).as_secs_f64())
-            )
-        },
-    );
-
-    let slider = speed_slider(clip, &label, enabled, scheme, cx);
-
-    let reset_id = clip.id.clone();
-    let header = div()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(spacing::SPACE_2))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().m3_type(typography::TITLE_SMALL).child("Track speed"))
-                .child(
-                    div()
-                        .m3_type(typography::BODY_SMALL)
-                        .text_color(color(scheme.on_surface_variant))
-                        .truncate()
-                        .child(summary),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .min_w(theme::ui_rem(READOUT_MIN_WIDTH))
-                .h(theme::ui_rem(READOUT_HEIGHT))
-                .px(theme::ui_rem(spacing::SPACE_4))
-                .rounded(theme::ui_rem(shape::CORNER_SMALL))
-                .bg(color(scheme.secondary_container))
-                .text_color(color(scheme.on_secondary_container))
-                .m3_type(typography::TITLE_MEDIUM)
-                .child(label),
-        )
-        .child(
-            m3::IconButton::new("track-speed-reset", Symbol::RestartAlt, "Reset speed")
-                .enabled(enabled && !is_speed(speed, 1.0))
-                .build(scheme, window, cx)
-                .on_click(cx.listener(move |root, _, _, cx| {
-                    if root.set_project_clip_speed(&reset_id, 1.0) {
-                        cx.notify();
-                    }
-                })),
-        );
-
-    let range = div()
-        .flex()
-        .justify_between()
-        .m3_type(typography::LABEL_SMALL)
-        .text_color(color(scheme.on_surface_variant))
-        .child(format_speed(SPEED_STOPS[0]))
-        .child(format_speed(SPEED_STOPS[SPEED_STOPS.len() - 1]));
-
-    let presets = speed_presets(clip, enabled, scheme, window, cx);
-
-    m3::m3_surface(scheme.surface_container_highest, shape::CORNER_MEDIUM)
-        .flex_none()
-        .flex()
-        .flex_col()
-        .p(theme::ui_rem(spacing::SPACE_4))
-        .mb(theme::ui_rem(spacing::SPACE_3))
-        .text_color(color(scheme.on_surface))
-        .child(header)
-        .child(div().mt(theme::ui_rem(spacing::SPACE_1)).child(slider))
-        // Tuck the range labels under the track, inside the slider's touch area.
-        .child(range.mt(theme::ui_rem(-spacing::SPACE_2)))
-        .child(presets.mt(theme::ui_rem(spacing::SPACE_3)))
-}
-
 /// Discrete speed slider. Dragging snaps to the nearest stop; arrow keys step between stops.
-fn speed_slider(
+pub(super) fn speed_slider(
     clip: &super::project::ClipPlacement,
-    label: &str,
     enabled: bool,
     scheme: &ColorScheme,
     cx: &Context<ScissorsRoot>,
@@ -138,8 +33,7 @@ fn speed_slider(
         0.0,
         1.0,
     )
-    .value_text(label)
-    .stops(stop_fractions())
+    .value_text(format_speed(speed))
     .enabled(enabled)
     .build(scheme)
     .when(enabled, |slider| {
@@ -177,40 +71,7 @@ fn speed_slider(
     })
 }
 
-fn speed_presets(
-    clip: &super::project::ClipPlacement,
-    enabled: bool,
-    scheme: &ColorScheme,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    // A grid rather than a wrapping row: Taffy measures a wrapped row's height as if every chip
-    // sat on its own line, which left the card tall and mostly empty.
-    div()
-        .grid()
-        .grid_cols(PRESET_COLUMNS)
-        .gap(theme::ui_rem(spacing::SPACE_2))
-        .children(SPEED_PRESETS.into_iter().map(|preset| {
-            let id = clip.id.clone();
-            let selected = is_speed(clip.speed, preset);
-            let next_speed = if selected { 1.0 } else { preset };
-            m3::Chip::new(
-                format!("track-speed-preset-{preset}"),
-                format_speed(preset),
-                m3::ChipKind::Filter,
-            )
-            .selected(selected)
-            .enabled(enabled)
-            .build(scheme, window, cx)
-            .justify_center()
-            .on_click(cx.listener(move |root, _, _, cx| {
-                if root.set_project_clip_speed(&id, next_speed) {
-                    cx.notify();
-                }
-            }))
-        }))
-}
-
+#[cfg(test)]
 fn is_speed(speed: f64, target: f64) -> bool {
     (speed - target).abs() < SPEED_EPSILON
 }
@@ -221,15 +82,6 @@ fn is_speed(speed: f64, target: f64) -> bool {
 )]
 const fn last_stop_index() -> f64 {
     (SPEED_STOPS.len() - 1) as f64
-}
-
-/// Position of each stop along the slider track.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "Stop fractions are layout ratios in 0..=1."
-)]
-fn stop_fractions() -> impl Iterator<Item = f32> {
-    SPEED_STOPS.iter().map(|&stop| speed_fraction(stop) as f32)
 }
 
 /// Slider position for `speed`, interpolating between the neighboring stops.
@@ -283,40 +135,10 @@ fn step_speed(speed: f64, faster: bool) -> f64 {
 }
 
 /// `1×`, `0.75×`, `2.5×`: up to two decimals, without trailing zeros.
-fn format_speed(speed: f64) -> String {
+pub(super) fn format_speed(speed: f64) -> String {
     let number = format!("{speed:.2}");
     let number = number.trim_end_matches('0').trim_end_matches('.');
     format!("{number}×")
-}
-
-const fn speed_summary(speed: f64) -> &'static str {
-    if (speed - 1.0).abs() < SPEED_EPSILON {
-        "Original speed"
-    } else if speed > 1.0 {
-        "Sped up"
-    } else {
-        "Slowed down"
-    }
-}
-
-/// `HH:MM:SS`, rounded to the nearest second.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "Clip durations are finite, non-negative and far below u64::MAX seconds."
-)]
-fn format_duration(seconds: f64) -> String {
-    let total = if seconds.is_finite() {
-        seconds.max(0.0).round() as u64
-    } else {
-        0
-    };
-    format!(
-        "{:02}:{:02}:{:02}",
-        total / 3600,
-        total % 3600 / 60,
-        total % 60
-    )
 }
 
 #[cfg(test)]
@@ -331,11 +153,6 @@ mod tests {
         assert!(speed_fraction(0.5).abs() < f64::EPSILON);
         assert!((speed_fraction(20.0) - 1.0).abs() < f64::EPSILON);
         assert!((speed_fraction(1.0) - 2.0 / 17.0).abs() < 1e-9);
-        assert!(
-            SPEED_PRESETS
-                .iter()
-                .all(|preset| SPEED_STOPS.iter().any(|stop| is_speed(*stop, *preset)))
-        );
     }
 
     #[test]
@@ -372,10 +189,5 @@ mod tests {
         assert_eq!(format_speed(1.0), "1×");
         assert_eq!(format_speed(0.75), "0.75×");
         assert_eq!(format_speed(2.5), "2.5×");
-        assert_eq!(speed_summary(1.0), "Original speed");
-        assert_eq!(speed_summary(2.0), "Sped up");
-        assert_eq!(speed_summary(0.5), "Slowed down");
-        assert_eq!(format_duration(19.4), "00:00:19");
-        assert_eq!(format_duration(3_725.0), "01:02:05");
     }
 }

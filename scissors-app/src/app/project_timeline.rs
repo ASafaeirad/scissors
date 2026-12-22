@@ -1,14 +1,19 @@
 //! The project timeline selects and moves instances, never library sources.
 //!
 //! Layout: a toolbar, then a fixed header column beside a ruler and one lane per track. The
-//! ruler and lanes share a width, so a project time maps to the same x in each.
+//! ruler and lanes share a width, so a project time maps to the same x in each. A video clip
+//! holds its picture and, joined underneath, the sound it plays.
+use super::components::TooltipButton;
 use super::hotkeys::PREVIEW_SEEK_FOCUS_ID;
+use super::labels::{display_name, format_clock, format_length, format_timecode};
 use super::m3::{self, M3Text};
+use super::popup_menu::{MenuPlacement, MenuTarget, OpenMenu, popup_menu};
 use super::project::ClipPlacement;
 use super::project_playhead::PlayheadChange;
 use super::project_tracks::{TrackKind, TrackToggle, Tracks};
 use super::timeline_edit::{
-    EditGesture, GestureTime, RollBoundary, TimelineEdit, clip_extent, smart_guides,
+    AudioLink, EditGesture, GestureTime, RollBoundary, TimelineEdit, audio_link, clip_extent,
+    smart_guides,
 };
 use super::*;
 use crate::material::{self, Symbol, shape, typography};
@@ -31,10 +36,15 @@ impl TimelineView {
         self.span
     }
 
+    /// Shows all of `duration`. An empty timeline shows its first minute.
     pub(super) const fn fit(duration: f64) -> Self {
         Self {
             start: 0.0,
-            span: duration.max(1.0),
+            span: if duration > 0.0 {
+                duration.max(1.0)
+            } else {
+                60.0
+            },
         }
     }
 
@@ -417,30 +427,6 @@ impl ScissorsRoot {
         self.timeline_editor()
             .gesture(&gesture, super::timeline_edit::TimelineEdit::Reconcile)
     }
-
-    fn toggle_timeline_menu(
-        &mut self,
-        target: MenuTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .preview_ui
-            .timeline_menu
-            .as_ref()
-            .is_some_and(|menu| menu.target == target)
-        {
-            self.preview_ui.timeline_menu = None;
-            return;
-        }
-        let count = match target {
-            MenuTarget::AddTrack => 2,
-            MenuTarget::Track(_) => 1,
-        };
-        let focuses: Vec<_> = (0..count).map(|_| cx.focus_handle()).collect();
-        focuses[0].focus(window, cx);
-        self.preview_ui.timeline_menu = Some(TimelineMenu { target, focuses });
-    }
 }
 
 /// The visible span after the first clip is added, as a multiple of the project length.
@@ -455,8 +441,6 @@ const TICK_STEPS: [f64; 19] = [
 ];
 /// Labeled ticks are at least this many pixels apart.
 const MIN_MAJOR_TICK_DISTANCE: f32 = 96.0;
-/// Unlabeled ticks between two labeled ones, plus one.
-const MINOR_TICK_DIVISIONS: u32 = 5;
 
 /// The smallest step whose labeled ticks are far enough apart to read.
 fn major_tick_step(span: f64, width: f32) -> f64 {
@@ -467,45 +451,25 @@ fn major_tick_step(span: f64, width: f32) -> f64 {
         .unwrap_or(TICK_STEPS[TICK_STEPS.len() - 1])
 }
 
-/// Times of the ticks inside `view`, each with whether it is labeled.
-fn ruler_ticks(view: TimelineView, step: f64) -> Vec<(f64, bool)> {
-    let minor = step / f64::from(MINOR_TICK_DIVISIONS);
+/// Times of the ticks inside `view`.
+fn ruler_ticks(view: TimelineView, step: f64) -> Vec<f64> {
     let end = view.start + view.span;
-    let mut ticks = Vec::new();
-    let mut index = (view.start / minor).ceil();
-    loop {
-        let time = index * minor;
-        if time > minor.mul_add(1e-6, end) {
-            break;
-        }
-        let major = (index / f64::from(MINOR_TICK_DIVISIONS)).fract().abs() < 1e-6;
-        ticks.push((time, major));
-        index += 1.0;
-    }
-    ticks
+    let first = (view.start / step).ceil();
+    // Far more than fit on screen, so a tiny step can't run away.
+    (0_u32..10_000)
+        .map(|index| (first + f64::from(index)) * step)
+        .take_while(|time| *time <= step.mul_add(1e-6, end))
+        .collect()
 }
 
-fn tenths(seconds: f64) -> (u64, u64) {
-    let tenths = crate::numeric::rounded_f64_to_u64(seconds.max(0.0) * 10.0);
-    (tenths / 10, tenths % 10)
-}
-
-fn clock(whole: u64) -> String {
-    format!("{}:{:02}:{:02}", whole / 3600, whole / 60 % 60, whole % 60)
-}
-
-/// `H:MM:SS.d`, as in the toolbar and status line.
-fn format_timecode(seconds: f64) -> String {
-    let (whole, tenth) = tenths(seconds);
-    format!("{}.{tenth}", clock(whole))
-}
-
-/// Ruler labels drop the tenths unless ticks are closer than a second.
-fn format_ruler_time(seconds: f64, step: f64) -> String {
+/// Ruler labels show tenths only while ticks are closer than a second.
+fn ruler_label(seconds: f64, step: f64) -> String {
     if step < 1.0 {
-        format_timecode(seconds)
+        let tenths = crate::numeric::rounded_f64_to_u64(seconds.max(0.0) * 10.0);
+        let clock = format_clock(std::time::Duration::from_secs(tenths / 10).as_secs_f64());
+        format!("{clock}.{}", tenths % 10)
     } else {
-        clock(crate::numeric::rounded_f64_to_u64(seconds.max(0.0)))
+        format_clock(seconds)
     }
 }
 
@@ -641,18 +605,6 @@ impl Render for MediaDragPreview {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum MenuTarget {
-    AddTrack,
-    Track(usize),
-}
-
-#[derive(Clone)]
-pub(super) struct TimelineMenu {
-    pub(super) target: MenuTarget,
-    pub(super) focuses: Vec<FocusHandle>,
-}
-
 #[expect(
     clippy::struct_excessive_bools,
     reason = "The timeline renders from independent editing, history, and playback flags."
@@ -677,9 +629,12 @@ pub(super) struct ProjectTimelineState {
     pub(super) guides: Vec<f64>,
     pub(super) preview_axis_enabled: bool,
     pub(super) preview_axis_time: Option<f64>,
-    pub(super) can_undo: bool,
-    pub(super) can_redo: bool,
-    pub(super) menu: Option<TimelineMenu>,
+    pub(super) menu: Option<OpenMenu>,
+    pub(super) tooltip_visible_id: Option<String>,
+    /// Frames per second that timecodes count in.
+    pub(super) frame_rate: f64,
+    /// Paths of project media that no longer exist.
+    pub(super) missing: std::collections::HashSet<String>,
     /// The ruler's width from the last layout, to space its ticks.
     pub(super) ruler_width: Option<f32>,
 }
@@ -697,6 +652,16 @@ impl ProjectTimelineState {
             && self
                 .selected_clip()
                 .is_some_and(|(placement, _)| !self.tracks[placement.track].locked)
+    }
+
+    /// Whether clip `id` can change: editing is on and its track isn't locked.
+    fn editable(&self, id: &str) -> bool {
+        self.enabled
+            && self
+                .clips
+                .iter()
+                .find(|(placement, _)| placement.id == id)
+                .is_none_or(|(placement, _)| !self.tracks[placement.track].locked)
     }
 
     fn can_delete(&self) -> bool {
@@ -732,39 +697,76 @@ impl ProjectTimelineState {
 }
 
 /// The track header column, beside the ruler and every lane.
-const HEADER_WIDTH: f32 = 208.0;
-const RULER_HEIGHT: f32 = 28.0;
-const TIMELINE_ROW_GAP: f32 = 8.0;
-const VIDEO_LANE_HEIGHT: f32 = 90.0;
-const AUDIO_LANE_HEIGHT: f32 = 48.0;
-const LANE_GAP: f32 = 4.0;
-/// Clips sit this far inside their lane.
-pub(super) const CLIP_INSET: f32 = 3.0;
-const CLIP_HEADER_HEIGHT: f32 = 18.0;
-const CLIP_CORNER_RADIUS: f32 = shape::CORNER_MEDIUM;
-// GPUI caps the radius at half the height of the painted header.
-const VIDEO_CLIP_HEADER_HEIGHT: f32 = 2.0 * CLIP_CORNER_RADIUS;
-/// Video clips end with a waveform band for the audio they export.
-const VIDEO_WAVEFORM_HEIGHT: f32 = 32.0;
-/// Audio clips fill the space under their header with the waveform.
-const AUDIO_WAVEFORM_HEIGHT: f32 = AUDIO_LANE_HEIGHT - CLIP_HEADER_HEIGHT - 2.0 * CLIP_INSET;
-pub(super) const TRIM_HANDLE_WIDTH: f32 = 12.0;
-const TRIM_RAIL_WIDTH: f32 = 5.0;
+const HEADER_WIDTH: f32 = 168.0;
+const HEADER_GAP: f32 = 10.0;
+const RULER_HEIGHT: f32 = 24.0;
+const TIMELINE_ROW_GAP: f32 = 10.0;
+/// Between the ruler and the lanes, and between lanes.
+const LANE_GAP: f32 = 6.0;
+/// The primary video track shows its pictures at twice the size of the others.
+const PRIMARY_PICTURE_HEIGHT: f32 = 80.0;
+const PICTURE_HEIGHT: f32 = 40.0;
+/// Sound clips, and the row under a picture that shows the sound it plays.
+const SOUND_HEIGHT: f32 = 40.0;
+/// Clips leave this much of their right end empty, so neighbors stay apart.
+const CLIP_GAP: f32 = 4.0;
+const CLIP_CORNER_RADIUS: f32 = shape::CORNER_SMALL;
+/// A selected clip's picture sits this far inside its accent frame.
+const SELECTED_INSET: f32 = 3.0;
+pub(super) const TRIM_HANDLE_WIDTH: f32 = 10.0;
+const TRIM_MARK_WIDTH: f32 = 4.0;
 const ROLL_HANDLE_WIDTH: f32 = 6.0;
-const TRIM_RAIL_INSET: f32 = ROLL_HANDLE_WIDTH / (2.0 * TRIM_HANDLE_WIDTH);
-/// Room beside the scrollbar for each scroll arrow. The ruler and lanes leave the same room
-/// on their right, so all three share their left edge and width.
-const SCROLL_ARROW_WIDTH: f32 = 20.0;
-/// Opacity of clips on hidden tracks.
-const HIDDEN_CLIP_OPACITY: f32 = 0.38;
+/// The button that links a clip's sound to its picture.
+const LINK_BUTTON_SIZE: f32 = 32.0;
+const LINK_BUTTON_INSET: f32 = 10.0;
+/// Clips narrower than this show their picture and waveform without names or buttons.
+const SLIM_CLIP_WIDTH: f32 = 60.0;
+const WAVEFORM_BAR: f32 = 3.5;
+const WAVEFORM_INSET: f32 = 5.0;
+/// Opacity of what a hidden or muted track doesn't export, and of locked clips.
+const HIDDEN_CLIP_OPACITY: f32 = 0.35;
+const LOCKED_CLIP_OPACITY: f32 = 0.6;
 
-const fn lane_height(kind: TrackKind) -> f32 {
-    match kind {
-        TrackKind::Video => VIDEO_LANE_HEIGHT,
-        TrackKind::Audio => AUDIO_LANE_HEIGHT,
+/// Whether the clip's own sound plays under its picture, or can be put back there.
+fn has_sound_row(state: &ProjectTimelineState, id: &str) -> bool {
+    audio_link(&state.clips, id).is_some_and(|link| link == AudioLink::Linked || link.can_link())
+}
+
+fn picture_height(state: &ProjectTimelineState, track: usize) -> f32 {
+    if track == state.tracks.primary() {
+        PRIMARY_PICTURE_HEIGHT
+    } else {
+        PICTURE_HEIGHT
     }
 }
 
+/// Whether the lane has a row under its pictures for the sound that belongs to them.
+fn lane_shows_sound(state: &ProjectTimelineState, track: usize) -> bool {
+    let shown = state.tracks[track];
+    shown.kind == TrackKind::Video
+        && !shown.muted
+        && state
+            .clips
+            .iter()
+            .any(|(clip, _)| clip.track == track && has_sound_row(state, &clip.id))
+}
+
+fn lane_height(state: &ProjectTimelineState, track: usize) -> f32 {
+    if state.tracks[track].kind == TrackKind::Audio {
+        return SOUND_HEIGHT;
+    }
+    picture_height(state, track)
+        + if lane_shows_sound(state, track) {
+            SOUND_HEIGHT
+        } else {
+            0.0
+        }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The timeline stacks its toolbar, ruler, tracks and status line."
+)]
 pub(super) fn project_timeline(
     state: &ProjectTimelineState,
     focus: &FocusHandle,
@@ -773,7 +775,7 @@ pub(super) fn project_timeline(
 ) -> gpui::Stateful<gpui::Div> {
     let scheme = &state.scheme;
     let order = state.tracks.display_order();
-    m3::m3_surface(scheme.surface_container_low, shape::CORNER_EXTRA_LARGE)
+    div()
         .id("project-timeline")
         .track_focus(focus)
         .tab_stop(false)
@@ -795,7 +797,6 @@ pub(super) fn project_timeline(
         .size_full()
         .min_w_0()
         .min_h_0()
-        .p(theme::ui_rem(16.0))
         .flex()
         .flex_col()
         .gap(theme::ui_rem(TIMELINE_ROW_GAP))
@@ -818,7 +819,7 @@ pub(super) fn project_timeline(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|root, event: &MouseDownEvent, window, cx| {
-                let gap = theme::ui_rem(TIMELINE_ROW_GAP).to_pixels(window.rem_size());
+                let gap = theme::ui_rem(LANE_GAP).to_pixels(window.rem_size());
                 if root.seek_project_timeline_gap(event.position, gap, cx) {
                     cx.notify();
                 }
@@ -836,48 +837,80 @@ pub(super) fn project_timeline(
         .children(cleanup::toolbar(state, window, cx))
         .child(
             div()
-                .flex()
-                .items_end()
-                .pr(theme::ui_rem(SCROLL_ARROW_WIDTH))
-                .child(
-                    div()
-                        .w(theme::ui_rem(HEADER_WIDTH))
-                        .flex_none()
-                        .child(add_track_button(state, window, cx)),
-                )
-                .child(ruler(state, cx)),
-        )
-        .child(
-            div()
-                .id("project-timeline-lanes")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
                 .flex()
-                .items_start()
-                .pr(theme::ui_rem(SCROLL_ARROW_WIDTH))
+                .flex_col()
+                .gap(theme::ui_rem(LANE_GAP))
                 .child(
                     div()
-                        .w(theme::ui_rem(HEADER_WIDTH))
-                        .flex_none()
                         .flex()
-                        .flex_col()
-                        .gap(theme::ui_rem(LANE_GAP))
-                        .children(
-                            order
-                                .iter()
-                                .map(|&index| track_header(state, index, window, cx)),
-                        ),
+                        .flex_none()
+                        .gap(theme::ui_rem(HEADER_GAP))
+                        .child(
+                            div()
+                                .w(theme::ui_rem(HEADER_WIDTH))
+                                .flex_none()
+                                .child(add_track_button(state, window, cx)),
+                        )
+                        .child(ruler(state, cx)),
                 )
-                .child(lanes(state, &order, window, cx)),
+                .child(
+                    div()
+                        .id("project-timeline-lanes")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .flex()
+                        .items_start()
+                        .gap(theme::ui_rem(HEADER_GAP))
+                        .child(
+                            div()
+                                .w(theme::ui_rem(HEADER_WIDTH))
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .gap(theme::ui_rem(LANE_GAP))
+                                .children(
+                                    order
+                                        .iter()
+                                        .map(|&index| track_header(state, index, window, cx)),
+                                ),
+                        )
+                        .child(lanes(state, &order, window, cx)),
+                )
+                .children(scrollbar(state, cx)),
         )
-        .child(scrollbar(state, cx))
         .child(status_line(state))
+}
+
+/// The selected clip's half of the toolbar's link button: its icon, name, and whether it can
+/// act.
+fn selected_link(state: &ProjectTimelineState) -> (Symbol, &'static str, bool) {
+    let link = state
+        .selected
+        .as_deref()
+        .and_then(|id| audio_link(&state.clips, id));
+    match link {
+        Some(AudioLink::Unlinked {
+            ref video,
+            ref sound,
+            ..
+        }) => (
+            Symbol::Link,
+            "Link audio",
+            link.as_ref().is_some_and(AudioLink::can_link)
+                && state.editable(video)
+                && sound.as_deref().is_none_or(|sound| state.editable(sound)),
+        ),
+        Some(AudioLink::Linked) => (Symbol::LinkOff, "Unlink audio", state.selected_editable()),
+        None => (Symbol::LinkOff, "Unlink audio", false),
+    }
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "The toolbar lays out history, edit, snap, and zoom controls."
+    reason = "The toolbar lays out the edit, snap, speech, and zoom controls."
 )]
 fn toolbar(
     state: &ProjectTimelineState,
@@ -885,40 +918,20 @@ fn toolbar(
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
     let scheme = &state.scheme;
-    let fit_span = state.duration.max(1.0);
+    let visible = state.tooltip_visible_id.as_deref();
+    let has_clips = !state.clips.is_empty();
+    let (link_symbol, link_label, can_link) = selected_link(state);
     div()
         .w_full()
         .min_w_0()
+        .flex_none()
         .flex()
-        .flex_wrap()
         .items_center()
-        .gap(theme::ui_rem(8.0))
+        .gap(theme::ui_rem(6.0))
         .child(
-            m3::IconButton::new("timeline-undo", Symbol::Undo, "Undo")
-                .size(m3::IconButtonSize::ExtraSmall)
-                .enabled(state.enabled && state.can_undo)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    if root.undo_timeline_edit() {
-                        cx.notify();
-                    }
-                })),
-        )
-        .child(
-            m3::IconButton::new("timeline-redo", Symbol::Redo, "Redo")
-                .size(m3::IconButtonSize::ExtraSmall)
-                .enabled(state.enabled && state.can_redo)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    if root.redo_timeline_edit() {
-                        cx.notify();
-                    }
-                })),
-        )
-        .child(
-            m3::IconButton::new("timeline-split", Symbol::ContentCut, "Split at playhead")
-                .variant(m3::IconButtonVariant::Tonal)
-                .size(m3::IconButtonSize::ExtraSmall)
+            TooltipButton::new("timeline-split", Symbol::Split, "Split", visible)
+                .accessible_label("Split at playhead")
+                .shortcut("X")
                 .enabled(state.can_split())
                 .build(scheme, window, cx)
                 .on_click(cx.listener(|root, _, _, cx| {
@@ -928,12 +941,13 @@ fn toolbar(
                 })),
         )
         .child(
-            m3::IconButton::new(
+            TooltipButton::new(
                 "timeline-cut-to-beginning",
-                Symbol::FirstPage,
+                Symbol::TrimStart,
                 "Cut to beginning",
+                visible,
             )
-            .size(m3::IconButtonSize::ExtraSmall)
+            .shortcut("Q")
             .enabled(state.can_cut_track())
             .build(scheme, window, cx)
             .on_click(cx.listener(|root, _, _, cx| {
@@ -943,37 +957,103 @@ fn toolbar(
             })),
         )
         .child(
-            m3::IconButton::new("timeline-cut-to-end", Symbol::LastPage, "Cut to end")
-                .size(m3::IconButtonSize::ExtraSmall)
-                .enabled(state.can_cut_track())
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    if root.cut_project_track_at_playhead(false) {
-                        cx.notify();
-                    }
-                })),
+            TooltipButton::new(
+                "timeline-cut-to-end",
+                Symbol::TrimEnd,
+                "Cut to end",
+                visible,
+            )
+            .shortcut("E")
+            .enabled(state.can_cut_track())
+            .build(scheme, window, cx)
+            .on_click(cx.listener(|root, _, _, cx| {
+                if root.cut_project_track_at_playhead(false) {
+                    cx.notify();
+                }
+            })),
         )
         .child(
-            m3::IconButton::new("timeline-delete", Symbol::Delete, "Delete selected clips")
-                .size(m3::IconButtonSize::ExtraSmall)
+            TooltipButton::new("timeline-delete", Symbol::Delete, "Delete", visible)
+                .accessible_label("Delete selected clips")
+                .shortcut("Del")
                 .enabled(state.can_delete())
                 .build(scheme, window, cx)
-                .debug_selector(|| "timeline-delete".into())
                 .on_click(cx.listener(|root, _, window, cx| {
                     if root.remove_selected_project_clips(window, cx) {
                         cx.notify();
                     }
                 })),
         )
-        // A review on the timeline replaces the way into the full screen with its toggle.
-        .child(cleanup::toolbar_chip(state, window, cx).unwrap_or_else(|| {
+        .child(
+            TooltipButton::new("timeline-link", link_symbol, link_label, visible)
+                .enabled(can_link)
+                .build(scheme, window, cx)
+                .on_click(cx.listener(|root, _, _, cx| {
+                    let selected = root.file_queue.selected_file_id().map(str::to_string);
+                    if selected.is_some_and(|id| root.toggle_audio_link(&id)) {
+                        cx.notify();
+                    }
+                })),
+        )
+        .child(
+            div()
+                .id("timeline-aids")
+                .role(gpui::Role::Group)
+                .aria_label("Timeline aids")
+                .flex()
+                .flex_none()
+                .gap(theme::ui_rem(3.0))
+                .ml(theme::ui_rem(14.0))
+                .child(
+                    m3::Toggle::new("timeline-snap", "Snap", Symbol::Snap, state.snap)
+                        .enabled(state.enabled)
+                        .build(scheme, window, cx)
+                        .on_click(cx.listener(|root, _, _, cx| {
+                            root.toggle_timeline_snap();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    m3::Toggle::new(
+                        "timeline-smart-guides",
+                        "Smart guides",
+                        Symbol::SmartGuides,
+                        state.smart_guides,
+                    )
+                    .enabled(state.enabled)
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.toggle_timeline_smart_guides();
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    m3::Toggle::new(
+                        "preview-axis-toggle",
+                        "Preview axis",
+                        Symbol::PreviewAxis,
+                        state.preview_axis_enabled,
+                    )
+                    .enabled(state.enabled && has_clips)
+                    .build(scheme, window, cx)
+                    .on_click(cx.listener(|root, _, _, cx| {
+                        root.toggle_preview_axis(cx);
+                        cx.notify();
+                    })),
+                )
+                .children(cleanup::suggestions_toggle(state, window, cx)),
+        )
+        .child(div().flex_1())
+        .child(
             m3::Button::new(
                 "timeline-cleanup",
-                "Clean up speech",
+                state.cleanup.scanning().map_or_else(
+                    || "AI Assistant".to_string(),
+                    |fraction| format!("Scanning {:.0}%", fraction * 100.0),
+                ),
                 m3::ButtonVariant::Tonal,
             )
-            .icon(Symbol::GraphicEq)
-            .size(m3::ButtonSize::ExtraSmall)
+            .icon(Symbol::Sparkle)
             .enabled(
                 state.enabled
                     && state
@@ -986,211 +1066,83 @@ fn toolbar(
             .on_click(cx.listener(|root, _, _, cx| {
                 root.open_cleanup(cx);
                 cx.notify();
-            }))
-        }))
-        .child(
-            m3::Chip::new("preview-axis-toggle", "Preview axis", m3::ChipKind::Filter)
-                .selected(state.preview_axis_enabled)
-                .enabled(state.enabled)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    root.toggle_preview_axis(cx);
-                    cx.notify();
-                })),
-        )
-        .child(
-            m3::Chip::new("timeline-snap", "Snap", m3::ChipKind::Filter)
-                .selected(state.snap)
-                .enabled(state.enabled)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _, _, cx| {
-                    root.toggle_timeline_snap();
-                    cx.notify();
-                })),
-        )
-        .child(
-            m3::Chip::new(
-                "timeline-smart-guides",
-                "Smart guides",
-                m3::ChipKind::Filter,
-            )
-            .selected(state.smart_guides)
-            .enabled(state.enabled)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(|root, _, _, cx| {
-                root.toggle_timeline_smart_guides();
-                cx.notify();
             })),
         )
-        // Zoom controls keep to the right, and wrap below on narrow panels.
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(theme::ui_rem(4.0))
-                .child(
-                    m3::IconButton::new("timeline-zoom-out", Symbol::ZoomOut, "Zoom out timeline")
-                        .size(m3::IconButtonSize::ExtraSmall)
-                        .build(scheme, window, cx)
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            root.zoom_project_timeline(0.8, None);
-                            cx.notify();
-                        })),
-                )
-                .child(zoom_slider(state, fit_span, cx))
-                .child(
-                    m3::IconButton::new("timeline-zoom-in", Symbol::ZoomIn, "Zoom in timeline")
-                        .size(m3::IconButtonSize::ExtraSmall)
-                        .build(scheme, window, cx)
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            root.zoom_project_timeline(1.25, None);
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    m3::Button::new("timeline-fit", "Fit", m3::ButtonVariant::Text)
-                        .icon(Symbol::FitScreen)
-                        .size(m3::ButtonSize::ExtraSmall)
-                        .build(scheme, window, cx)
-                        .on_click(cx.listener(|root, _, _, cx| {
-                            root.set_project_timeline_zoom(TimelineView::fit(
-                                root.project_duration(),
-                            ));
-                            cx.notify();
-                        })),
-                ),
-        )
+        .child(zoom_slider(state, cx))
+}
+
+/// `Fit`, or how much closer than that the timeline is zoomed.
+fn zoom_label(span: f64, fit_span: f64) -> String {
+    let zoom = fit_span / span;
+    if zoom < 1.05 {
+        "Fit".to_string()
+    } else if zoom < 10.0 {
+        super::track_speed::format_speed((zoom * 10.0).round() / 10.0)
+    } else {
+        format!("{zoom:.0}×")
+    }
 }
 
 fn zoom_slider(
     state: &ProjectTimelineState,
-    fit_span: f64,
     cx: &Context<ScissorsRoot>,
 ) -> gpui::Stateful<gpui::Div> {
+    let fit_span = state.duration.max(1.0);
     let fraction = zoom_fraction(state.view.span, fit_span);
-    let step = |delta: f64| {
-        move |root: &mut ScissorsRoot,
-              _: &gpui::KeyDownEvent,
-              _: &mut Window,
-              cx: &mut Context<ScissorsRoot>| {
-            let span = span_from_zoom_fraction(fraction + delta, fit_span);
-            let mut view = root.project_timeline_view();
-            view.span = span;
-            root.set_project_timeline_zoom(view);
-            cx.stop_propagation();
-            cx.notify();
+    let enabled = !state.clips.is_empty();
+    let zoom_to = |root: &mut ScissorsRoot, fraction: f64, fit_span: f64| {
+        let mut view = root.project_timeline_view();
+        view.span = span_from_zoom_fraction(fraction, fit_span);
+        if fraction <= 0.0 {
+            view.start = 0.0;
         }
+        root.set_project_timeline_zoom(view);
     };
-    let (decrease, increase) = (step(-0.1), step(0.1));
-    m3::Slider::new("timeline-zoom", "Timeline zoom", fraction, 0.0, 1.0)
-        .value_text(format!("{:.0}%", fraction * 100.0))
+    m3::Slider::new("timeline-zoom", "Zoom", fraction, 0.0, 1.0)
+        .value_text(zoom_label(state.view.span, fit_span))
+        .enabled(enabled)
         .build(&state.scheme)
+        .aria_label("Timeline zoom")
         .flex_none()
-        .w(theme::ui_rem(128.0))
-        .on_key_down(
-            cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
-                match event.keystroke.key.as_str() {
-                    "left" | "down" => decrease(root, event, window, cx),
-                    "right" | "up" => increase(root, event, window, cx),
-                    _ => {}
-                }
-            }),
-        )
-        .on_drag(ZoomDrag { fit_span }, |_, _, _, cx| {
-            cx.new(|_| MediaDragPreview)
-        })
-        .on_drag_move(cx.listener(|root, event: &DragMoveEvent<ZoomDrag>, _, cx| {
-            let fit_span = event.drag(cx).fit_span;
-            let fraction = timeline_slider_percent_from_bounds(event.event.position, event.bounds);
-            let mut view = root.project_timeline_view();
-            view.span = span_from_zoom_fraction(fraction, fit_span);
-            root.set_project_timeline_zoom(view);
-            cx.notify();
-        }))
-}
-
-fn timeline_menu(
-    state: &ProjectTimelineState,
-    target: MenuTarget,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> Option<gpui::Div> {
-    let menu = state.menu.as_ref().filter(|menu| menu.target == target)?;
-    let items = match target {
-        MenuTarget::AddTrack => vec![
-            m3::MenuItem::new("Video track", Symbol::Movie).enabled(state.enabled),
-            m3::MenuItem::new("Audio track", Symbol::MusicNote).enabled(state.enabled),
-        ],
-        MenuTarget::Track(index) => {
-            let track = state.tracks[index];
-            vec![
-                m3::MenuItem::new("Delete track", Symbol::Delete)
-                    .enabled(state.enabled && !track.locked && state.tracks.count(track.kind) > 1),
-            ]
-        }
-    };
-    let items = items
-        .into_iter()
-        .zip(&menu.focuses)
-        .map(|(item, focus)| item.focus(focus))
-        .collect();
-    let id = match target {
-        MenuTarget::AddTrack => "timeline-add-track-menu".to_string(),
-        MenuTarget::Track(index) => format!("timeline-track-menu-{index}"),
-    };
-    let menu = m3::Menu::new(id, items)
-        .on_select(cx.listener(move |root, index: &usize, _, cx| {
-            root.preview_ui.timeline_menu = None;
-            match target {
-                MenuTarget::AddTrack => {
-                    root.add_project_track(if *index == 0 {
-                        TrackKind::Video
-                    } else {
-                        TrackKind::Audio
-                    });
-                }
-                MenuTarget::Track(track) => {
-                    root.remove_project_track(track);
-                }
-            }
-            cx.notify();
-        }))
-        .build(&state.scheme, window, cx)
-        .shadow(m3::elevation_shadows(
-            material::Elevation::Level2,
-            &state.scheme,
-        ))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_down_out(cx.listener(|root, _, _, cx| {
-            root.preview_ui.timeline_menu = None;
-            cx.notify();
-        }))
-        .on_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, _, cx| {
-            if matches!(event.keystroke.key.as_str(), "escape" | "tab") {
-                cx.stop_propagation();
-                root.preview_ui.timeline_menu = None;
-                cx.notify();
-            }
-        }));
-    // A zero-size anchor keeps the menu out of the trigger's layout.
-    Some(
-        div()
-            .absolute()
-            .size_0()
-            .left_0()
-            .top(theme::ui_rem(36.0))
-            .child(
-                gpui::deferred(
-                    gpui::anchored()
-                        .anchor(gpui::Anchor::TopLeft)
-                        .snap_to_window()
-                        .child(menu),
+        .w(theme::ui_rem(150.0))
+        .when(enabled, |slider| {
+            slider
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|root, event: &MouseDownEvent, _, cx| {
+                        if event.click_count == 2 {
+                            root.set_project_timeline_zoom(TimelineView::fit(
+                                root.project_duration(),
+                            ));
+                            cx.notify();
+                        }
+                    }),
                 )
-                .with_priority(20),
-            ),
-    )
+                .on_key_down(cx.listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
+                    let fraction = match event.keystroke.key.as_str() {
+                        "left" | "down" => (fraction - 0.1).max(0.0),
+                        "right" | "up" => (fraction + 0.1).min(1.0),
+                        "home" => 0.0,
+                        "end" => 1.0,
+                        _ => return,
+                    };
+                    zoom_to(root, fraction, fit_span);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .on_drag(ZoomDrag { fit_span }, |_, _, _, cx| {
+                    cx.new(|_| MediaDragPreview)
+                })
+                .on_drag_move(
+                    cx.listener(move |root, event: &DragMoveEvent<ZoomDrag>, _, cx| {
+                        let fit_span = event.drag(cx).fit_span;
+                        let fraction =
+                            timeline_slider_percent_from_bounds(event.event.position, event.bounds);
+                        zoom_to(root, fraction, fit_span);
+                        cx.notify();
+                    }),
+                )
+        })
 }
 
 fn add_track_button(
@@ -1200,18 +1152,42 @@ fn add_track_button(
 ) -> gpui::Div {
     div()
         .relative()
+        .flex()
+        .ml(theme::ui_rem(4.0))
         .child(
             m3::Button::new("timeline-add-track", "Add track", m3::ButtonVariant::Text)
-                .icon(Symbol::Add)
                 .size(m3::ButtonSize::ExtraSmall)
                 .enabled(state.enabled)
                 .build(&state.scheme, window, cx)
-                .on_click(cx.listener(|root, _, window, cx| {
-                    root.toggle_timeline_menu(MenuTarget::AddTrack, window, cx);
-                    cx.notify();
+                .h(theme::ui_rem(RULER_HEIGHT))
+                .px(theme::ui_rem(6.0))
+                .m3_type(typography::BODY_SMALL)
+                .text_color(color(state.scheme.on_surface_variant))
+                .on_click(cx.listener(|root, event: &ClickEvent, window, cx| {
+                    root.toggle_menu(MenuTarget::AddTrack, 2, event, window, cx);
                 })),
         )
-        .children(timeline_menu(state, MenuTarget::AddTrack, window, cx))
+        .children(popup_menu(
+            state.menu.as_ref(),
+            MenuTarget::AddTrack,
+            "timeline-add-track-menu",
+            vec![
+                m3::MenuItem::new("Video track").enabled(state.enabled),
+                m3::MenuItem::new("Audio track").enabled(state.enabled),
+            ],
+            MenuPlacement::Below(28.0),
+            HEADER_WIDTH,
+            |root, index, _, _| {
+                root.add_project_track(if index == 0 {
+                    TrackKind::Video
+                } else {
+                    TrackKind::Audio
+                });
+            },
+            &state.scheme,
+            window,
+            cx,
+        ))
 }
 
 /// GPUI suppresses hitbox hover after keyboard input until a click or scroll.
@@ -1272,7 +1248,7 @@ fn preview_axis_line(state: &ProjectTimelineState) -> Option<gpui::Div> {
             .top_0()
             .bottom_0()
             .left(relative(state.view.fraction(time)))
-            .w(theme::ui_rem(1.0))
+            .w(px(1.0))
             .bg(color(state.scheme.preview_axis))
     })
 }
@@ -1291,20 +1267,41 @@ fn guide_lines(state: &ProjectTimelineState) -> impl Iterator<Item = gpui::Div> 
     })
 }
 
+/// The playhead's line, outlined with the window's background so it reads over any picture.
+fn playhead_line(state: &ProjectTimelineState) -> gpui::Div {
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(state.view.fraction(state.current)))
+        .w(theme::ui_rem(4.0))
+        .ml(theme::ui_rem(-2.0))
+        .px(theme::ui_rem(1.0))
+        .bg(color(state.scheme.surface))
+        .child(div().size_full().bg(color(state.scheme.on_surface)))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "The ruler draws its ticks, the playhead and the preview axis."
+)]
 fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stateful<gpui::Div> {
     let scheme = &state.scheme;
     let view = state.view;
     let step = major_tick_step(view.span, state.ruler_width.unwrap_or(800.0));
+    let now = format_timecode(state.current, state.frame_rate);
+    let playhead = view.fraction(state.current);
+    let ring = color(scheme.secondary);
     div()
         .id("project-ruler")
         .focusable()
         .tab_stop(true)
         .role(gpui::Role::Slider)
-        .aria_label("Project playhead")
+        .aria_label("Playhead")
         .aria_numeric_value(state.current)
         .aria_min_numeric_value(0.0)
         .aria_max_numeric_value(state.duration.max(1.0))
-        .aria_value(format_timecode(state.current))
+        .aria_value(now.clone())
         .on_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, _, cx| {
             if root.adjust_preview_timeline_from_keyboard_with_context(
                 TimelineDragTarget::Scrub,
@@ -1319,8 +1316,13 @@ fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stat
         .min_w_0()
         .h(theme::ui_rem(RULER_HEIGHT))
         .relative()
-        .overflow_hidden()
-        .cursor_pointer()
+        .cursor_ew_resize()
+        .rounded(theme::ui_rem(shape::CORNER_SLIM))
+        .focus_visible(move |style| {
+            style
+                .ring_width(px(material::state::FOCUS_INDICATOR_THICKNESS))
+                .ring_color(ring)
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|root, event: &MouseDownEvent, _, cx| {
@@ -1341,164 +1343,219 @@ fn ruler(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Stat
         .child(
             super::preview_panel::timeline::PreviewTimelineTrackBoundsProbe { owner: cx.entity() },
         )
-        .children(ruler_ticks(view, step).into_iter().map(|(time, major)| {
-            div()
-                .absolute()
-                .left(relative(view.fraction(time)))
-                .bottom_0()
-                .h(theme::ui_rem(if major { 12.0 } else { 5.0 }))
-                .border_l_1()
-                .border_color(color(if major {
-                    scheme.outline
-                } else {
-                    scheme.outline_variant
-                }))
-                .when(major, |tick| {
-                    tick.child(
-                        div()
-                            .absolute()
-                            .bottom(theme::ui_rem(2.0))
-                            .left(theme::ui_rem(3.0))
-                            .whitespace_nowrap()
-                            .m3_type(typography::LABEL_SMALL)
-                            .text_color(color(scheme.on_surface_variant))
-                            .child(format_ruler_time(time, step)),
-                    )
-                })
-        }))
         .child(
             div()
                 .absolute()
-                .top_0()
-                .bottom_0()
-                .left(relative(view.fraction(state.current)))
-                .w(theme::ui_rem(2.0))
-                .ml(theme::ui_rem(-1.0))
-                .bg(color(scheme.primary))
-                .child(
+                .inset_0()
+                .overflow_hidden()
+                .m3_type(typography::LABEL_SMALL)
+                .font_features(assets::scissors_tabular_number_font_features())
+                .text_color(color(scheme.on_surface_variant))
+                .children(ruler_ticks(view, step).into_iter().map(|time| {
                     div()
                         .absolute()
-                        .top(theme::ui_rem(4.0))
-                        .left(theme::ui_rem(-5.0))
-                        .w(theme::ui_rem(12.0))
-                        .h(theme::ui_rem(16.0))
-                        .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-                        .bg(color(scheme.primary)),
-                ),
+                        .left(relative(view.fraction(time)))
+                        .top_0()
+                        .bottom_0()
+                        .pt(theme::ui_rem(3.0))
+                        .pl(theme::ui_rem(5.0))
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .bottom_0()
+                                .w(px(1.0))
+                                .h(theme::ui_rem(9.0))
+                                .bg(color(scheme.on_surface_variant)),
+                        )
+                        .child(ruler_label(time, step))
+                })),
+        )
+        .when(
+            !state.clips.is_empty() && (0.0..=1.0).contains(&playhead),
+            |ruler| {
+                ruler
+                    // The line runs on through the space above the lanes.
+                    .child(playhead_line(state).bottom(theme::ui_rem(-LANE_GAP)))
+                    .child(
+                        // A zero-width anchor centers the label on the line.
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(relative(playhead))
+                            .w_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .h(theme::ui_rem(20.0))
+                                    .px(theme::ui_rem(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(theme::ui_rem(shape::CORNER_SLIM))
+                                    .bg(color(scheme.primary))
+                                    .text_color(color(scheme.on_primary))
+                                    .m3_type(typography::LABEL_SMALL)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .font_features(assets::scissors_tabular_number_font_features())
+                                    .whitespace_nowrap()
+                                    .child(now),
+                            ),
+                    )
+            },
         )
         .children(preview_axis_line(state))
 }
 
-/// What a track is for, under its label: the primary video track carries the main
-/// picture and the others layer over it.
-const fn track_role(kind: TrackKind, primary: bool) -> &'static str {
-    match (kind, primary) {
-        (TrackKind::Video, true) => "Main video",
-        (TrackKind::Video, false) => "Overlay",
-        (TrackKind::Audio, _) => "Audio",
-    }
-}
-
+#[expect(
+    clippy::too_many_lines,
+    reason = "The header lays out a track's name, its switches and its menu."
+)]
 fn track_header(
     state: &ProjectTimelineState,
     index: usize,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
+) -> gpui::Stateful<gpui::Div> {
     let scheme = &state.scheme;
     let track = state.tracks[index];
     let name = state.tracks.name(index);
-    let mut toggle = |id: &str, symbol: Symbol, label: String, value: TrackToggle| {
-        m3::IconButton::new(format!("track-{id}-{index}"), symbol, label)
-            .size(m3::IconButtonSize::ExtraSmall)
-            .enabled(state.enabled)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(move |root, _, _, cx| {
-                if root.toggle_project_track(index, value) {
-                    cx.notify();
-                }
-            }))
+    let mut toggle = |id: &str, on: bool, symbols: (Symbol, Symbol), verbs: (&str, &str), value| {
+        let verb = if on { verbs.0 } else { verbs.1 };
+        TooltipButton::new(
+            format!("track-{id}-{index}"),
+            if on { symbols.0 } else { symbols.1 },
+            verb.to_string(),
+            state.tooltip_visible_id.as_deref(),
+        )
+        .accessible_label(format!("{verb} {name}"))
+        .variant(m3::IconButtonVariant::Standard)
+        .size(m3::IconButtonSize::ExtraSmall)
+        .toggle(on)
+        .enabled(state.enabled)
+        .build(scheme, window, cx)
+        .on_click(cx.listener(move |root, _, _, cx| {
+            if root.toggle_project_track(index, value) {
+                cx.notify();
+            }
+        }))
     };
-    let visibility = (track.kind == TrackKind::Video).then(|| {
+    let hide = (track.kind == TrackKind::Video).then(|| {
         toggle(
             "visibility",
-            if track.hidden {
-                Symbol::VisibilityOff
-            } else {
-                Symbol::Visibility
-            },
-            format!("{} {name}", if track.hidden { "Show" } else { "Hide" }),
+            track.hidden,
+            (Symbol::VisibilityOff, Symbol::Visibility),
+            ("Show", "Hide"),
             TrackToggle::Hidden,
         )
     });
     let mute = toggle(
         "mute",
-        if track.muted {
-            Symbol::VolumeOff
-        } else {
-            Symbol::VolumeUp
-        },
-        format!("{} {name}", if track.muted { "Unmute" } else { "Mute" }),
+        track.muted,
+        (Symbol::VolumeOff, Symbol::VolumeUp),
+        ("Unmute", "Mute"),
         TrackToggle::Muted,
     );
     let lock = toggle(
         "lock",
-        if track.locked {
-            Symbol::Lock
-        } else {
-            Symbol::LockOpen
-        },
-        format!("{} {name}", if track.locked { "Unlock" } else { "Lock" }),
+        track.locked,
+        (Symbol::Lock, Symbol::LockOpen),
+        ("Unlock", "Lock"),
         TrackToggle::Locked,
     );
-    let more = m3::IconButton::new(
-        format!("track-more-{index}"),
-        Symbol::MoreVert,
-        format!("{name} options"),
-    )
-    .size(m3::IconButtonSize::ExtraSmall)
-    .enabled(state.enabled)
-    .build(scheme, window, cx)
-    .on_click(cx.listener(move |root, _, window, cx| {
-        root.toggle_timeline_menu(MenuTarget::Track(index), window, cx);
-        cx.notify();
-    }));
+    let ring = color(scheme.secondary);
+    let target = MenuTarget::Track(index);
     div()
-        .h(theme::ui_rem(lane_height(track.kind)))
-        .flex()
-        .items_center()
-        .pl(theme::ui_rem(12.0))
-        .gap(theme::ui_rem(8.0))
-        .pr(theme::ui_rem(8.0))
+        .id(format!("track-header-{index}"))
+        .debug_selector(move || format!("track-header-{index}"))
+        .role(gpui::Role::Group)
+        .aria_label(name.clone())
+        .focusable()
+        .tab_stop(state.enabled)
+        .focus_visible(move |style| {
+            style
+                .ring_width(px(material::state::FOCUS_INDICATOR_THICKNESS))
+                .ring_color(ring)
+        })
+        .relative()
+        .flex_none()
+        .h(theme::ui_rem(lane_height(state, index)))
+        .rounded(theme::ui_rem(shape::CORNER_SMALL))
+        .bg(color(scheme.surface_container))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |root, _, window, cx| {
+                if !root.is_processing {
+                    root.open_menu(target, 1, window, cx);
+                }
+            }),
+        )
+        // The menu without a pointer.
+        .on_key_down(
+            cx.listener(move |root, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                if !root.is_processing
+                    && (key.key == "menu" || (key.key == "f10" && key.modifiers.shift))
+                {
+                    cx.stop_propagation();
+                    root.open_menu(target, 1, window, cx);
+                }
+            }),
+        )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .h(theme::ui_rem(if track.kind == TrackKind::Audio {
+                    SOUND_HEIGHT
+                } else {
+                    picture_height(state, index)
+                }))
+                .pl(theme::ui_rem(10.0))
+                .pr(theme::ui_rem(5.0))
                 .flex()
-                .flex_col()
+                .items_center()
+                .gap(theme::ui_rem(2.0))
                 .child(
                     div()
+                        .flex_1()
                         .m3_type(typography::TITLE_SMALL)
-                        .text_color(color(scheme.on_surface))
                         .child(state.tracks.label(index)),
                 )
-                .child(
-                    div()
-                        .truncate()
-                        .m3_type(typography::BODY_SMALL)
-                        .text_color(color(scheme.on_surface_variant))
-                        .child(track_role(track.kind, index == state.tracks.primary())),
-                ),
+                .children(hide)
+                .child(mute)
+                .child(lock),
         )
-        .children(visibility)
-        .child(mute)
-        .child(lock)
-        .child(div().relative().child(more).children(timeline_menu(
-            state,
-            MenuTarget::Track(index),
+        .when(lane_shows_sound(state, index), |header| {
+            header.child(
+                div()
+                    .h(theme::ui_rem(SOUND_HEIGHT))
+                    .px(theme::ui_rem(10.0))
+                    .flex()
+                    .items_center()
+                    .m3_type(typography::BODY_SMALL)
+                    .text_color(color(scheme.on_surface_variant))
+                    .child("Audio"),
+            )
+        })
+        .children(popup_menu(
+            state.menu.as_ref(),
+            target,
+            format!("timeline-track-menu-{index}"),
+            vec![
+                m3::MenuItem::new("Delete track")
+                    .icon(Symbol::Delete)
+                    .enabled(state.enabled && !track.locked && state.tracks.count(track.kind) > 1),
+            ],
+            MenuPlacement::Below(SOUND_HEIGHT),
+            HEADER_WIDTH,
+            move |root, _, _, _| {
+                root.remove_project_track(index);
+            },
+            scheme,
             window,
             cx,
-        )))
+        ))
 }
 
 fn lanes(
@@ -1553,16 +1610,9 @@ fn lanes(
                 .iter()
                 .map(|&index| lane(state, index, &clip_bounds, window, cx)),
         )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .w(theme::ui_rem(2.0))
-                .ml(theme::ui_rem(-1.0))
-                .left(relative(state.view.fraction(state.current)))
-                .bg(color(state.scheme.primary)),
-        )
+        .when(!state.clips.is_empty(), |lanes| {
+            lanes.child(playhead_line(state))
+        })
         .children(preview_axis_line(state))
         .children(guide_lines(state))
         .child(super::timeline_marquee::element(
@@ -1587,7 +1637,7 @@ fn lane(
     let scheme = &state.scheme;
     let track = state.tracks[index];
     let label = state.tracks.label(index);
-    let highlight = scheme.surface_container_high;
+    let highlight = scheme.surface_container;
     let enabled = state.enabled && !track.locked;
     let mut clips: Vec<_> = state
         .clips
@@ -1621,6 +1671,10 @@ fn lane(
         .map(|(placement, _, _)| placement.id.clone())
         .collect();
     let clip_bounds = Rc::clone(clip_bounds);
+    let hint = state.clips.is_empty().then_some(match track.kind {
+        TrackKind::Video => "Video and images go here",
+        TrackKind::Audio => "Sound goes here",
+    });
     div()
         .on_children_prepainted(move |bounds, window, _| {
             let mask = window.content_mask().bounds;
@@ -1634,12 +1688,12 @@ fn lane(
         .id(format!("project-lane-{index}"))
         .debug_selector(move || format!("project-lane-{label}"))
         .aria_label(format!("{} lane", state.tracks.name(index)))
-        .h(theme::ui_rem(lane_height(track.kind)))
+        .h(theme::ui_rem(lane_height(state, index)))
         .flex_none()
         .relative()
         .overflow_hidden()
         .rounded(theme::ui_rem(shape::CORNER_SMALL))
-        .bg(color(scheme.surface_container))
+        .bg(color(scheme.lane))
         .cursor_pointer()
         .on_click(cx.listener(move |root, event: &gpui::ClickEvent, _, cx| {
             if let gpui::ClickEvent::Mouse(event) = event
@@ -1690,11 +1744,464 @@ fn lane(
         )
         .children(cleanup::bands(state, index, window, cx))
         .children(seams)
+        .children(hint.map(|hint| {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .m3_type(typography::BODY_SMALL)
+                .text_color(color(scheme.on_surface_variant))
+                .child(hint)
+        }))
+}
+
+/// A clip's name as written on it: its file, whether it is the separate sound of a video,
+/// and its speed when that isn't normal.
+fn clip_title(state: &ProjectTimelineState, placement: &ClipPlacement, file: &FileItem) -> String {
+    let mut title = display_name(&file.name).to_string();
+    let separate_sound = placement.kind == SourceKind::Audio
+        && matches!(
+            audio_link(&state.clips, &placement.id),
+            Some(AudioLink::Unlinked { .. })
+        );
+    if separate_sound {
+        title.push_str(" audio");
+    }
+    if (placement.speed - 1.0).abs() > 0.001 {
+        title.push_str(", ");
+        title.push_str(&super::track_speed::format_speed(placement.speed));
+    }
+    title
+}
+
+/// How a clip is drawn, resolved once for its parts.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Each flag changes a different part of the clip."
+)]
+struct ClipLook {
+    title: String,
+    selected: bool,
+    /// Too narrow for a name or a button.
+    slim: bool,
+    picture_height: f32,
+    /// The sound plays with the picture, in a row under it.
+    linked: bool,
+    /// The sound is a separate clip that can come back under the picture.
+    apart: bool,
+    picture_opacity: f32,
+    sound_opacity: f32,
+    missing: bool,
+}
+
+impl ClipLook {
+    fn new(
+        state: &ProjectTimelineState,
+        placement: &ClipPlacement,
+        source: &TimelineSource,
+        file: &FileItem,
+    ) -> Self {
+        let track = state.tracks[placement.track];
+        let link = audio_link(&state.clips, &placement.id)
+            .filter(|_| placement.kind == SourceKind::Video && !track.muted);
+        let width =
+            clip_extent(source).1 / state.view.span * f64::from(state.ruler_width.unwrap_or(800.0));
+        let locked = if track.locked {
+            LOCKED_CLIP_OPACITY
+        } else {
+            1.0
+        };
+        let missing = state.missing.contains(&file.path);
+        Self {
+            title: clip_title(state, placement, file),
+            selected: state.selection.contains(&placement.id),
+            slim: width < f64::from(SLIM_CLIP_WIDTH),
+            picture_height: if placement.kind == SourceKind::Audio {
+                0.0
+            } else {
+                picture_height(state, placement.track)
+            },
+            linked: link == Some(AudioLink::Linked) && !missing,
+            apart: link.is_some_and(|link| link.can_link()),
+            picture_opacity: if track.hidden {
+                HIDDEN_CLIP_OPACITY
+            } else {
+                locked
+            },
+            sound_opacity: if track.muted {
+                HIDDEN_CLIP_OPACITY
+            } else {
+                locked
+            },
+            missing,
+        }
+    }
+
+    /// The height of the clip's own shape. A clip whose sound is apart also holds the empty
+    /// place under it.
+    fn height(&self) -> f32 {
+        if self.picture_height == 0.0 {
+            SOUND_HEIGHT
+        } else if self.linked {
+            self.picture_height + SOUND_HEIGHT
+        } else {
+            self.picture_height
+        }
+    }
+
+    const fn colors(&self, scheme: &material::ColorScheme) -> (theme::RgbaToken, theme::RgbaToken) {
+        if self.selected {
+            (scheme.primary, scheme.on_primary)
+        } else {
+            (scheme.surface_container, scheme.on_surface)
+        }
+    }
+}
+
+/// The pictures of a clip: frames of the video in time order, or the image repeated.
+fn clip_picture(
+    placement: &ClipPlacement,
+    source: &TimelineSource,
+    look: &ClipLook,
+    scheme: &material::ColorScheme,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Div {
+    let (container, _) = look.colors(scheme);
+    let inset = if look.selected { SELECTED_INSET } else { 0.0 };
+    let divider = color(scheme.media_scrim.with_alpha(0.5));
+    let frames = if placement.kind == SourceKind::Image {
+        let height = 2.0f32.mul_add(-inset, look.picture_height);
+        Some(super::filmstrip::still(
+            std::path::Path::new(&source.path),
+            height,
+            divider,
+        ))
+    } else {
+        let duration = std::time::Duration::from_millis(source.duration_millis).as_secs_f64();
+        super::filmstrip::request(&source.path, duration, cx).map(|strip| {
+            super::filmstrip::element(
+                strip,
+                scissors_core::clip_time::retained_ranges(source),
+                divider,
+            )
+            .top_0()
+            .bottom_0()
+            .into_any_element()
+        })
+    };
+    div()
+        .absolute()
+        .left(theme::ui_rem(inset))
+        .right(theme::ui_rem(inset))
+        .top(theme::ui_rem(inset))
+        .h(theme::ui_rem(2.0f32.mul_add(-inset, look.picture_height)))
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(look.picture_opacity)
+                .children(frames),
+        )
+        // Pictures are clipped to a rectangle, so cover their corners.
+        .child(super::filmstrip::corner_mask(
+            color(if look.selected {
+                container
+            } else {
+                scheme.lane
+            }),
+            if look.selected {
+                5.0
+            } else {
+                CLIP_CORNER_RADIUS
+            },
+            !look.linked,
+        ))
+}
+
+/// The waveform of a clip's sound, `left` unscaled pixels into its row.
+fn clip_waveform(
+    placement: &ClipPlacement,
+    source: &TimelineSource,
+    look: &ClipLook,
+    left: f32,
+    scheme: &material::ColorScheme,
+    cx: &mut Context<ScissorsRoot>,
+) -> Option<gpui::Div> {
+    let duration = std::time::Duration::from_millis(source.duration_millis).as_secs_f64();
+    // Audio sources fall back to their first stream. A video shows the audio it exports.
+    let stream = source.config.selected_audio_tracks.first().copied();
+    let waveform = super::waveform::request(&source.path, stream, duration, cx)?;
+    let tint = if look.selected {
+        scheme.on_primary
+    } else if placement.muted {
+        scheme.wave_quiet
+    } else {
+        scheme.wave
+    };
+    Some(
+        div()
+            .absolute()
+            .left(theme::ui_rem(left))
+            .right(theme::ui_rem(if look.selected {
+                TRIM_HANDLE_WIDTH
+            } else {
+                0.0
+            }))
+            .top(theme::ui_rem(WAVEFORM_INSET))
+            .bottom(theme::ui_rem(WAVEFORM_INSET))
+            .opacity(look.sound_opacity)
+            .child(
+                super::waveform::element(
+                    waveform,
+                    scissors_core::clip_time::retained_ranges(source),
+                    color(tint),
+                    WAVEFORM_BAR,
+                )
+                .top_0()
+                .bottom_0(),
+            ),
+    )
+}
+
+/// The chain at the start of a clip's sound: it unlinks the sound, or links it back.
+fn clip_link_button(
+    state: &ProjectTimelineState,
+    placement: &ClipPlacement,
+    look: &ClipLook,
+    window: &mut Window,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Div {
+    let id = placement.id.clone();
+    let sound_editable = placement
+        .unlinked
+        .as_ref()
+        .is_none_or(|link| state.editable(&link.clip));
+    let label = if look.linked {
+        "Unlink audio"
+    } else {
+        "Link audio"
+    };
+    let button = TooltipButton::new(
+        format!("clip-link-{id}"),
+        if look.linked {
+            Symbol::Link
+        } else {
+            Symbol::LinkOff
+        },
+        label,
+        state.tooltip_visible_id.as_deref(),
+    )
+    .accessible_label(format!("{label} of {}", look.title))
+    .variant(match (look.linked, look.selected) {
+        (true, true) => m3::IconButtonVariant::OnAccent,
+        (true, false) => m3::IconButtonVariant::Raised,
+        (false, _) => m3::IconButtonVariant::Quiet,
+    })
+    .size(m3::IconButtonSize::ExtraSmall)
+    .enabled(state.editable(&id) && sound_editable)
+    .build(&state.scheme, window, cx)
+    .on_click(cx.listener(move |root, _, _, cx| {
+        cx.stop_propagation();
+        if root.toggle_audio_link(&id) {
+            cx.notify();
+        }
+    }));
+    div()
+        .absolute()
+        .left(theme::ui_rem(LINK_BUTTON_INSET))
+        .top(theme::ui_rem(
+            look.picture_height + (SOUND_HEIGHT - LINK_BUTTON_SIZE) / 2.0,
+        ))
+        // The clip underneath would otherwise start a move.
+        .block_mouse_except_scroll()
+        .child(button)
+}
+
+/// The clip's shape and media, under its hit targets.
+#[expect(
+    clippy::too_many_lines,
+    reason = "The body stacks a clip's picture, sound, name and trim handles."
+)]
+fn clip_body(
+    placement: &ClipPlacement,
+    source: &TimelineSource,
+    look: &ClipLook,
+    group: &str,
+    scheme: &material::ColorScheme,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Div {
+    let (container, content) = look.colors(scheme);
+    let hovered = color(scheme.surface_container_high);
+    let outline = color(scheme.on_surface_variant);
+    let corner = theme::ui_rem(CLIP_CORNER_RADIUS);
+    let sound = placement.kind == SourceKind::Audio;
+    let body = div()
+        .absolute()
+        .left_0()
+        .right(theme::ui_rem(CLIP_GAP))
+        .top_0()
+        .h(theme::ui_rem(look.height()))
+        .rounded(corner)
+        .overflow_hidden()
+        .bg(color(container))
+        .text_color(color(content))
+        .m3_type(typography::LABEL_MEDIUM)
+        .font_weight(theme::TEXT_WEIGHT_MEDIUM);
+    if look.missing {
+        return body
+            .border_2()
+            .border_color(color(scheme.error))
+            .text_color(color(scheme.error))
+            .px(theme::ui_rem(8.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(theme::ui_rem(8.0))
+            .child(m3::m3_icon(Symbol::Error, true, 18.0, color(scheme.error)))
+            .when(!look.slim, |body| {
+                body.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{}, find file", look.title)),
+                )
+            });
+    }
+    let name = |background: theme::RgbaToken, content: theme::RgbaToken| {
+        div()
+            .flex()
+            .items_center()
+            .gap(theme::ui_rem(6.0))
+            .bg(color(background))
+            .text_color(color(content))
+            .child(div().min_w_0().truncate().child(look.title.clone()))
+    };
+    let edge = if look.selected {
+        TRIM_HANDLE_WIDTH
+    } else {
+        0.0
+    };
+    let body = if sound {
+        body.when(!look.selected, |body| {
+            body.group_hover(group.to_owned(), move |style| style.bg(hovered))
+        })
+        .children(clip_waveform(placement, source, look, 0.0, scheme, cx))
+        .when(!look.slim, |body| {
+            body.child(
+                name(container, content)
+                    .absolute()
+                    .left(theme::ui_rem(edge))
+                    .top_0()
+                    .bottom_0()
+                    .max_w(relative(0.8))
+                    .pl(theme::ui_rem(10.0))
+                    .pr(theme::ui_rem(8.0))
+                    .when(!look.selected, |name| {
+                        name.group_hover(group.to_owned(), move |style| style.bg(hovered))
+                    }),
+            )
+        })
+    } else {
+        let (tag, on_tag) = if look.selected {
+            (scheme.primary, scheme.on_primary)
+        } else {
+            (scheme.media_scrim, scheme.on_media_scrim)
+        };
+        body.when(!look.selected, |body| {
+            body.group_hover(group.to_owned(), move |style| style.bg(hovered))
+        })
+        .child(clip_picture(placement, source, look, scheme, cx))
+        .when(!look.slim, |body| {
+            body.child(
+                name(tag, on_tag)
+                    .absolute()
+                    .top(theme::ui_rem(7.0))
+                    .left(theme::ui_rem(if look.selected { 16.0 } else { 8.0 }))
+                    .max_w(relative(0.8))
+                    .px(theme::ui_rem(7.0))
+                    .py(theme::ui_rem(2.0))
+                    .rounded(theme::ui_rem(shape::CORNER_SLIM))
+                    .when(placement.unlinked.is_some(), |name| {
+                        name.child(m3::m3_icon(Symbol::VolumeOff, false, 16.0, color(on_tag)))
+                    }),
+            )
+        })
+        .when(look.linked, |body| {
+            let left = if look.slim {
+                edge
+            } else {
+                LINK_BUTTON_INSET + LINK_BUTTON_SIZE + 8.0
+            };
+            body.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(theme::ui_rem(SOUND_HEIGHT))
+                    .children(clip_waveform(placement, source, look, left, scheme, cx)),
+            )
+        })
+    };
+    if look.selected {
+        body.child(selected_edge(true, scheme))
+            .child(selected_edge(false, scheme))
+    } else {
+        body.child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(corner)
+                .border_2()
+                .border_color(color(scheme.transparent))
+                .group_hover(group.to_owned(), move |style| style.border_color(outline)),
+        )
+    }
+}
+
+/// The accent edge of a selected clip, with the marks that show it can be dragged.
+fn selected_edge(leading: bool, scheme: &material::ColorScheme) -> gpui::Div {
+    let mark = |top: bool| {
+        div()
+            .absolute()
+            .left(theme::ui_rem(3.0))
+            .w(theme::ui_rem(TRIM_MARK_WIDTH))
+            .h(theme::ui_rem(9.0))
+            .bg(color(scheme.on_primary))
+            .map(|mark| {
+                let corner = theme::ui_rem(shape::CORNER_EXTRA_SMALL);
+                if top {
+                    mark.top_0().rounded_b(corner)
+                } else {
+                    mark.bottom_0().rounded_t(corner)
+                }
+            })
+    };
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(theme::ui_rem(TRIM_HANDLE_WIDTH))
+        .max_w(relative(0.5))
+        .bg(color(scheme.primary))
+        .map(|edge| {
+            let corner = theme::ui_rem(CLIP_CORNER_RADIUS);
+            if leading {
+                edge.left_0().rounded_l(corner)
+            } else {
+                edge.right_0().rounded_r(corner)
+            }
+        })
+        .child(mark(true))
+        .child(mark(false))
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "A clip composes its header, filmstrip, waveform, and independent trim handles."
+    reason = "A clip composes its media, selection and move handlers, and independent trim handles."
 )]
 fn clip(
     state: &ProjectTimelineState,
@@ -1706,96 +2213,72 @@ fn clip(
 ) -> gpui::Stateful<gpui::Div> {
     let scheme = &state.scheme;
     let view = state.view;
-    let track = state.tracks[placement.track];
-    let selected = state.selection.contains(&placement.id);
-    let enabled = state.enabled && !track.locked;
+    let look = ClipLook::new(state, placement, source, file);
+    let enabled = state.editable(&placement.id);
     let id = placement.id.clone();
+    let group = format!("project-clip-{id}");
     let (start, length) = clip_extent(source);
-    let video = placement.kind == SourceKind::Video;
-    let header_height = if video {
-        VIDEO_CLIP_HEADER_HEIGHT
-    } else {
-        CLIP_HEADER_HEIGHT
-    };
-    let (container, on_container) = match placement.kind {
-        SourceKind::Audio => (scheme.tertiary_container, scheme.on_tertiary_container),
-        SourceKind::Video | SourceKind::Image => {
-            (scheme.primary_container, scheme.on_primary_container)
-        }
-    };
-    let rail_color = if selected {
-        color(scheme.outline)
-    } else {
-        let lighter = if scheme.is_dark() {
-            on_container
-        } else {
-            scheme.surface_container_lowest
-        };
-        mix_color(container, lighter, 0.30)
-    };
-    let symbol = match placement.kind {
-        SourceKind::Audio => Symbol::MusicNote,
-        SourceKind::Image => Symbol::Image,
-        SourceKind::Video => Symbol::Movie,
-    };
-    let source_name = file.name.clone();
-    let source_duration = std::time::Duration::from_millis(source.duration_millis).as_secs_f64();
-    let filmstrip = video
-        .then(|| super::filmstrip::request(&source.path, source_duration, cx))
-        .flatten();
-    // Audio sources fall back to their first stream. A video shows the audio it exports,
-    // so one without a selected track has no waveform band.
-    let waveform_stream = match placement.kind {
-        SourceKind::Audio => Some(source.config.selected_audio_tracks.first().copied()),
-        SourceKind::Video => source
-            .config
-            .selected_audio_tracks
-            .first()
-            .copied()
-            .map(Some),
-        SourceKind::Image => None,
-    };
-    let waveform = waveform_stream
-        .and_then(|stream| super::waveform::request(&source.path, stream, source_duration, cx));
     let trim_start = source
         .config
         .start_time
         .as_deref()
         .and_then(scissors_core::utils::parse_time)
         .unwrap_or(0.0);
-    let ranges = scissors_core::clip_time::retained_ranges(source);
-    let waveform_height = if video {
-        VIDEO_WAVEFORM_HEIGHT
-    } else {
-        AUDIO_WAVEFORM_HEIGHT
-    };
     let grab = Rc::new(Cell::new(px(0.0)));
-    let debug_id = id.clone();
-    let corner = theme::ui_rem(CLIP_CORNER_RADIUS);
+    let selector = group.clone();
+    let ring = color(scheme.secondary);
+    let missing = look.missing;
+    let height = look.height()
+        + if look.apart && !look.linked {
+            SOUND_HEIGHT
+        } else {
+            0.0
+        };
+    let sound_row = look.linked.then(|| {
+        let id = id.clone();
+        // Clicking the sound under a picture opens its sound settings.
+        div()
+            .id(format!("project-clip-sound-{id}"))
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(theme::ui_rem(SOUND_HEIGHT))
+            .on_click(cx.listener(move |root, event: &ClickEvent, _, cx| {
+                if event.click_count() == 1
+                    && root.file_queue.selected_file_id() == Some(id.as_str())
+                {
+                    root.workspace_ui.tool = super::inspector::AUDIO_TAB;
+                    cx.notify();
+                }
+            }))
+    });
+    let link_button = ((look.linked || look.apart) && !look.slim)
+        .then(|| clip_link_button(state, placement, &look, window, cx));
 
     div()
-        .id(format!("project-clip-{id}"))
-        .debug_selector(move || format!("project-clip-{debug_id}"))
+        .id(group.clone())
+        .debug_selector(move || selector)
+        .group(group.clone())
         .absolute()
-        .top(theme::ui_rem(CLIP_INSET))
-        .bottom(theme::ui_rem(CLIP_INSET))
+        .top_0()
+        .h(theme::ui_rem(height))
         .left(relative(view.fraction(start)))
         .w(relative(crate::numeric::f64_to_f32(length / view.span)))
         .min_w(theme::ui_rem(8.0))
-        .rounded(corner)
-        .overflow_hidden()
-        .bg(color(if video {
-            scheme.surface_container_highest
-        } else {
-            container
-        }))
-        .when(track.hidden, |clip| clip.opacity(HIDDEN_CLIP_OPACITY))
-        .text_color(color(on_container))
+        .rounded(theme::ui_rem(CLIP_CORNER_RADIUS))
         .role(gpui::Role::Button)
-        .aria_label(format!("Select {source_name} clip"))
-        .aria_selected(selected)
+        .aria_label(format!(
+            "{}, starts {}, lasts {}{}",
+            look.title,
+            format_timecode(start, state.frame_rate),
+            format_length(length),
+            if missing { ", file missing" } else { "" },
+        ))
+        .aria_selected(look.selected)
         .focusable()
         .tab_stop(true)
+        .focus_visible(move |style| style.border_2().border_color(ring))
         // A drag consumes the click, so select before the gesture starts.
         .on_mouse_down(
             MouseButton::Left,
@@ -1810,17 +2293,24 @@ fn clip(
         )
         .on_click(cx.listener({
             let id = id.clone();
-            move |root, event: &gpui::ClickEvent, _, cx| match event {
-                gpui::ClickEvent::Mouse(event) => {
-                    let modifiers = event.down.modifiers;
-                    if modifiers.shift || modifiers.control || modifiers.secondary() {
-                        cx.stop_propagation();
+            move |root, event: &gpui::ClickEvent, _, cx| {
+                match event {
+                    gpui::ClickEvent::Mouse(event) => {
+                        let modifiers = event.down.modifiers;
+                        if modifiers.shift || modifiers.control || modifiers.secondary() {
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    gpui::ClickEvent::Keyboard(_) => {
+                        if root.select_project_clip(&id) {
+                            cx.notify();
+                        }
                     }
                 }
-                gpui::ClickEvent::Keyboard(_) => {
-                    if root.select_project_clip(&id) {
-                        cx.notify();
-                    }
+                if missing {
+                    root.show_missing_media();
+                    cx.notify();
                 }
             }
         }))
@@ -1868,78 +2358,9 @@ fn clip(
                 },
             )
         })
-        .when_some(filmstrip, |clip, filmstrip| {
-            clip.child(
-                super::filmstrip::element(filmstrip, ranges.clone())
-                    .top(theme::ui_rem(header_height))
-                    // GPUI clips children to a rectangle. Keep thumbnails above the
-                    // rounded bottom when there is no waveform band below them.
-                    .bottom(if waveform_stream.is_some() {
-                        theme::ui_rem(VIDEO_WAVEFORM_HEIGHT)
-                    } else {
-                        corner
-                    }),
-            )
-        })
-        .when(video && waveform_stream.is_some(), |clip| {
-            clip.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(theme::ui_rem(VIDEO_WAVEFORM_HEIGHT))
-                    .rounded_b(corner)
-                    .bg(color(container)),
-            )
-        })
-        .when_some(waveform, |clip, waveform| {
-            clip.child(
-                super::waveform::element(waveform, ranges, color(on_container))
-                    .bottom(corner)
-                    .h(theme::ui_rem(waveform_height - CLIP_CORNER_RADIUS)),
-            )
-        })
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(theme::ui_rem(header_height))
-                .px(theme::ui_rem(6.0))
-                .flex()
-                .items_center()
-                .gap(theme::ui_rem(4.0))
-                .overflow_hidden()
-                .when(video, |header| {
-                    header.rounded_t(corner).bg(color(container))
-                })
-                .m3_type(typography::LABEL_SMALL)
-                .child(m3::m3_icon(symbol, false, 12.0, color(on_container)))
-                .child(div().flex_none().truncate().child(source_name))
-                .child(
-                    div()
-                        .flex_none()
-                        .opacity(0.72)
-                        .child(format_timecode(length)),
-                ),
-        )
-        // Draw the outline over the media at every clip boundary.
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(corner)
-                .when(selected, |outline| {
-                    outline.border_2().border_color(color(scheme.primary))
-                })
-                .when(!selected, |outline| {
-                    outline
-                        .border_1()
-                        .border_color(color(scheme.outline_variant))
-                }),
-        )
+        .child(clip_body(placement, source, &look, &group, scheme, cx))
+        .children(sound_row)
+        .children(link_button)
         .when(enabled, |clip| {
             clip.children([true, false].into_iter().map(|leading| {
                 let handle_id = format!("project-trim-{id}-{leading}");
@@ -1955,17 +2376,20 @@ fn clip(
                     &pointer,
                 )
                 .top_0()
-                .bottom_0()
-                .w(theme::ui_rem(TRIM_HANDLE_WIDTH))
+                .h(theme::ui_rem(look.height()))
+                .w(theme::ui_rem(
+                    TRIM_HANDLE_WIDTH + if leading { 0.0 } else { CLIP_GAP },
+                ))
                 .max_w(relative(0.5))
                 .when(leading, gpui::Styled::left_0)
                 .when(!leading, gpui::Styled::right_0)
-                .child(
-                    trim_rail(&handle_id, scheme, Some(rail_color))
-                        .max_w(relative(1.0 - TRIM_RAIL_INSET))
-                        .when(leading, |rail| rail.left(relative(TRIM_RAIL_INSET)))
-                        .when(!leading, |rail| rail.right(relative(TRIM_RAIL_INSET))),
-                )
+                .when(!look.selected, |handle| {
+                    handle.child(
+                        trim_rail(&handle_id, scheme)
+                            .when(leading, |rail| rail.left(theme::ui_rem(3.0)))
+                            .when(!leading, |rail| rail.right(theme::ui_rem(3.0 + CLIP_GAP))),
+                    )
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener({
@@ -2011,15 +2435,15 @@ pub(super) fn trim_handle(
         .on_click(|_, _, cx| cx.stop_propagation())
 }
 
-fn trim_rail(group: &str, scheme: &material::ColorScheme, idle_color: Option<Rgba>) -> gpui::Div {
+/// A bar that appears while the pointer is over the edge it marks.
+fn trim_rail(group: &str, scheme: &material::ColorScheme) -> gpui::Div {
     let highlight = color(scheme.primary);
     div()
         .absolute()
-        .top(theme::ui_rem(4.0))
-        .bottom(theme::ui_rem(4.0))
-        .w(theme::ui_rem(TRIM_RAIL_WIDTH))
-        .rounded(theme::ui_rem(shape::CORNER_FULL))
-        .when_some(idle_color, gpui::Styled::bg)
+        .top(theme::ui_rem(8.0))
+        .bottom(theme::ui_rem(8.0))
+        .w(theme::ui_rem(TRIM_MARK_WIDTH))
+        .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
         .group_hover(group.to_owned(), move |style| style.bg(highlight))
 }
 
@@ -2036,14 +2460,14 @@ fn roll_handle(
     let scheme = &state.scheme;
     trim_handle(&id, "Resize both adjacent clips", &pointer)
         .left(relative(state.view.fraction(boundary.seam)))
-        .ml(theme::ui_rem(-ROLL_HANDLE_WIDTH / 2.0))
-        .top(theme::ui_rem(CLIP_INSET))
-        .bottom(theme::ui_rem(CLIP_INSET))
+        .ml(theme::ui_rem(-ROLL_HANDLE_WIDTH / 2.0 - CLIP_GAP / 2.0))
+        .top_0()
+        .bottom_0()
         .w(theme::ui_rem(ROLL_HANDLE_WIDTH))
         .role(gpui::Role::Splitter)
-        // The highlight sits on the clip rails, outside the seam's hit target.
-        .child(trim_rail(&id, scheme, None).left(theme::ui_rem(-TRIM_RAIL_WIDTH)))
-        .child(trim_rail(&id, scheme, None).right(theme::ui_rem(-TRIM_RAIL_WIDTH)))
+        // The highlight sits inside the two clips, outside the seam's hit target.
+        .child(trim_rail(&id, scheme).left(theme::ui_rem(-TRIM_MARK_WIDTH - 1.0)))
+        .child(trim_rail(&id, scheme).right(theme::ui_rem(-TRIM_MARK_WIDTH - 1.0)))
         .on_drag(
             ClipRollDrag {
                 left: left.id.clone(),
@@ -2056,159 +2480,127 @@ fn roll_handle(
         )
 }
 
-/// A horizontal scrollbar over the project plus some room after it. The track lines up with
-/// the ruler, so clicks reuse the ruler's bounds.
-#[expect(
-    clippy::too_many_lines,
-    reason = "The scrollbar handles arrows, paging clicks, and thumb dragging."
-)]
-fn scrollbar(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> gpui::Div {
+/// A horizontal scrollbar over the project plus some room after it, while part of that is
+/// out of view. The track lines up with the ruler, so clicks reuse the ruler's bounds.
+fn scrollbar(state: &ProjectTimelineState, cx: &Context<ScissorsRoot>) -> Option<gpui::Div> {
     let scheme = &state.scheme;
     let view = state.view;
     let total = (state.duration.max(1.0) * FIRST_CLIP_TRACK_SPAN).max(view.start + view.span);
+    if view.start <= 0.0 && view.span >= state.duration.max(1.0) * 0.999 {
+        return None;
+    }
     let thumb_start = crate::numeric::f64_to_f32(view.start / total);
     let thumb_width = crate::numeric::f64_to_f32(view.span / total);
     let grab = Rc::new(Cell::new(px(0.0)));
-    let arrow = |id: &'static str, symbol: Symbol, label: &'static str, direction: f64| {
-        div()
-            .id(id)
-            .flex_none()
-            .w(theme::ui_rem(SCROLL_ARROW_WIDTH))
-            .flex()
-            .justify_center()
-            .role(gpui::Role::Button)
-            .aria_label(label)
-            .cursor_pointer()
-            .child(m3::m3_icon(
-                symbol,
-                false,
-                16.0,
-                color(scheme.on_surface_variant),
-            ))
-            .on_click(cx.listener(move |root, _, _, cx| {
+    let hovered = color(scheme.on_surface_variant);
+    let track = div()
+        .id("timeline-scrollbar")
+        .flex_1()
+        .min_w_0()
+        .h(theme::ui_rem(6.0))
+        .relative()
+        .on_click(cx.listener(move |root, event: &gpui::ClickEvent, _, cx| {
+            if let gpui::ClickEvent::Mouse(event) = event
+                && let Some(bounds) = root.preview_ui.timeline_track_bounds
+            {
+                let fraction = timeline_slider_percent_from_bounds(event.up.position, bounds);
                 let view = root.project_timeline_view();
-                root.pan_project_timeline((direction * 0.1).mul_add(view.span, view.start));
+                root.pan_project_timeline(fraction.mul_add(total, -view.span / 2.0));
                 cx.notify();
-            }))
-    };
-    div()
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .w(theme::ui_rem(HEADER_WIDTH))
-                .flex_none()
-                .flex()
-                .justify_end()
-                .child(arrow(
-                    "timeline-scroll-left",
-                    Symbol::ArrowLeft,
-                    "Scroll timeline left",
-                    -1.0,
-                )),
+            }
+        }))
+        .on_drag_move(
+            cx.listener(|root, event: &DragMoveEvent<ScrollbarDrag>, _, cx| {
+                let drag = event.drag(cx).clone();
+                let width = f64::from(event.bounds.size.width.as_f32());
+                if width <= 0.0 {
+                    return;
+                }
+                let x = event.event.position.x - event.bounds.origin.x - drag.grab_x.get();
+                let start = f64::from(x.as_f32()) / width * drag.total;
+                root.pan_project_timeline(start.min(drag.total - drag.span));
+                cx.notify();
+            }),
         )
         .child(
             div()
-                .id("timeline-scrollbar")
-                .flex_1()
-                .min_w_0()
-                .h(theme::ui_rem(8.0))
-                .relative()
+                .id("timeline-scrollbar-thumb")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(relative(thumb_start))
+                .w(relative(thumb_width))
+                .min_w(theme::ui_rem(24.0))
                 .rounded(theme::ui_rem(shape::CORNER_FULL))
                 .bg(color(scheme.surface_container_highest))
-                .on_click(cx.listener(move |root, event: &gpui::ClickEvent, _, cx| {
-                    if let gpui::ClickEvent::Mouse(event) = event
-                        && let Some(bounds) = root.preview_ui.timeline_track_bounds
-                    {
-                        let fraction =
-                            timeline_slider_percent_from_bounds(event.up.position, bounds);
-                        let view = root.project_timeline_view();
-                        root.pan_project_timeline(fraction.mul_add(total, -view.span / 2.0));
-                        cx.notify();
-                    }
-                }))
-                .on_drag_move(
-                    cx.listener(|root, event: &DragMoveEvent<ScrollbarDrag>, _, cx| {
-                        let drag = event.drag(cx).clone();
-                        let width = f64::from(event.bounds.size.width.as_f32());
-                        if width <= 0.0 {
-                            return;
-                        }
-                        let x = event.event.position.x - event.bounds.origin.x - drag.grab_x.get();
-                        let start = f64::from(x.as_f32()) / width * drag.total;
-                        root.pan_project_timeline(start.min(drag.total - drag.span));
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("timeline-scrollbar-thumb")
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(relative(thumb_start))
-                        .w(relative(thumb_width))
-                        .min_w(theme::ui_rem(24.0))
-                        .rounded(theme::ui_rem(shape::CORNER_FULL))
-                        .bg(color(scheme.outline))
-                        .cursor_grab()
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .on_drag(
-                            ScrollbarDrag {
-                                grab_x: grab,
-                                total,
-                                span: view.span,
-                            },
-                            |drag, position, _, cx| {
-                                drag.grab_x.set(position.x);
-                                cx.new(|_| MediaDragPreview)
-                            },
-                        ),
+                .hover(move |style| style.bg(hovered))
+                .cursor_grab()
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .on_drag(
+                    ScrollbarDrag {
+                        grab_x: grab,
+                        total,
+                        span: view.span,
+                    },
+                    |drag, position, _, cx| {
+                        drag.grab_x.set(position.x);
+                        cx.new(|_| MediaDragPreview)
+                    },
                 ),
-        )
-        .child(arrow(
-            "timeline-scroll-right",
-            Symbol::ArrowRight,
-            "Scroll timeline right",
-            1.0,
-        ))
+        );
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .pl(theme::ui_rem(HEADER_WIDTH + HEADER_GAP))
+            .child(track),
+    )
+}
+
+fn status_text(state: &ProjectTimelineState) -> String {
+    if !state.enabled {
+        return "Editing is locked until the export finishes".to_string();
+    }
+    if state.clips.is_empty() {
+        return "Import media to start your timeline".to_string();
+    }
+    if state.selection.len() > 1 {
+        return format!("{} clips selected", state.selection.len());
+    }
+    let Some((placement, source)) = state.selected_clip() else {
+        return "No clip selected".to_string();
+    };
+    let (start, length) = clip_extent(source);
+    let name = state
+        .files
+        .iter()
+        .find(|file| file.id == placement.id)
+        .map_or_else(String::new, |file| clip_title(state, placement, file));
+    let link = match audio_link(&state.clips, &placement.id) {
+        Some(AudioLink::Linked) => ", audio linked",
+        Some(AudioLink::Unlinked { .. }) if placement.kind != SourceKind::Audio => {
+            ", audio unlinked"
+        }
+        _ => "",
+    };
+    format!(
+        "{name} on {}, start {}, end {}, duration {}{link}",
+        state.tracks.label(placement.track),
+        format_timecode(start, state.frame_rate),
+        format_timecode(start + length, state.frame_rate),
+        format_length(length),
+    )
 }
 
 fn status_line(state: &ProjectTimelineState) -> gpui::Div {
-    let text = state.selected_clip().map_or_else(
-        || {
-            if state.clips.is_empty() {
-                "Drag media from the library onto a track".to_string()
-            } else {
-                format!("{} clips", state.clips.len())
-            }
-        },
-        |(placement, source)| {
-            let (start, length) = clip_extent(source);
-            let name = state
-                .files
-                .iter()
-                .find(|file| file.id == placement.id)
-                .map_or("", |file| file.name.as_str());
-            format!(
-                "{name} · {} · {} – {} · {}",
-                state.tracks.name(placement.track),
-                format_timecode(start),
-                format_timecode(start + length),
-                format_timecode(length),
-            )
-        },
-    );
     div()
+        .flex_none()
         .min_w_0()
         .truncate()
         .m3_type(typography::BODY_SMALL)
+        .font_features(assets::scissors_tabular_number_font_features())
         .text_color(color(state.scheme.on_surface_variant))
-        .child(if state.selection.len() > 1 {
-            format!("{} clips selected", state.selection.len())
-        } else {
-            text
-        })
+        .child(status_text(state))
 }
 
 #[cfg(test)]
@@ -2315,9 +2707,8 @@ mod tests {
             assert!(root.project.cleanup.open);
             assert!(root.project.cleanup_gpu);
         });
-        click(cx, "cleanup-gpu");
+        click(cx, "cleanup-device-segment-0");
         root.read_with(cx, |root, _| assert!(!root.project.cleanup_gpu));
-        click(cx, "cleanup-add-word");
         click(cx, "cleanup-words-input");
         cx.simulate_keystrokes("d space right");
         root.read_with(cx, |root, _| {
@@ -2369,8 +2760,7 @@ mod tests {
         });
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("speech.scissors");
-        root.update(cx, |root, _| root.project.path = Some(path.clone()));
-        click(cx, "cleanup-save");
+        root.read_with(cx, |root, _| root.project_snapshot().write(&path).unwrap());
         let saved = super::super::project_file::ProjectFile::read(&path).unwrap();
         root.update(cx, |root, cx| {
             let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
@@ -3224,36 +3614,21 @@ mod tests {
     #[test]
     fn ruler_steps_keep_labels_apart_and_ticks_inside_the_view() {
         assert!((major_tick_step(6840.0, 1700.0) - 600.0).abs() < f64::EPSILON);
-        assert!((major_tick_step(1.0, 1000.0) - 0.1).abs() < f64::EPSILON);
         assert!((major_tick_step(1e9, 100.0) - 43200.0).abs() < f64::EPSILON);
-        let ticks = ruler_ticks(
-            TimelineView {
-                start: 3.0,
-                span: 20.0,
-            },
-            10.0,
-        );
-        assert_eq!(ticks.first(), Some(&(4.0, false)));
-        assert!(ticks.contains(&(10.0, true)));
-        assert!(ticks.contains(&(20.0, true)));
-        assert_eq!(ticks.iter().filter(|(_, major)| *major).count(), 2);
-        assert!(ticks.iter().all(|(time, _)| (3.0..=23.0).contains(time)));
+        let view = TimelineView {
+            start: 3.0,
+            span: 20.0,
+        };
+        assert_eq!(ruler_ticks(view, 10.0), [10.0, 20.0]);
+        assert_eq!(ruler_label(90.0, 10.0), "1:30");
+        assert_eq!(ruler_label(1.5, 0.5), "0:01.5");
     }
 
     #[test]
-    fn track_headers_name_the_main_video_overlays_and_audio() {
-        assert_eq!(track_role(TrackKind::Video, true), "Main video");
-        assert_eq!(track_role(TrackKind::Video, false), "Overlay");
-        assert_eq!(track_role(TrackKind::Audio, false), "Audio");
-    }
-
-    #[test]
-    fn timecodes_show_hours_and_tenths() {
-        assert_eq!(format_timecode(993.0), "0:16:33.0");
-        assert_eq!(format_timecode(6837.29), "1:53:57.3");
-        assert_eq!(format_timecode(-1.0), "0:00:00.0");
-        assert_eq!(format_ruler_time(600.0, 600.0), "0:10:00");
-        assert_eq!(format_ruler_time(1.5, 0.5), "0:00:01.5");
+    fn timecodes_show_hours_and_frames() {
+        assert_eq!(format_timecode(993.0, 25.0), "16:33:00");
+        assert_eq!(format_timecode(1.5, 24.0), "00:01:12");
+        assert_eq!(format_timecode(-1.0, 25.0), "00:00:00");
     }
 
     #[test]
@@ -3427,9 +3802,9 @@ mod tests {
             (3.0, lower, Some(0)),
             (3.0, upper, Some(1)),
             (12.0, lower, Some(2)),
-            (20.0, upper, Some(3)),
+            (20.1, upper, Some(3)),
             (12.0, empty, Some(2)),
-            (20.0, bounds.center().y, Some(3)),
+            (20.1, bounds.center().y, Some(3)),
             (25.0, bounds.center().y, Some(3)),
             (3.0, bounds.center().y, Some(1)),
         ] {

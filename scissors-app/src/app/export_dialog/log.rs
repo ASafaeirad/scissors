@@ -1,20 +1,19 @@
-//! The export dialog's encoder output: a switch under the progress that reveals the export's
-//! log, kept scrolled to the newest line until the user scrolls up.
+//! The export dialog's encoder output: a button under the progress shows or hides the export's
+//! log, which is kept scrolled to the newest line until the user scrolls up.
 
 use super::{
-    ClickEvent, ClipboardItem, Context, ExportPhase, FileStatus, InteractiveElement, IntoElement,
-    LogLine, M3Text, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, ScissorsRoot,
+    ClickEvent, ClipboardItem, Context, FileStatus, FluentBuilder, FocusHandle, InteractiveElement,
+    IntoElement, LogLine, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, ScissorsRoot,
     ScrollStrategy, ScrollWheelEvent, StatefulInteractiveElement, Styled, UniformListScrollHandle,
     Window, color, div, m3, theme, uniform_list,
 };
-use crate::material::{ColorScheme, Symbol, shape, typography};
+use crate::material::{ColorScheme, shape, typography};
 use crate::numeric::usize_to_f32;
 use std::time::Duration;
 
-const LOG_LINE_HEIGHT: f32 = 18.0;
+const LOG_HEIGHT: f32 = 180.0;
+const LOG_LINE_HEIGHT: f32 = 19.0;
 const LOG_TEXT_SIZE: f32 = 12.0;
-const LOG_HEADER_HEIGHT: f32 = 48.0;
-const LOG_MIN_HEIGHT: f32 = 160.0;
 const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1_200);
 
 pub(super) struct ExportLogState {
@@ -150,18 +149,6 @@ const fn is_running(status: FileStatus) -> bool {
     )
 }
 
-/// The state word at the end of the panel header.
-const fn log_state_label(phase: ExportPhase) -> &'static str {
-    match phase {
-        ExportPhase::Done {
-            completed: 0,
-            failed: 1..,
-        } => "failed",
-        ExportPhase::Done { .. } => "finished",
-        ExportPhase::Running { .. } | ExportPhase::Idle => "running",
-    }
-}
-
 /// Lines reported as errors by the encoder or Scissors. These take the `error` role.
 fn is_error_line(text: &str) -> bool {
     let lower = text.trim_start().to_ascii_lowercase();
@@ -172,109 +159,76 @@ fn is_error_line(text: &str) -> bool {
         || lower.contains("invalid")
 }
 
-/// The label and switch that show or hide the output panel.
-pub(super) fn export_log_toggle(
+/// Shows or hides the output panel.
+pub(super) fn export_log_button(
     shown: bool,
+    focus: &FocusHandle,
     scheme: &ColorScheme,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(theme::ui_rem(12.0))
-        .child(
-            div()
-                .m3_type(typography::BODY_MEDIUM)
-                .text_color(color(scheme.on_surface))
-                .child("Show FFmpeg output"),
-        )
-        .child(
-            m3::Switch::new("export-log-switch", "Show FFmpeg output", shown)
-                .build(scheme, window, cx)
-                .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                    root.toggle_export_log();
-                    cx.notify();
-                })),
-        )
+) -> gpui::Stateful<gpui::Div> {
+    m3::Button::new(
+        "export-log-toggle",
+        if shown {
+            "Hide FFmpeg output"
+        } else {
+            "Show FFmpeg output"
+        },
+        m3::ButtonVariant::Tonal,
+    )
+    .focus(focus)
+    .build(scheme, window, cx)
+    .aria_expanded(shown)
+    .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
+        root.toggle_export_log();
+        cx.notify();
+    }))
 }
 
-/// The output panel: a header with the export state and a copy button over the scrolling log.
+/// The scrolling output with a copy button under it.
 pub(super) fn export_log_panel(
     log: &ExportLogView,
-    phase: ExportPhase,
     scheme: &ColorScheme,
     window: &mut Window,
     cx: &mut Context<ScissorsRoot>,
 ) -> gpui::Div {
-    let header = div()
-        .h(theme::ui_rem(LOG_HEADER_HEIGHT))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .pl(theme::ui_rem(16.0))
-        .pr(theme::ui_rem(4.0))
-        .border_b_1()
-        .border_color(color(scheme.outline_variant))
-        .child(
-            div()
-                .m3_type(typography::TITLE_SMALL)
-                .text_color(color(scheme.on_surface_variant))
-                .child(format!("FFmpeg output · {}", log_state_label(phase))),
-        )
-        .child(
-            m3::IconButton::new(
-                "export-log-copy",
-                if log.copied {
-                    Symbol::Check
-                } else {
-                    Symbol::ContentCopy
-                },
-                if log.copied {
-                    "Output copied"
-                } else {
-                    "Copy output"
-                },
-            )
-            .enabled(log.line_count > 0)
-            .build(scheme, window, cx)
-            .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
-                if root.copy_export_log(cx) {
-                    cx.notify();
-                }
-            })),
-        );
-
     let body = match log.task_id.as_deref() {
         Some(task_id) if log.line_count > 0 => {
             log_lines(task_id, log, scheme, cx).into_any_element()
         }
         _ => div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .m3_type(typography::BODY_MEDIUM)
-            .text_color(color(scheme.on_surface_variant))
-            .child("Waiting for FFmpeg output…")
+            .p(theme::ui_rem(12.0))
+            .child(m3::caption("Waiting for FFmpeg output…", scheme))
             .into_any_element(),
     };
-
     div()
-        .w_full()
-        .flex_1()
-        .min_h(theme::ui_rem(LOG_MIN_HEIGHT))
         .flex()
         .flex_col()
-        .overflow_hidden()
-        .rounded(theme::ui_rem(shape::CORNER_MEDIUM))
-        .border_1()
-        .border_color(color(scheme.outline_variant))
-        .bg(color(scheme.surface_container_lowest))
-        .text_left()
-        .child(header)
-        .child(body)
+        .gap(theme::ui_rem(6.0))
+        .child(
+            m3::m3_surface(scheme.lane, shape::CORNER_SMALL)
+                .flex()
+                .flex_col()
+                .h(theme::ui_rem(LOG_HEIGHT))
+                .overflow_hidden()
+                .child(body),
+        )
+        .child(
+            div().flex().justify_end().child(
+                m3::Button::new(
+                    "export-log-copy",
+                    if log.copied { "Copied" } else { "Copy output" },
+                    m3::ButtonVariant::Tonal,
+                )
+                .enabled(log.line_count > 0)
+                .build(scheme, window, cx)
+                .on_click(cx.listener(|root, _: &ClickEvent, _window, cx| {
+                    if root.copy_export_log(cx) {
+                        cx.notify();
+                    }
+                })),
+            ),
+        )
 }
 
 fn log_lines(
@@ -305,7 +259,7 @@ fn log_lines(
         });
     }))
     .size_full()
-    .py(theme::ui_rem(4.0))
+    .py(theme::ui_rem(12.0))
     .font_family(typography::MONO_TYPEFACE)
     .text_size(theme::ui_rem(LOG_TEXT_SIZE))
     .line_height(theme::ui_rem(LOG_LINE_HEIGHT));
@@ -343,18 +297,20 @@ fn log_lines(
 }
 
 fn log_line_row(line: LogLine, scheme: &ColorScheme) -> gpui::Div {
+    let error = is_error_line(&line.text);
     div()
         .h(theme::ui_rem(LOG_LINE_HEIGHT))
         .w_full()
-        .pl(theme::ui_rem(16.0))
-        .pr(theme::ui_rem(24.0))
+        .pl(theme::ui_rem(12.0))
+        .pr(theme::ui_rem(20.0))
         .overflow_hidden()
         .whitespace_nowrap()
-        .text_color(color(if is_error_line(&line.text) {
+        .text_color(color(if error {
             scheme.error
         } else {
             scheme.on_surface_variant
         }))
+        .when(error, |row| row.font_weight(gpui::FontWeight::SEMIBOLD))
         .child(line.text)
 }
 
@@ -388,7 +344,7 @@ mod tests {
 
         assert_eq!(view.task_id.as_deref(), Some("project-export"));
         assert_eq!(view.line_count, 3);
-        assert!(!view.shown);
+        assert!(view.shown);
     }
 
     #[test]
@@ -409,6 +365,8 @@ mod tests {
         root.export_ui.log.follow_tail = false;
 
         root.toggle_export_log();
+        assert!(!root.export_ui.show_log);
+        root.toggle_export_log();
 
         assert!(root.export_ui.show_log);
         assert!(root.export_ui.log.follow_tail);
@@ -422,29 +380,6 @@ mod tests {
         root.sync_export_log_scroll();
 
         assert_eq!(root.export_ui.log.scrolled_line_count, 4);
-    }
-
-    #[test]
-    fn log_state_label_names_each_phase() {
-        for (phase, expected) in [
-            (ExportPhase::Running { progress: 0.3 }, "running"),
-            (
-                ExportPhase::Done {
-                    completed: 1,
-                    failed: 0,
-                },
-                "finished",
-            ),
-            (
-                ExportPhase::Done {
-                    completed: 0,
-                    failed: 1,
-                },
-                "failed",
-            ),
-        ] {
-            assert_eq!(log_state_label(phase), expected);
-        }
     }
 
     #[test]

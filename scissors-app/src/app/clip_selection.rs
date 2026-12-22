@@ -348,7 +348,8 @@ impl ScissorsRoot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{EditTarget, ScissorsTextInputKind, apply_audio_volume};
+    use crate::app::{EditTarget, ScissorsTextInputKind};
+    use crate::settings::apply_audio_volume;
 
     #[test]
     fn select_all_keeps_locked_clips_selected_and_edits_only_unlocked_clips() {

@@ -2,9 +2,9 @@ use super::{ColorScheme, M3Text, Styled, color, div, theme};
 use crate::material::{spacing, typography};
 use gpui::{ParentElement, SharedString};
 
-const LIST_ITEM_HEIGHT: f32 = 48.0;
+const LIST_ITEM_HEIGHT: f32 = 26.0;
 
-/// Colors for a read-only detail list: a `primary` subheader, then rows that pair a muted
+/// Colors for a read-only detail list: a subheader, then rows that pair a muted
 /// label with the value it describes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::app) struct ListColors {
@@ -16,7 +16,7 @@ pub(in crate::app) struct ListColors {
 /// The value carries the information, so it gets the stronger `on_surface` role.
 pub(in crate::app) const fn list_colors(scheme: &ColorScheme) -> ListColors {
     ListColors {
-        subheader: scheme.primary,
+        subheader: scheme.on_surface,
         label: scheme.on_surface_variant,
         value: scheme.on_surface,
     }
@@ -28,10 +28,9 @@ pub(in crate::app) fn list_subheader(
     scheme: &ColorScheme,
 ) -> gpui::Div {
     div()
-        .px(theme::ui_rem(spacing::SPACE_2))
-        .pt(theme::ui_rem(spacing::SPACE_4))
-        .pb(theme::ui_rem(spacing::SPACE_2))
-        .m3_type(typography::TITLE_SMALL)
+        .pt(theme::ui_rem(spacing::SPACE_2))
+        .pb(theme::ui_rem(spacing::SPACE_1))
+        .m3_type(typography::LABEL_MEDIUM)
         .text_color(color(list_colors(scheme).subheader))
         .child(text.into())
 }
@@ -63,8 +62,7 @@ impl ListItem {
             .justify_between()
             .gap(theme::ui_rem(spacing::SPACE_4))
             .min_h(theme::ui_rem(LIST_ITEM_HEIGHT))
-            .px(theme::ui_rem(spacing::SPACE_2))
-            .m3_type(typography::BODY_LARGE)
+            .m3_type(typography::BODY_SMALL)
             .child(
                 div()
                     .flex_none()
@@ -95,7 +93,7 @@ mod tests {
         for theme in [ColorTheme::Light, ColorTheme::Dark] {
             let scheme = material::scheme(theme);
             let colors = list_colors(scheme);
-            assert_eq!(colors.subheader, scheme.primary);
+            assert_eq!(colors.subheader, scheme.on_surface);
             assert_eq!(colors.label, scheme.on_surface_variant);
             assert_eq!(colors.value, scheme.on_surface);
         }

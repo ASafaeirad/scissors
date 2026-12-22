@@ -9,11 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **New Look:** Redesigns the whole app with neutral surfaces, larger controls, one accent, and the Inter typeface, in dark and light. The library, preview, and clip settings sit above a full-width timeline, and settings open in a side sheet. The default accent is now black or white; installs that still used the old default blue move to it.
+- **Export Dialog:** Presets, settings, and a live summary share one dialog, followed by progress, result, and failure screens. Choosing a folder there applies to that export only.
+- **Speech Cleanup:** Setup, scanning, and review share one screen with the clips of V1 along the bottom. The transcript marks pauses, filler words, and unsure words by pattern. A stopped scan resumes where it left off, and applied cuts can be undone from a message.
 - **Faster Release Builds:** Release builds use thin LTO, which cuts a clean Linux x86_64 build from about 4m15s to under 2 minutes; the binary grows about 20%. `cargo xtask build --profile release-small` keeps the previous fat-LTO size optimization. GPUI and Scissors no longer compile unused `image` codecs, including the AV1 encoder.
 - Renamed the project to Scissors, including the app, executable, Rust crates, and environment variables. New projects use `.scissors`; existing `.frame` projects and Frame settings remain readable.
 
 ### Added
 
+- **Unlink Audio:** Moves a clip's sound to its own clip on an audio track, and links it back.
+- **Missing Media:** Opening a project whose files were moved, renamed, or deleted lists them. Find each file, or look for all of them in a folder.
+- **Import Preview:** Dragging files over the window shows how many will be added and how many will be skipped.
 - **Preview Control Tooltips:** Adds tooltips to preview tools, zoom, and playback controls on pointer hover and keyboard focus. Escape dismisses the tooltip. Resolves [#176](https://github.com/66HEX/frame/issues/176).
 - **Removed Segments:** The preview timeline can mark segments to drop from the export. The scissors button removes a segment starting at the playhead, or restores the segment under it. Segments can be dragged to a new position, and their edges can be dragged or adjusted from the keyboard. Preview playback skips removed segments, and FFmpeg drops them while re-encoding without leaving gaps.
 - **4:3 Crop Ratio:** Adds a 4:3 preset to the preview crop ratios and shows the crop's output size in pixels above the crop toolbar while editing. Resolves [#167](https://github.com/66HEX/frame/issues/167).

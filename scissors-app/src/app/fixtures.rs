@@ -23,6 +23,20 @@ impl ScissorsRoot {
             Some(VisualFixture::PreviewCrop) => self.apply_preview_crop_fixture(),
             Some(VisualFixture::PreviewReady) => self.apply_preview_ready_fixture(),
             Some(VisualFixture::ProjectTimeline) => self.apply_project_timeline_fixture(),
+            Some(VisualFixture::ProjectImport) => {
+                self.apply_project_timeline_fixture();
+                self.drag_drop_ui.is_open = true;
+                self.drag_drop_ui.contents = Some(crate::file_filters::DroppedFiles {
+                    supported: 6,
+                    skipped: 2,
+                });
+            }
+            Some(VisualFixture::ProjectMissingMedia) => {
+                self.apply_project_timeline_fixture();
+                let path = self.project.library.files()[0].path.clone();
+                self.project.missing.insert(path);
+                self.show_missing_media();
+            }
             Some(VisualFixture::PreviewMultitrack) => {
                 self.apply_preview_ready_fixture();
                 if let Some(file) = self.file_queue.selected_file_mut() {
@@ -44,8 +58,6 @@ impl ScissorsRoot {
             Some(VisualFixture::SettingsAudioFilters) => {
                 self.apply_settings_audio_filters_fixture();
             }
-            Some(VisualFixture::SettingsImages) => self.apply_settings_images_fixture(),
-            Some(VisualFixture::SettingsMetadata) => self.apply_settings_metadata_fixture(),
             Some(VisualFixture::SettingsPresets) => self.apply_settings_presets_fixture(),
             Some(VisualFixture::SettingsVideoFilters) => {
                 self.apply_settings_video_filters_fixture();
@@ -63,8 +75,6 @@ impl ScissorsRoot {
                 VisualFixture::ProjectTimeline
                 | VisualFixture::PreviewCrop
                 | VisualFixture::SettingsVideoFilters
-                | VisualFixture::SettingsImages
-                | VisualFixture::SettingsMetadata
                 | VisualFixture::SettingsPresets,
             ) => 1,
             _ => 0,
@@ -90,6 +100,11 @@ impl ScissorsRoot {
         video.config.selected_audio_tracks = vec![1];
         self.file_queue = FileQueue::new();
         self.project.enabled = true;
+        if let Some(thumbnail) = super::media_assets::video_thumbnail(&video.path) {
+            self.media_assets
+                .thumbnails
+                .insert(video.id.clone(), thumbnail);
+        }
         self.project.library.add_file(video);
         self.source_metadata.mark_ready("library-video", metadata);
         self.add_library_clip("library-video");
@@ -132,15 +147,12 @@ impl ScissorsRoot {
         self.active_view = ActiveView::Workspace;
         self.file_queue = FileQueue::new();
         self.source_metadata = SourceMetadataStore::default();
-        self.settings_ui.active_tab = SettingsTab::VideoFilters;
     }
     pub(super) fn apply_workspace_audio_fixture(&mut self) {
         self.seed_audio_source_fixture();
-        self.settings_ui.active_tab = SettingsTab::AudioFilters;
     }
     pub(super) fn apply_workspace_image_fixture(&mut self) {
         self.seed_image_source_fixture();
-        self.settings_ui.active_tab = SettingsTab::VideoFilters;
     }
     pub(super) fn apply_preview_ready_fixture(&mut self) {
         // Standalone preview fixtures exercise source controls without a project timeline.
@@ -246,7 +258,6 @@ impl ScissorsRoot {
     }
     pub(super) fn apply_settings_video_filters_fixture(&mut self) {
         self.apply_project_timeline_fixture();
-        self.settings_ui.active_tab = SettingsTab::VideoFilters;
         if let Some(file) = self.file_queue.selected_file_mut() {
             file.config.video_filters.color.brightness.enabled = true;
             file.config.video_filters.color.brightness.value = 18;
@@ -267,7 +278,6 @@ impl ScissorsRoot {
     }
     pub(super) fn apply_settings_audio_filters_fixture(&mut self) {
         self.seed_audio_source_fixture();
-        self.settings_ui.active_tab = SettingsTab::AudioFilters;
         if let Some(file) = self.file_queue.selected_file_mut() {
             file.config.audio_volume = 132;
             file.config.audio_normalize = true;
@@ -291,51 +301,10 @@ impl ScissorsRoot {
             file.config.audio_filters.stereo_width.value = 118;
         }
     }
-    pub(super) fn apply_settings_images_fixture(&mut self) {
-        self.seed_image_source_fixture();
-        if let Some(file) = self.file_queue.selected_file_mut() {
-            file.config.container = "png".to_string();
-            file.config.resolution = "custom".to_string();
-            file.config.custom_width = Some("2048".to_string());
-            file.config.custom_height = Some("1080".to_string());
-        }
-        self.settings_ui.active_tab = SettingsTab::Images;
-    }
-    pub(super) fn apply_settings_metadata_fixture(&mut self) {
-        self.apply_preview_ready_fixture();
-        self.settings_ui.active_tab = SettingsTab::Metadata;
-        self.source_metadata.mark_ready(
-            "fixture-preview".to_string(),
-            SourceMetadata {
-                media_kind: Some(SourceKind::Video),
-                duration: Some("90.400000".to_string()),
-                bitrate: Some("12000000".to_string()),
-                video_codec: Some("prores".to_string()),
-                audio_codec: Some("aac".to_string()),
-                resolution: Some("3840x2160".to_string()),
-                frame_rate: Some(24.0),
-                width: Some(3840),
-                height: Some(2160),
-                video_bitrate_kbps: Some(12_000.0),
-                tags: Some(SourceTags {
-                    title: Some("Original Scene 24A".to_string()),
-                    artist: Some("Scissors Camera".to_string()),
-                    album: Some("Dailies".to_string()),
-                    genre: Some("Editorial".to_string()),
-                    date: Some("2026".to_string()),
-                    comment: Some("Camera roll A014".to_string()),
-                }),
-                ..SourceMetadata::default()
-            },
-        );
-        if let Some(file) = self.file_queue.selected_file_mut() {
-            file.config.metadata.title = Some("Render Scene 24A".to_string());
-            file.config.metadata.comment = Some("Color pass".to_string());
-        }
-    }
     pub(super) fn apply_settings_presets_fixture(&mut self) {
         self.apply_preview_ready_fixture();
         self.open_export_dialog();
+        self.export_ui.naming_preset = true;
         self.settings_ui.preset_name_draft = "Client Review MP4".to_string();
         self.presets.push(PresetDefinition::custom(
             "custom-review".to_string(),
@@ -356,6 +325,7 @@ impl ScissorsRoot {
 
     fn seed_audio_source_fixture(&mut self) {
         self.active_view = ActiveView::Workspace;
+        self.project.enabled = false;
         self.file_queue.add_file(FileItem::from_path(
             "fixture-audio",
             "/tmp/source_mix.wav",
@@ -407,6 +377,7 @@ impl ScissorsRoot {
 
     fn seed_image_source_fixture(&mut self) {
         self.active_view = ActiveView::Workspace;
+        self.project.enabled = false;
         self.file_queue.add_file(FileItem::from_path(
             "fixture-image",
             "/tmp/source_frame.png",
