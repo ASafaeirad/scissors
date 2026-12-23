@@ -2,6 +2,9 @@
 
 use std::{sync::Arc, thread};
 
+#[cfg(target_os = "linux")]
+use std::{fs, io::Write as _, path::Path, time::SystemTime};
+
 #[cfg(target_os = "macos")]
 use std::{
     sync::Once,
@@ -31,6 +34,12 @@ use crate::runtime_environment;
 
 const CONVERSION_FINISHED_TITLE: &str = "Queue Finished";
 const SCISSORS_NOTIFICATION_ICON: &str = "scissors";
+#[cfg(target_os = "linux")]
+const SCISSORS_SYMBOLIC_ICON: &str = "scissors-symbolic";
+#[cfg(target_os = "linux")]
+const SCISSORS_SYMBOLIC_SVG: &str = include_str!("../assets/icons/scissors-symbolic.svg");
+#[cfg(target_os = "linux")]
+const SYMBOLIC_ICON_DIR: &str = "symbolic/apps";
 #[cfg(target_os = "linux")]
 const CONVERSION_FINISHED_NOTIFICATION_ID: &str = "conversion-finished";
 
@@ -150,11 +159,28 @@ fn deliver_system_conversion_finished_notification(summary: ConversionNotificati
     } else {
         LinuxRuntime::Host
     };
+    let flatpak_id = std::env::var("FLATPAK_ID").ok();
+    let flatpak_id = flatpak_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let symbolic_icon = match runtime {
+        LinuxRuntime::Flatpak => flatpak_id.and_then(flatpak_symbolic_icon),
+        LinuxRuntime::Host => native_symbolic_icon().map(str::to_owned),
+    };
+    let icon_names = portal_icon_names(flatpak_id, symbolic_icon.as_deref());
 
     match deliver_linux_notification(
         runtime,
-        || show_portal_conversion_finished_notification(summary),
-        || show_direct_conversion_finished_notification(summary),
+        || show_portal_conversion_finished_notification(summary, icon_names),
+        || {
+            show_direct_conversion_finished_notification(
+                summary,
+                symbolic_icon
+                    .as_deref()
+                    .unwrap_or(SCISSORS_NOTIFICATION_ICON),
+            )
+        },
     ) {
         LinuxDeliveryOutcome::Portal => {}
         LinuxDeliveryOutcome::FreedesktopFallback { portal_error } => {
@@ -179,12 +205,56 @@ fn deliver_system_conversion_finished_notification(summary: ConversionNotificati
 }
 
 #[cfg(target_os = "linux")]
+fn native_symbolic_icon() -> Option<&'static str> {
+    let dirs = directories::BaseDirs::new()?;
+    let theme_dir = dirs.data_dir().join("icons/hicolor");
+    match install_native_symbolic_icon(&theme_dir) {
+        Ok(()) => Some(SCISSORS_SYMBOLIC_ICON),
+        Err(error) => {
+            eprintln!("Failed to install symbolic notification icon: {error}");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn install_native_symbolic_icon(theme_dir: &Path) -> std::io::Result<()> {
+    let icon_dir = theme_dir.join(SYMBOLIC_ICON_DIR);
+    let icon_path = icon_dir.join(format!("{SCISSORS_SYMBOLIC_ICON}.svg"));
+    if icon_path.is_file() {
+        return Ok(());
+    }
+
+    fs::create_dir_all(&icon_dir)?;
+    let mut icon = tempfile::NamedTempFile::new_in(&icon_dir)?;
+    icon.write_all(SCISSORS_SYMBOLIC_SVG.as_bytes())?;
+    match icon.persist_noclobber(&icon_path) {
+        Ok(_) => {
+            // Icon theme loaders use the top-level theme directory to detect changes.
+            let _ = fs::File::open(theme_dir).and_then(|dir| dir.set_modified(SystemTime::now()));
+            Ok(())
+        }
+        Err(_) if icon_path.is_file() => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn flatpak_symbolic_icon(app_id: &str) -> Option<String> {
+    let icon_name = format!("{app_id}-symbolic");
+    Path::new("/app/share/icons/hicolor")
+        .join(SYMBOLIC_ICON_DIR)
+        .join(format!("{icon_name}.svg"))
+        .is_file()
+        .then_some(icon_name)
+}
+
+#[cfg(target_os = "linux")]
 fn show_portal_conversion_finished_notification(
     summary: ConversionNotificationSummary,
+    icon_names: Vec<String>,
 ) -> Result<(), PortalError> {
     let body = summary.body();
-    let flatpak_id = std::env::var("FLATPAK_ID").ok();
-    let icon_names = portal_icon_names(flatpak_id.as_deref());
 
     smol::block_on(async move {
         let proxy = NotificationProxy::new().await?;
@@ -247,29 +317,27 @@ fn deliver_linux_notification<PortalFailure, FallbackFailure>(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn portal_icon_names(flatpak_id: Option<&str>) -> Vec<String> {
-    let mut names = flatpak_id
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map(|id| vec![id.to_string()])
-        .unwrap_or_default();
-
-    if !names.iter().any(|name| name == SCISSORS_NOTIFICATION_ICON) {
-        names.push(SCISSORS_NOTIFICATION_ICON.to_string());
-    }
-
+fn portal_icon_names(flatpak_id: Option<&str>, symbolic_icon: Option<&str>) -> Vec<String> {
+    let mut names: Vec<_> = symbolic_icon.into_iter().map(str::to_owned).collect();
+    names.extend(
+        flatpak_id
+            .filter(|id| *id != SCISSORS_NOTIFICATION_ICON)
+            .map(str::to_owned),
+    );
+    names.push(SCISSORS_NOTIFICATION_ICON.to_owned());
     names
 }
 
 #[cfg(not(target_os = "macos"))]
 fn show_direct_conversion_finished_notification(
     summary: ConversionNotificationSummary,
+    icon_name: &str,
 ) -> notify_rust::error::Result<()> {
     Notification::new()
         .appname(SCISSORS_APP_NAME)
         .summary(summary.title())
         .body(&summary.body())
-        .icon(SCISSORS_NOTIFICATION_ICON)
+        .icon(icon_name)
         .timeout(Timeout::Default)
         .show()?;
 
@@ -278,7 +346,9 @@ fn show_direct_conversion_finished_notification(
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn deliver_system_conversion_finished_notification(summary: ConversionNotificationSummary) {
-    if let Err(error) = show_direct_conversion_finished_notification(summary) {
+    if let Err(error) =
+        show_direct_conversion_finished_notification(summary, SCISSORS_NOTIFICATION_ICON)
+    {
         eprintln!("Failed to show conversion notification: {error}");
     }
 }
@@ -489,21 +559,45 @@ mod tests {
     }
 
     #[test]
-    fn portal_icon_names_prefer_flatpak_identity() {
+    fn portal_icon_names_prefer_installed_symbolic_variant() {
         assert_eq!(
-            portal_icon_names(Some("io.github._66HEX.Scissors")),
-            ["io.github._66HEX.Scissors", "scissors"]
+            portal_icon_names(
+                Some("io.github._66HEX.Scissors"),
+                Some("io.github._66HEX.Scissors-symbolic"),
+            ),
+            [
+                "io.github._66HEX.Scissors-symbolic",
+                "io.github._66HEX.Scissors",
+                "scissors"
+            ]
         );
         assert_eq!(
-            portal_icon_names(Some("io.github._66HEX.Scissors.Devel")),
-            ["io.github._66HEX.Scissors.Devel", "scissors"]
+            portal_icon_names(None, Some("scissors-symbolic")),
+            ["scissors-symbolic", "scissors"]
         );
     }
 
     #[test]
-    fn portal_icon_names_fall_back_to_native_icon() {
-        assert_eq!(portal_icon_names(None), ["scissors"]);
-        assert_eq!(portal_icon_names(Some("  ")), ["scissors"]);
-        assert_eq!(portal_icon_names(Some("scissors")), ["scissors"]);
+    fn portal_icon_names_fall_back_to_regular_icons() {
+        assert_eq!(
+            portal_icon_names(Some("io.github._66HEX.Scissors.Devel"), None),
+            ["io.github._66HEX.Scissors.Devel", "scissors"]
+        );
+        assert_eq!(portal_icon_names(None, None), ["scissors"]);
+        assert_eq!(portal_icon_names(Some("scissors"), None), ["scissors"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_symbolic_icon_installs_without_replacing_an_existing_icon() {
+        let theme_dir = tempfile::tempdir().unwrap();
+        let icon = theme_dir.path().join("symbolic/apps/scissors-symbolic.svg");
+
+        install_native_symbolic_icon(theme_dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&icon).unwrap(), SCISSORS_SYMBOLIC_SVG);
+
+        fs::write(&icon, "custom icon").unwrap();
+        install_native_symbolic_icon(theme_dir.path()).unwrap();
+        assert_eq!(fs::read_to_string(&icon).unwrap(), "custom icon");
     }
 }
