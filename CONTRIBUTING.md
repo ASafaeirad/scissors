@@ -126,6 +126,15 @@ To use an existing FFmpeg installation, set `SCISSORS_FFMPEG_PATH` and
 `SCISSORS_FFPROBE_PATH`, or set `SCISSORS_USE_SYSTEM_MEDIA_TOOLS=1` to resolve both tools
 from `PATH`.
 
+### Linux notification icon packaging
+
+Flatpak packages should install
+`scissors-app/assets/icons/scissors-symbolic.svg` at
+`/app/share/icons/hicolor/symbolic/apps/${FLATPAK_ID}-symbolic.svg` so Flatpak
+exports it to the host icon theme. Scissors uses the regular app icon if the
+package lacks the symbolic asset. Native builds install the symbolic icon in
+the user's XDG data directory when sending a notification.
+
 ## Development Workflow
 
 ### Project Structure
