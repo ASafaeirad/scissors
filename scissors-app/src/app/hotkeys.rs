@@ -3,6 +3,10 @@ use super::{ActiveView, Context, FocusHandle, ScissorsRoot, Window};
 pub(super) const PREVIEW_SEEK_FOCUS_ID: &str = "preview-timeline-track";
 
 impl ScissorsRoot {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "The shortcuts of each open surface are checked in order."
+    )]
     pub(super) fn handle_preview_shortcut(
         &mut self,
         event: &gpui::KeyDownEvent,
@@ -12,6 +16,18 @@ impl ScissorsRoot {
     ) {
         // The V1 vocabulary field lives inside the timeline's focus subtree.
         if text_input_has_focus(window) {
+            return;
+        }
+        // The full-screen livestream editor has its own keys and hides the timeline.
+        if self.project.livestream.open {
+            if self.active_view == ActiveView::Workspace
+                && !self.settings_ui.is_present
+                && !self.export_ui.present
+                && self.handle_livestream_key(event, cx)
+            {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
         // The full-screen speech cleanup has its own keys and hides the editor.

@@ -972,6 +972,8 @@ mod tests {
             duration_millis: 10_000,
             muted: false,
             speed: 1.0,
+            fade_in_millis: 0,
+            fade_out_millis: 0,
             hidden: false,
             config: Box::new(config.clone()),
         }];

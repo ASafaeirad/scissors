@@ -23,6 +23,9 @@ impl ScissorsTextInputMetrics {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::app) enum ScissorsTextInputKind {
     PersianFillers,
+    LivestreamTerm,
+    LivestreamSpelling,
+    LivestreamSection,
     AudioBitrate,
     ExportAudioBitrate,
     VideoCustomWidth,
@@ -72,8 +75,11 @@ impl ScissorsTextInputKind {
         )
     }
 
-    pub(in crate::app) const ALL: [Self; 23] = [
+    pub(in crate::app) const ALL: [Self; 26] = [
         Self::PersianFillers,
+        Self::LivestreamTerm,
+        Self::LivestreamSpelling,
+        Self::LivestreamSection,
         Self::AudioBitrate,
         Self::ExportAudioBitrate,
         Self::VideoCustomWidth,
@@ -101,6 +107,9 @@ impl ScissorsTextInputKind {
     pub(in crate::app) const fn accessibility_label(self) -> &'static str {
         match self {
             Self::PersianFillers => "Persian filler words and phrases",
+            Self::LivestreamTerm => "Technical term to add",
+            Self::LivestreamSpelling => "Correct spelling",
+            Self::LivestreamSection => "Section name",
             Self::AudioBitrate | Self::ExportAudioBitrate => "Audio bitrate",
             Self::VideoCustomWidth | Self::ExportVideoCustomWidth => "Video width",
             Self::VideoCustomHeight | Self::ExportVideoCustomHeight => "Video height",
@@ -123,7 +132,15 @@ impl ScissorsTextInputKind {
     /// Builds a list of phrases one word at a time: Enter adds what the field holds as its own
     /// word, Escape drops it.
     pub(in crate::app) const fn is_word_list(self) -> bool {
-        matches!(self, Self::PersianFillers)
+        matches!(self, Self::PersianFillers) || self.is_livestream()
+    }
+
+    /// Belongs to the full-screen livestream editor, where Enter confirms and Escape cancels.
+    pub(in crate::app) const fn is_livestream(self) -> bool {
+        matches!(
+            self,
+            Self::LivestreamTerm | Self::LivestreamSpelling | Self::LivestreamSection
+        )
     }
 
     pub(in crate::app) const fn is_preview_timecode(self) -> bool {
@@ -242,6 +259,9 @@ pub(in crate::app) struct ScissorsTextInputStore {
     metadata_service_name: ScissorsTextInputRuntime,
     metadata_service_provider: ScissorsTextInputRuntime,
     persian_fillers: ScissorsTextInputRuntime,
+    livestream_term: ScissorsTextInputRuntime,
+    livestream_spelling: ScissorsTextInputRuntime,
+    livestream_section: ScissorsTextInputRuntime,
     preset_name: ScissorsTextInputRuntime,
     export_preset_name: ScissorsTextInputRuntime,
 }
@@ -273,6 +293,9 @@ impl ScissorsTextInputStore {
             ScissorsTextInputKind::MetadataServiceName => &self.metadata_service_name,
             ScissorsTextInputKind::MetadataServiceProvider => &self.metadata_service_provider,
             ScissorsTextInputKind::PersianFillers => &self.persian_fillers,
+            ScissorsTextInputKind::LivestreamTerm => &self.livestream_term,
+            ScissorsTextInputKind::LivestreamSpelling => &self.livestream_spelling,
+            ScissorsTextInputKind::LivestreamSection => &self.livestream_section,
             ScissorsTextInputKind::PresetName => &self.preset_name,
             ScissorsTextInputKind::ExportPresetName => &self.export_preset_name,
         }
@@ -304,6 +327,9 @@ impl ScissorsTextInputStore {
             ScissorsTextInputKind::MetadataServiceName => &mut self.metadata_service_name,
             ScissorsTextInputKind::MetadataServiceProvider => &mut self.metadata_service_provider,
             ScissorsTextInputKind::PersianFillers => &mut self.persian_fillers,
+            ScissorsTextInputKind::LivestreamTerm => &mut self.livestream_term,
+            ScissorsTextInputKind::LivestreamSpelling => &mut self.livestream_spelling,
+            ScissorsTextInputKind::LivestreamSection => &mut self.livestream_section,
             ScissorsTextInputKind::PresetName => &mut self.preset_name,
             ScissorsTextInputKind::ExportPresetName => &mut self.export_preset_name,
         }
@@ -333,6 +359,9 @@ pub(in crate::app) struct ScissorsTextInputFocusStore {
     metadata_service_name: Option<FocusHandle>,
     metadata_service_provider: Option<FocusHandle>,
     persian_fillers: Option<FocusHandle>,
+    livestream_term: Option<FocusHandle>,
+    livestream_spelling: Option<FocusHandle>,
+    livestream_section: Option<FocusHandle>,
     preset_name: Option<FocusHandle>,
     export_preset_name: Option<FocusHandle>,
 }
@@ -363,6 +392,9 @@ impl ScissorsTextInputFocusStore {
                 self.metadata_service_provider.as_ref()
             }
             ScissorsTextInputKind::PersianFillers => self.persian_fillers.as_ref(),
+            ScissorsTextInputKind::LivestreamTerm => self.livestream_term.as_ref(),
+            ScissorsTextInputKind::LivestreamSpelling => self.livestream_spelling.as_ref(),
+            ScissorsTextInputKind::LivestreamSection => self.livestream_section.as_ref(),
             ScissorsTextInputKind::PresetName => self.preset_name.as_ref(),
             ScissorsTextInputKind::ExportPresetName => self.export_preset_name.as_ref(),
         }
@@ -394,6 +426,9 @@ impl ScissorsTextInputFocusStore {
             ScissorsTextInputKind::MetadataServiceName => &mut self.metadata_service_name,
             ScissorsTextInputKind::MetadataServiceProvider => &mut self.metadata_service_provider,
             ScissorsTextInputKind::PersianFillers => &mut self.persian_fillers,
+            ScissorsTextInputKind::LivestreamTerm => &mut self.livestream_term,
+            ScissorsTextInputKind::LivestreamSpelling => &mut self.livestream_spelling,
+            ScissorsTextInputKind::LivestreamSection => &mut self.livestream_section,
             ScissorsTextInputKind::PresetName => &mut self.preset_name,
             ScissorsTextInputKind::ExportPresetName => &mut self.export_preset_name,
         }

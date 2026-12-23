@@ -5,6 +5,8 @@ use std::process::Command;
 
 const FRAME_WIDTH: u32 = 128;
 const FRAME_HEIGHT: u32 = 72;
+const THUMBNAIL: (u32, u32) = (FRAME_WIDTH, FRAME_HEIGHT);
+const PICTURE: (u32, u32) = (640, 360);
 const MAX_FRAMES: u32 = 32;
 const MIN_SECONDS_PER_FRAME: f64 = 0.5;
 
@@ -14,6 +16,8 @@ pub(super) struct Filmstrip {
     image: Arc<RenderImage>,
     frames: usize,
     seconds_per_frame: f64,
+    /// Where the first frame's part starts in the source.
+    start: f64,
 }
 
 impl std::fmt::Debug for Filmstrip {
@@ -22,6 +26,7 @@ impl std::fmt::Debug for Filmstrip {
             .field("image", &self.image.id)
             .field("frames", &self.frames)
             .field("seconds_per_frame", &self.seconds_per_frame)
+            .field("start", &self.start)
             .finish()
     }
 }
@@ -34,6 +39,39 @@ pub(super) fn request(
     super::decode_cache::request(path, None, duration, 16, decode, cx)
 }
 
+/// Thumbnails of only part of a source, so a short window shows more than one frame of a long
+/// recording.
+pub(super) fn request_part(
+    path: &str,
+    (start, end): (f64, f64),
+    cx: &mut Context<ScissorsRoot>,
+) -> Option<Arc<Filmstrip>> {
+    super::decode_cache::request_from(path, None, (start, end - start), 16, decode, cx)
+}
+
+/// One frame of a source, large enough for a list row or a small player.
+pub(super) struct Picture(pub(super) Arc<RenderImage>);
+
+pub(super) fn picture(
+    path: &str,
+    time: f64,
+    cx: &mut Context<ScissorsRoot>,
+) -> Option<Arc<Picture>> {
+    const PICTURES: usize = 96;
+    super::decode_cache::request_from(
+        path,
+        None,
+        // Whole seconds, so nearby requests share a frame.
+        (time.max(0.0).floor(), 1.0),
+        PICTURES,
+        |key| {
+            frame(&key.path, key.start(), PICTURE)
+                .map(|frame| Picture(Arc::new(RenderImage::new(smallvec::smallvec![frame]))))
+        },
+        cx,
+    )
+}
+
 fn decode(key: &DecodeKey) -> Option<Filmstrip> {
     let duration = key.duration();
     let count =
@@ -41,12 +79,18 @@ fn decode(key: &DecodeKey) -> Option<Filmstrip> {
     let seconds_per_frame = duration / f64::from(count);
     // Each frame seeks on its own, so long sources cost no more than short ones.
     // The first frame doubles as a check that the source has a decodable video stream.
-    let first = frame(&key.path, 0.5 * seconds_per_frame)?;
+    let start = key.start();
+    let first = frame(
+        &key.path,
+        0.5f64.mul_add(seconds_per_frame, start),
+        THUMBNAIL,
+    )?;
     let mut previous = first.clone();
     let frames: smallvec::SmallVec<[image::Frame; 1]> = std::iter::once(first)
         .chain((1..count).map(|index| {
             // A failed seek, usually past the last frame, repeats the frame before it.
-            if let Some(frame) = frame(&key.path, (f64::from(index) + 0.5) * seconds_per_frame) {
+            let time = (f64::from(index) + 0.5).mul_add(seconds_per_frame, start);
+            if let Some(frame) = frame(&key.path, time, THUMBNAIL) {
                 previous = frame;
             }
             previous.clone()
@@ -56,11 +100,12 @@ fn decode(key: &DecodeKey) -> Option<Filmstrip> {
         frames: frames.len(),
         image: Arc::new(RenderImage::new(frames)),
         seconds_per_frame,
+        start,
     })
 }
 
 /// Decode one frame at `time`, scaled to fill a fixed tile. GPUI uploads BGRA pixels.
-fn frame(path: &str, time: f64) -> Option<image::Frame> {
+fn frame(path: &str, time: f64, (width, height): (u32, u32)) -> Option<image::Frame> {
     let output = Command::new(crate::runtime_binaries::ffmpeg_executable())
         .args([
             "-v",
@@ -78,8 +123,8 @@ fn frame(path: &str, time: f64) -> Option<image::Frame> {
             "1",
             "-vf",
             &format!(
-                "scale={FRAME_WIDTH}:{FRAME_HEIGHT}:force_original_aspect_ratio=increase,\
-                 crop={FRAME_WIDTH}:{FRAME_HEIGHT}"
+                "scale={width}:{height}:force_original_aspect_ratio=increase,\
+                 crop={width}:{height}"
             ),
             "-threads",
             "1",
@@ -94,13 +139,15 @@ fn frame(path: &str, time: f64) -> Option<image::Frame> {
     if !output.status.success() {
         return None;
     }
-    image::RgbaImage::from_raw(FRAME_WIDTH, FRAME_HEIGHT, output.stdout).map(image::Frame::new)
+    image::RgbaImage::from_raw(width, height, output.stdout).map(image::Frame::new)
 }
 
 impl Filmstrip {
     fn frame_at(&self, time: f64) -> usize {
         usize::try_from(crate::numeric::f64_to_u64(
-            (time / self.seconds_per_frame).floor().max(0.0),
+            ((time - self.start) / self.seconds_per_frame)
+                .floor()
+                .max(0.0),
         ))
         .unwrap_or(usize::MAX)
         .min(self.frames.saturating_sub(1))
@@ -219,7 +266,8 @@ pub(super) fn corner_mask(tint: Rgba, radius: f32, bottom: bool) -> impl gpui::I
                 window.paint_quad(gpui::quad(
                     ring,
                     radius * 2.0,
-                    gpui::transparent_black(),
+                    // The same color, as the edge of the ring blends into its inside.
+                    gpui::Rgba { a: 0.0, ..tint },
                     gpui::Edges::all(radius),
                     tint,
                     gpui::BorderStyle::Solid,
@@ -246,6 +294,7 @@ mod tests {
             ])),
             frames: 3,
             seconds_per_frame: 2.0,
+            start: 0.0,
         };
         assert_eq!(filmstrip.frame_at(-1.0), 0);
         assert_eq!(filmstrip.frame_at(1.9), 0);
@@ -278,6 +327,7 @@ mod tests {
         let key = |path: &std::path::Path| DecodeKey {
             path: path.to_string_lossy().into_owned(),
             stream: None,
+            start_millis: 0,
             duration_millis: 2000,
         };
         let filmstrip = decode(&key(&video)).expect("decode filmstrip");

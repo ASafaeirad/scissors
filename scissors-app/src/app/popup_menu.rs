@@ -12,6 +12,7 @@ pub(super) enum MenuTarget {
     /// Opened with the secondary button on the track's header.
     Track(usize),
     PreviewZoom,
+    Assistant,
 }
 
 #[derive(Clone)]
@@ -21,6 +22,13 @@ pub(super) struct OpenMenu {
     focuses: Vec<FocusHandle>,
     /// What had the keyboard before the menu opened.
     previous_focus: Option<FocusHandle>,
+}
+
+impl OpenMenu {
+    /// The handle of an item, for menus that draw their own.
+    pub(super) fn focus(&self, item: usize) -> Option<&FocusHandle> {
+        self.focuses.get(item)
+    }
 }
 
 #[derive(Default)]
@@ -90,7 +98,12 @@ impl ScissorsRoot {
             .is_some_and(|menu| menu.target == target)
     }
 
-    fn close_menu(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_menu(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(menu) = self.popup_menu.open.take() {
             if restore_focus && let Some(focus) = menu.previous_focus {
                 focus.focus(window, cx);
@@ -130,7 +143,18 @@ pub(super) fn popup_menu(
             cx.notify();
         }))
         .build(scheme, window, cx)
-        .min_w(theme::ui_rem(min_width))
+        .min_w(theme::ui_rem(min_width));
+    Some(popup(target, menu, placement, cx))
+}
+
+/// Places an open menu's content and closes it by a press elsewhere, Escape or Tab.
+pub(super) fn popup(
+    target: MenuTarget,
+    menu: gpui::Stateful<gpui::Div>,
+    placement: MenuPlacement,
+    cx: &Context<ScissorsRoot>,
+) -> gpui::Div {
+    let menu = menu
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .on_mouse_down_out(
@@ -157,10 +181,8 @@ pub(super) fn popup_menu(
             gpui::Anchor::BottomRight,
         ),
     };
-    Some(
-        anchor.child(
-            gpui::deferred(gpui::anchored().anchor(corner).snap_to_window().child(menu))
-                .with_priority(20),
-        ),
+    anchor.child(
+        gpui::deferred(gpui::anchored().anchor(corner).snap_to_window().child(menu))
+            .with_priority(20),
     )
 }

@@ -612,6 +612,7 @@ impl Render for MediaDragPreview {
 pub(super) struct ProjectTimelineState {
     pub(super) scheme: material::ColorScheme,
     pub(super) cleanup: cleanup::View,
+    pub(super) assistant: livestream::Assistant,
     /// Every placed clip with its rendered source, in clip order.
     pub(super) clips: Vec<(ClipPlacement, TimelineSource)>,
     pub(super) tracks: Tracks,
@@ -1044,30 +1045,19 @@ fn toolbar(
                 .children(cleanup::suggestions_toggle(state, window, cx)),
         )
         .child(div().flex_1())
-        .child(
-            m3::Button::new(
-                "timeline-cleanup",
-                state.cleanup.scanning().map_or_else(
-                    || "AI Assistant".to_string(),
-                    |fraction| format!("Scanning {:.0}%", fraction * 100.0),
-                ),
-                m3::ButtonVariant::Tonal,
-            )
-            .icon(Symbol::Sparkle)
-            .enabled(
-                state.enabled
-                    && state
-                        .clips
-                        .iter()
-                        .any(|(clip, _)| clip.track == state.tracks.primary()),
-            )
-            .build(scheme, window, cx)
-            .debug_selector(|| "timeline-cleanup".to_string())
-            .on_click(cx.listener(|root, _, _, cx| {
-                root.open_cleanup(cx);
-                cx.notify();
-            })),
-        )
+        .child(livestream::assistant_button(
+            &state.assistant,
+            state.cleanup.scanning(),
+            state.enabled
+                && state
+                    .clips
+                    .iter()
+                    .any(|(clip, _)| clip.track == state.tracks.primary()),
+            state.menu.as_ref(),
+            scheme,
+            window,
+            cx,
+        ))
         .child(zoom_slider(state, cx))
 }
 
@@ -2703,6 +2693,8 @@ mod tests {
             cx.run_until_parked();
         };
         click(cx, "timeline-cleanup");
+        root.read_with(cx, |root, _| assert!(!root.project.cleanup.open));
+        click(cx, "timeline-assistant-cleanup");
         root.read_with(cx, |root, _| {
             assert!(root.project.cleanup.open);
             assert!(root.project.cleanup_gpu);

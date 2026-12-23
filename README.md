@@ -75,6 +75,22 @@ discard the review and save. Changes to V1 can require a new scan.
 the clip edges to refine a cut or bring back part of a word. The original media
 stays intact, and you can undo the entire cleanup in one step.
 
+## Edit a livestream
+
+Choose **AI Assistant**, then **Edit a livestream** on the timeline to shorten a long recording
+section by section. Speech is transcribed like in speech cleanup. A language model in
+[Ollama](https://ollama.com) then reads the transcript, on your computer as well. Scissors picks
+both models for your hardware and shows them under **Details**. To install the language model
+yourself, run the one that is named there:
+
+```bash
+ollama pull gemma4:12b-it-qat   # 7 GB or more of graphics memory, or 24 GB of memory
+ollama pull gemma4:e4b-it-qat   # smaller computers
+```
+
+Set `SCISSORS_LANGUAGE_MODEL` to use another model, and `OLLAMA_HOST` if Ollama does not listen on
+its usual address. Scissors only connects to Ollama on this computer.
+
 ## License
 
 GPLv3. See [LICENSE](LICENSE). FFmpeg is licensed under

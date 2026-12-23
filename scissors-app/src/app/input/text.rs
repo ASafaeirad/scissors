@@ -35,6 +35,9 @@ pub(super) fn sanitize_replacement_text(kind: ScissorsTextInputKind, value: &str
         | ScissorsTextInputKind::MetadataServiceName
         | ScissorsTextInputKind::MetadataServiceProvider
         | ScissorsTextInputKind::ExportPresetName
+        | ScissorsTextInputKind::LivestreamTerm
+        | ScissorsTextInputKind::LivestreamSpelling
+        | ScissorsTextInputKind::LivestreamSection
         | ScissorsTextInputKind::PresetName => {
             value.chars().filter(|ch| !ch.is_control()).collect()
         }

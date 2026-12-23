@@ -21,7 +21,7 @@ pub(in crate::app) struct MainClip<Id = String> {
 
 impl<Id> MainClip<Id> {
     /// Project files refer to clip positions. The editor assigns fresh ids on every load.
-    pub(super) fn with_id<T>(&self, id: T) -> MainClip<T> {
+    pub(in crate::app) fn with_id<T>(&self, id: T) -> MainClip<T> {
         MainClip {
             id,
             path: self.path.clone(),
@@ -129,15 +129,18 @@ pub(in crate::app) fn gap_start(track: &[MainClip], index: usize) -> u64 {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub(super) struct Word {
+pub(in crate::app) struct Word {
     pub start: f64,
     pub end: f64,
     pub text: String,
+    /// How sure the recognizer was, `0.0..=1.0`. Absent in transcripts from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probability: Option<f32>,
 }
 
 /// Treat Arabic keyboard forms, diacritics and spacing variants as equivalent.
 /// Retain word boundaries at both ends of a match.
-fn normalize(text: &str) -> String {
+pub(in crate::app) fn normalize(text: &str) -> String {
     let value: String = text
         .chars()
         .filter_map(|c| match c {
@@ -391,7 +394,7 @@ pub(super) fn suggestions(
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub(super) struct Audio {
+pub(in crate::app) struct Audio {
     pub pauses: Vec<(f64, f64)>,
     pub words: Vec<Word>,
 }

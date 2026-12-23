@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Edit Livestream:** **AI Assistant** on the timeline can turn hours of recording into a video. A scan on your computer writes down Persian speech with its English terms, splits it into sections, and suggests what could go: waiting, repeats, silence, and chat off the topic. You check unclear words, decide about each suggestion with its reason and a preview of the cut, and see how long the draft is. Applying it is one undoable edit, with an optional output speed and short fades between sections. Scans and decisions are saved with the project, so you can continue later. Reading the transcript needs [Ollama](https://ollama.com); models are only downloaded when you ask for it.
 - **Unlink Audio:** Moves a clip's sound to its own clip on an audio track, and links it back.
 - **Missing Media:** Opening a project whose files were moved, renamed, or deleted lists them. Find each file, or look for all of them in a folder.
 - **Import Preview:** Dragging files over the window shows how many will be added and how many will be skipped.

@@ -19,6 +19,18 @@ impl Render for ScissorsRoot {
         if !self.settings_ui.appearance_observer_registered {
             cx.observe_window_appearance(window, |_, _, cx| cx.notify())
                 .detach();
+            // A decision often removes the control that made it. The next key must still arrive.
+            cx.on_focus_lost(window, |root, window, cx| {
+                if root.project.livestream.open {
+                    root.ensure_focus(
+                        ScissorsFocusKey::Control(APP_ROOT_FOCUS_ID.to_string()),
+                        false,
+                        cx,
+                    )
+                    .focus(window, cx);
+                }
+            })
+            .detach();
             self.settings_ui.appearance_observer_registered = true;
         }
         if self.appearance.follow_system_theme {
@@ -227,7 +239,12 @@ impl Render for ScissorsRoot {
             window,
             cx,
         ));
-        let content = if self.project.enabled && self.project.cleanup.open {
+        let content = if self.project.enabled && self.project.livestream.open {
+            div()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_livestream(window, cx))
+        } else if self.project.enabled && self.project.cleanup.open {
             div()
                 .flex_1()
                 .min_h_0()
@@ -376,7 +393,10 @@ impl Render for ScissorsRoot {
             root = root.child(self.render_discard_project_dialog(window, cx));
         }
 
-        root = root.children(self.applied_cuts_toast(&scheme, cx).map(|toast| {
+        let toast = self
+            .applied_cuts_toast(&scheme, cx)
+            .or_else(|| self.applied_draft_toast(&scheme, cx));
+        root = root.children(toast.map(|toast| {
             div()
                 .absolute()
                 .left_0()

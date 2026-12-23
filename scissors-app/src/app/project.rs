@@ -16,6 +16,7 @@ pub(super) struct Project {
     pub(super) clip_settings: super::clip_selection::ClipSettingsQueue,
     pub(super) cleanup: super::cleanup::Cleanup,
     pub(super) cleanup_gpu: bool,
+    pub(super) livestream: super::livestream::Livestream,
     pub(super) history: super::project_history::TimelineHistory,
     pub(super) output: ConversionConfig,
     pub(super) output_name: String,
@@ -46,6 +47,8 @@ pub(super) struct ClipPlacement {
     /// Set while a video clip's sound is a separate clip.
     pub(super) unlinked: Option<super::timeline_edit::UnlinkedAudio>,
     pub(super) speed: f64,
+    /// Milliseconds of fade from black at the start and to black at the end.
+    pub(super) fades: (u64, u64),
 }
 
 /// A complete clip as captured for undo or reconstructed from a project file.
@@ -228,6 +231,7 @@ impl ScissorsRoot {
             timeline: super::project_timeline::ProjectTimelineState {
                 scheme: super::m3::scheme(self.appearance.color_theme, cx),
                 cleanup: self.cleanup_view(&clips),
+                assistant: self.assistant(),
                 clips,
                 tracks: self.project.tracks.clone(),
                 files: self.file_queue.files().to_vec(),

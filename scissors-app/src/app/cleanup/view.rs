@@ -377,7 +377,7 @@ fn pattern(kind: Kind, ink: gpui::Rgba, ground: gpui::Rgba) -> gpui::AnyElement 
 }
 
 /// Paints a grid of small dots over the visible part of `bounds`.
-pub(super) fn dots(bounds: Bounds<Pixels>, ink: gpui::Rgba, window: &mut Window) {
+pub(in crate::app) fn dots(bounds: Bounds<Pixels>, ink: gpui::Rgba, window: &mut Window) {
     let scale = window.rem_size().as_f32() / crate::appearance::BASE_REM_PX;
     let (step, dot) = (6.0 * scale, 2.4 * scale);
     let visible = bounds.intersect(&window.content_mask().bounds);

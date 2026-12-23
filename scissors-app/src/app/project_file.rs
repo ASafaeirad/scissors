@@ -5,6 +5,7 @@
 //! Metadata and thumbnails are probed again on open, so a moved or deleted source shows up as
 //! an error clip.
 use super::cleanup::{Cleanup, SavedCleanup};
+use super::livestream::{Livestream, SavedLivestream};
 use super::project::{ClipPlacement, ClipState, Project};
 use super::project_tracks::{Track, TrackKind, Tracks};
 use super::workspace::LIBRARY_TOOL;
@@ -43,6 +44,8 @@ pub(super) struct ProjectFile {
     timeline_controls: SavedTimelineControls,
     #[serde(skip_serializing_if = "Option::is_none")]
     cleanup: Option<SavedCleanup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    livestream: Option<SavedLivestream>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -104,8 +107,20 @@ struct SavedClip {
     #[serde(skip_serializing_if = "Option::is_none")]
     unlinked: Option<SavedUnlinkedAudio>,
     speed: f64,
+    #[serde(skip_serializing_if = "is_zero")]
+    fade_in_millis: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    fade_out_millis: u64,
     output_name: String,
     config: ConversionConfig,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "Serde passes skipped fields by reference."
+)]
+const fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -168,6 +183,7 @@ pub(super) struct RestoredProject {
     pub(super) output_name: String,
     pub(super) selected: Option<String>,
     cleanup: Cleanup,
+    livestream: Livestream,
 }
 
 impl ProjectFile {
@@ -199,6 +215,8 @@ impl ProjectFile {
                     added_track: link.added_track,
                 }),
                 speed: clip.speed,
+                fade_in_millis: clip.fades.0,
+                fade_out_millis: clip.fades.1,
                 output_name: file.output_name.clone(),
                 config: file.config.clone(),
             })
@@ -238,6 +256,12 @@ impl ProjectFile {
             playhead_millis: 0,
             timeline_controls: SavedTimelineControls::default(),
             cleanup: project.cleanup.saved_cleanup(
+                project
+                    .clips
+                    .with_instances(instances)
+                    .map(|(clip, _)| clip),
+            ),
+            livestream: project.livestream.saved(
                 project
                     .clips
                     .with_instances(instances)
@@ -304,6 +328,7 @@ impl ProjectFile {
                 muted: clip.muted,
                 unlinked: None,
                 speed: clip.speed,
+                fades: (clip.fade_in_millis, clip.fade_out_millis),
             };
             clips.push(ClipState {
                 placement,
@@ -335,6 +360,10 @@ impl ProjectFile {
             cleanup: self
                 .cleanup
                 .and_then(|cleanup| cleanup.restore(&clips))
+                .unwrap_or_default(),
+            livestream: self
+                .livestream
+                .and_then(|livestream| livestream.restore(&clips))
                 .unwrap_or_default(),
             library,
             clips,
@@ -379,7 +408,7 @@ impl ProjectFile {
     pub(super) fn write(&self, path: &Path) -> Result<(), ProjectFileError> {
         self.validate()?;
         // Avoid spending most of the file size budget on whitespace around word timestamps.
-        let json = if self.cleanup.is_some() {
+        let json = if self.cleanup.is_some() || self.livestream.is_some() {
             serde_json::to_vec(self)?
         } else {
             serde_json::to_vec_pretty(self)?
@@ -1139,6 +1168,7 @@ impl ScissorsRoot {
         self.project.tracks = restored.tracks;
         self.project.history.clear();
         self.project.cleanup = restored.cleanup;
+        self.project.livestream = restored.livestream;
         self.project.output = restored.output;
         self.project.output_name = restored.output_name;
         self.project.enabled = true;

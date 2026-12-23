@@ -345,6 +345,8 @@ fn project_play_and_resume_reuse_the_prepared_streams() {
         offset_millis: 0,
         duration_millis: 2_000,
         muted: false,
+        fade_in_millis: 0,
+        fade_out_millis: 0,
         hidden: false,
         speed: 1.0,
         config: Box::new(clip),

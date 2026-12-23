@@ -1,0 +1,962 @@
+//! The scan, one step after another off the UI thread: speech, wording, unclear words, sections,
+//! cuts. It publishes after every finished part, so a pause or a crash loses little, and the
+//! editor can open a section while later ones are still being read.
+use super::super::cleanup::{
+    model::{MainClip, Word, normalize},
+    scan as speech,
+};
+use super::{
+    analysis::{self, Doubt, Point, Proposal, Question, Topic},
+    layout::Layout,
+    machine::Machine,
+    model::{Cut, Edit, Fix, Id, Kind, Need, Section, covered},
+    ollama::{self, Failure},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{Arc, Mutex, Weak, mpsc},
+    time::{Duration, Instant},
+};
+
+pub(super) const STEPS: [&str; 5] = [
+    "Write down the speech",
+    "Refine the wording",
+    "Check unclear sound again",
+    "Find sections",
+    "Check suggested cuts",
+];
+
+/// How much of the whole scan each step usually takes.
+const WEIGHTS: [f32; 5] = [0.46, 0.14, 0.12, 0.10, 0.18];
+
+/// What the scan remembers between runs, besides what it found.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct Notes {
+    /// Speech recognized so far. Dropped once the transcript is complete.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub speech: Vec<Arc<speech::ClipScan>>,
+    pub transcribed: bool,
+    /// Transcript lines whose wording was read.
+    pub refined: usize,
+    pub doubts: Vec<Doubt>,
+    pub rechecked: bool,
+    /// Transcript lines read for topics.
+    pub outlined: usize,
+    pub topics: Vec<Topic>,
+    pub points: Vec<Point>,
+}
+
+impl Notes {
+    /// The notes for footage without `removed`.
+    pub(super) fn without(&self, removed: &[(f64, f64)]) -> Self {
+        let map = |time: f64| time - covered(removed, 0.0, time);
+        Self {
+            points: self
+                .points
+                .iter()
+                .filter(|point| covered(removed, point.start, point.end) < 0.05)
+                .map(|point| Point {
+                    start: map(point.start),
+                    end: map(point.end),
+                    text: point.text.clone(),
+                })
+                .collect(),
+            ..self.clone()
+        }
+    }
+}
+
+/// A scan with everything it needs to run or resume.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Job {
+    pub layout: Arc<Layout>,
+    /// Technical terms and how to spell them.
+    pub vocabulary: Vec<String>,
+    pub notes: Notes,
+    pub edit: Edit,
+}
+
+impl Job {
+    pub(super) fn new(layout: Layout, vocabulary: Vec<String>) -> Self {
+        let duration = layout.duration;
+        Self {
+            layout: Arc::new(layout),
+            vocabulary,
+            notes: Notes::default(),
+            edit: Edit {
+                pending: vec![(0.0, duration)],
+                duration,
+                ..Edit::default()
+            },
+        }
+    }
+
+    pub(super) const fn finished(&self) -> bool {
+        self.edit.pending.is_empty()
+    }
+
+    /// The step a run starts with, and how much of it is done.
+    pub(super) fn position(&self) -> (usize, f32) {
+        let lines = self.edit.lines.len().max(1);
+        let part = |count: usize| {
+            crate::numeric::usize_to_f32(count) / crate::numeric::usize_to_f32(lines)
+        };
+        if self.finished() {
+            (STEPS.len(), 0.0)
+        } else if !self.notes.transcribed {
+            (0, self.heard())
+        } else if self.notes.refined < self.edit.lines.len() {
+            (1, part(self.notes.refined))
+        } else if !self.notes.rechecked {
+            (2, 0.0)
+        } else if self.edit.sections.is_empty() {
+            (3, part(self.notes.outlined))
+        } else {
+            let left = covered(&self.edit.pending, 0.0, self.edit.duration);
+            let done = 1.0 - left / self.edit.duration.max(1.0);
+            (4, crate::numeric::f64_to_f32(done))
+        }
+    }
+
+    /// The fraction of speech recognized so far, from the audio positions.
+    fn heard(&self) -> f32 {
+        const RATE: f64 = 16_000.0;
+        let length = |clip: &MainClip| clip.ranges.iter().map(|(a, b)| b - a).sum::<f64>();
+        let whole: f64 = self.layout.clips.iter().map(length).sum();
+        let done: f64 = self
+            .notes
+            .speech
+            .iter()
+            .zip(&self.layout.clips)
+            .map(|(scan, clip)| {
+                let length = length(clip);
+                if scan.complete {
+                    length
+                } else {
+                    (crate::numeric::u64_to_f64(scan.samples) / RATE).min(length)
+                }
+            })
+            .sum();
+        crate::numeric::f64_to_f32(done / whole.max(1.0))
+    }
+}
+
+/// The completed fraction of a whole scan.
+pub(super) fn overall((step, fraction): (usize, f32)) -> f32 {
+    let done: f32 = WEIGHTS[..step.min(WEIGHTS.len())].iter().sum();
+    WEIGHTS
+        .get(step)
+        .copied()
+        .unwrap_or(0.0)
+        .mul_add(fraction.clamp(0.0, 1.0), done)
+        .clamp(0.0, 1.0)
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Status {
+    pub step: usize,
+    pub fraction: f32,
+    started: Instant,
+    /// What was already done when this run started.
+    before: f32,
+    /// The latest finished parts, until the editor takes them.
+    pub found: Option<Arc<Job>>,
+}
+
+impl Status {
+    pub(super) fn new(job: &Job) -> Self {
+        let position = job.position();
+        Self {
+            step: position.0,
+            fraction: position.1,
+            started: Instant::now(),
+            before: overall(position),
+            found: None,
+        }
+    }
+
+    pub(super) fn overall(&self) -> f32 {
+        overall((self.step, self.fraction))
+    }
+
+    /// Seconds left, once enough has happened to estimate.
+    pub(super) fn remaining(&self) -> Option<f64> {
+        let done = f64::from(self.overall());
+        let gained = done - f64::from(self.before);
+        let elapsed = self.started.elapsed().as_secs_f64();
+        (gained >= 0.02 && elapsed >= 5.0).then(|| elapsed * (1.0 - done) / gained)
+    }
+
+    #[cfg(test)]
+    fn at(before: f32, step: usize, fraction: f32, elapsed: Duration) -> Self {
+        Self {
+            step,
+            fraction,
+            started: Instant::now().checked_sub(elapsed).unwrap(),
+            before,
+            found: None,
+        }
+    }
+
+    /// Makes a fixture look like it has been running for a while.
+    pub(super) fn backdate(&mut self, elapsed: Duration, gained: f32) {
+        self.started = Instant::now()
+            .checked_sub(elapsed)
+            .unwrap_or_else(Instant::now);
+        self.before = (self.overall() - gained).max(0.0);
+    }
+}
+
+pub(super) type Progress = Mutex<Status>;
+
+/// Why a scan ended early.
+#[derive(Debug)]
+pub(super) enum Stop {
+    Interrupted,
+    Failed(String),
+}
+
+impl From<Failure> for Stop {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Interrupted => Self::Interrupted,
+            Failure::Offline => {
+                Self::Failed("Ollama stopped answering. Start it, then resume the scan.".into())
+            }
+            Failure::Failed(text) if text.contains("not found") => Self::Failed(
+                "The language model is missing. Download it in Ollama, then resume the scan."
+                    .into(),
+            ),
+            Failure::Failed(text) => Self::Failed(format!("The language model stopped. {text}")),
+        }
+    }
+}
+
+/// Where the scan's questions go. Tests answer them without a model.
+trait Reader {
+    fn ask(&mut self, question: &Question) -> Result<String, Stop>;
+}
+
+struct Local<'a> {
+    model: String,
+    active: &'a Weak<Progress>,
+}
+
+impl Reader for Local<'_> {
+    fn ask(&mut self, question: &Question) -> Result<String, Stop> {
+        Ok(ollama::ask(
+            &self.model,
+            question.system,
+            &question.prompt,
+            &question.schema,
+            self.active,
+        )?)
+    }
+}
+
+struct Run<'a> {
+    job: Job,
+    active: &'a Weak<Progress>,
+}
+
+/// Runs whatever the job still lacks. Dropping the progress pauses it.
+pub(super) fn run(job: Job, machine: &Machine, active: &Weak<Progress>) -> Result<(), Stop> {
+    let model = machine.language_model();
+    let mut run = Run { job, active };
+    if !run.job.notes.transcribed {
+        // Speech needs the graphics memory that a loaded language model holds.
+        ollama::unload(&model);
+        run.transcribe(machine)?;
+    }
+    let mut reader = Local {
+        model: model.clone(),
+        active,
+    };
+    let result = run.read(&mut reader, |run| {
+        ollama::unload(&model);
+        run.hear_again(machine)
+    });
+    if !matches!(result, Err(Stop::Interrupted)) {
+        ollama::unload(&model);
+    }
+    result
+}
+
+/// Terms longer than this list would push the transcript out of the recognizer's prompt.
+const SPOKEN_TERMS: usize = 40;
+
+impl Run<'_> {
+    fn status(&self, step: usize, fraction: f32) -> Result<(), Stop> {
+        let progress = self.active.upgrade().ok_or(Stop::Interrupted)?;
+        let mut status = progress.lock().unwrap();
+        status.step = step;
+        status.fraction = fraction;
+        drop(status);
+        Ok(())
+    }
+
+    /// Hands finished parts to the editor.
+    fn publish(&self) -> Result<(), Stop> {
+        let progress = self.active.upgrade().ok_or(Stop::Interrupted)?;
+        let position = self.job.position();
+        let mut status = progress.lock().unwrap();
+        status.step = position.0;
+        status.fraction = position.1;
+        status.found = Some(Arc::new(self.job.clone()));
+        drop(status);
+        Ok(())
+    }
+
+    fn prompt(&self) -> String {
+        let first = self.job.vocabulary.len().min(SPOKEN_TERMS);
+        self.job.vocabulary[..first].join("، ")
+    }
+
+    /// Recognizes speech, passing progress on and stopping when this scan does.
+    fn recognize(
+        &self,
+        checkpoint: &mut speech::Checkpoint,
+        gpu: bool,
+        mut report: impl FnMut(f32, Option<&speech::Checkpoint>) + Send,
+    ) -> Result<speech::Report, Stop> {
+        let token = Arc::new(speech::Progress::new(speech::Status::new(true)));
+        let inner = Arc::downgrade(&token);
+        let (done, waiting) = mpsc::channel::<()>();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Owns the token, so leaving this loop also cancels the recognizer.
+                while self.active.strong_count() > 0
+                    && matches!(
+                        waiting.recv_timeout(Duration::from_millis(250)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    )
+                {
+                    let status = token.lock().unwrap().clone();
+                    report(status.overall(), status.checkpoint.as_deref());
+                }
+            });
+            let result = speech::scan(checkpoint, gpu, &inner);
+            drop(done);
+            result
+        });
+        if self.active.strong_count() == 0 {
+            return Err(Stop::Interrupted);
+        }
+        let report = result
+            .map_err(|_| Stop::Failed("Could not create temporary files for this scan.".into()))?;
+        if report.transcribed {
+            return Ok(report);
+        }
+        Err(Stop::Failed(
+            match report.notice {
+                Some(notice) if notice.starts_with("GPU") => {
+                    "Speech recognition stopped. Close other apps that use the graphics card, then resume the scan."
+                }
+                Some(notice) if notice.starts_with("Persian scan unavailable") => {
+                    "Speech recognition needs uv. Install it, or set SCISSORS_WHISPER_PYTHON, then resume the scan."
+                }
+                Some(notice) if notice.starts_with("No unmuted") => {
+                    "These recordings have no sound to write down. Check that they are not muted."
+                }
+                Some(notice) if notice.starts_with("FFmpeg") => {
+                    "The sound of a recording could not be read. Check that its file is still there."
+                }
+                _ => "Speech recognition stopped before the end. Resume the scan to try again.",
+            }
+            .into(),
+        ))
+    }
+
+    fn transcribe(&mut self, machine: &Machine) -> Result<(), Stop> {
+        self.status(0, self.job.heard())?;
+        let clips = &self.job.layout.clips;
+        let mut checkpoint = speech::Checkpoint::new(clips.clone(), self.prompt(), true);
+        if self.job.notes.speech.len() == clips.len() {
+            checkpoint.clips.clone_from(&self.job.notes.speech);
+        }
+        let mut latest = self.job.clone();
+        let mut heard = usize::MAX;
+        let active = self.active;
+        let report =
+            self.recognize(&mut checkpoint, machine.uses_graphics(), |_, checkpoint| {
+                let Some(checkpoint) = checkpoint else {
+                    return;
+                };
+                // Chunks only ever add words, so their count tells whether there is news.
+                let count = checkpoint
+                    .clips
+                    .iter()
+                    .map(|clip| clip.audio.words.len() + usize::from(clip.complete))
+                    .sum();
+                if count != heard
+                    && let Some(progress) = active.upgrade()
+                {
+                    heard = count;
+                    latest.notes.speech.clone_from(&checkpoint.clips);
+                    let mut status = progress.lock().unwrap();
+                    status.fraction = latest.heard();
+                    status.found = Some(Arc::new(latest.clone()));
+                }
+            })?;
+        let words = words(&self.job.layout, &report);
+        if words.is_empty() {
+            return Err(Stop::Failed(
+                "No speech was found in these recordings. Check that they have the right sound."
+                    .into(),
+            ));
+        }
+        self.job.edit.words = Arc::new(words);
+        self.job.edit.rebuild_lines();
+        self.job.notes.speech = Vec::new();
+        self.job.notes.transcribed = true;
+        self.publish()
+    }
+
+    /// Everything the language model does. `listen` recognizes the unclear parts once more.
+    fn read(
+        &mut self,
+        reader: &mut impl Reader,
+        listen: impl FnOnce(&mut Self) -> Result<(), Stop>,
+    ) -> Result<(), Stop> {
+        self.refine(reader)?;
+        if !self.job.notes.rechecked {
+            self.status(2, 0.0)?;
+            if !self.job.edit.terms.is_empty() {
+                listen(self)?;
+            }
+            self.job.notes.rechecked = true;
+            self.job.edit.rebuild_lines();
+            self.publish()?;
+        }
+        self.outline(reader)?;
+        while let Some(&(start, end)) = self.job.edit.pending.first() {
+            self.look_for_cuts(reader, start, end)?;
+            self.publish()?;
+        }
+        Ok(())
+    }
+
+    fn refine(&mut self, reader: &mut impl Reader) -> Result<(), Stop> {
+        let count = self.job.edit.lines.len();
+        if self.job.notes.refined >= count {
+            return Ok(());
+        }
+        for range in analysis::chunks(&self.job.edit.lines, self.job.notes.refined..count) {
+            let job = &mut self.job;
+            let question = analysis::ask_wording(&job.edit.lines, range.clone(), &job.vocabulary);
+            let answer = reader.ask(&question)?;
+            job.notes.doubts.extend(analysis::read_wording(
+                &answer,
+                &job.edit.words,
+                &job.edit.lines,
+                range.clone(),
+                &job.vocabulary,
+            ));
+            job.notes.refined = range.end;
+            if range.end == count {
+                let doubts = std::mem::take(&mut job.notes.doubts);
+                let (fixes, terms) =
+                    analysis::sort_doubts(doubts, &job.edit.words, &job.vocabulary);
+                job.edit.fixes = Arc::new(fixes);
+                job.edit.terms = terms;
+                job.edit.rebuild_lines();
+            }
+            self.publish()?;
+        }
+        Ok(())
+    }
+
+    /// Listens to unclear words alone, with sound around them. A word that is heard as the
+    /// suggested term the second time needs no question.
+    fn hear_again(&mut self, machine: &Machine) -> Result<(), Stop> {
+        const AROUND: f64 = 4.0;
+        const MOST: usize = 40;
+        let edit = &self.job.edit;
+        let layout = &self.job.layout;
+        let (terms, clips): (Vec<Id>, Vec<MainClip>) = edit
+            .terms
+            .iter()
+            .filter(|term| term.answer.is_none())
+            .take(MOST)
+            .filter_map(|term| {
+                let (from, to) = term.spans[0];
+                let start = edit.words[from].start - AROUND;
+                let end = edit.words[to - 1].end + AROUND;
+                let (index, from, to) = layout
+                    .sources(start.max(0.0), end.min(layout.duration))
+                    .into_iter()
+                    .max_by(|a, b| (a.2 - a.1).total_cmp(&(b.2 - b.1)))?;
+                let clip = MainClip {
+                    ranges: vec![(from, to)],
+                    ..layout.clips[index].clone()
+                };
+                clip.stream.is_some().then_some((term.id, clip))
+            })
+            .unzip();
+        if clips.is_empty() {
+            return Ok(());
+        }
+        let mut checkpoint = speech::Checkpoint::new(clips, self.prompt(), true);
+        let active = self.active;
+        let report = self.recognize(&mut checkpoint, machine.uses_graphics(), |fraction, _| {
+            if let Some(progress) = active.upgrade() {
+                progress.lock().unwrap().fraction = fraction;
+            }
+        })?;
+        let heard: Vec<_> = report
+            .audio
+            .iter()
+            .map(|audio| {
+                audio
+                    .words
+                    .iter()
+                    .map(|word| normalize(&word.text).to_lowercase())
+                    .collect::<String>()
+            })
+            .collect();
+        self.settle_heard(&terms, &heard);
+        Ok(())
+    }
+
+    /// Corrects the words whose second hearing holds the suggestion.
+    fn settle_heard(&mut self, terms: &[Id], heard: &[String]) {
+        let edit = &mut self.job.edit;
+        let mut fixes = edit.fixes.to_vec();
+        edit.terms.retain(|term| {
+            let wanted = normalize(&term.suggestion).to_lowercase();
+            let confirmed = terms
+                .iter()
+                .zip(heard)
+                .any(|(id, text)| *id == term.id && !wanted.is_empty() && text.contains(&wanted));
+            if confirmed {
+                fixes.extend(term.spans.iter().map(|&span| Fix {
+                    span,
+                    text: term.suggestion.clone(),
+                }));
+            }
+            !confirmed
+        });
+        fixes.sort_by_key(|fix| fix.span.0);
+        edit.fixes = Arc::new(fixes);
+    }
+
+    fn outline(&mut self, reader: &mut impl Reader) -> Result<(), Stop> {
+        if !self.job.edit.sections.is_empty() {
+            return Ok(());
+        }
+        let lines = self.job.edit.lines.clone();
+        for range in analysis::chunks(&lines, self.job.notes.outlined..lines.len()) {
+            let notes = &mut self.job.notes;
+            let current = notes.topics.last().map(|topic| topic.title.as_str());
+            let answer = reader.ask(&analysis::ask_topics(&lines, range.clone(), current))?;
+            let found = analysis::read_topics(&answer, &lines, range.clone());
+            notes.topics.extend(found);
+            notes.outlined = range.end;
+            self.publish()?;
+        }
+        let duration = self.job.edit.duration;
+        let topics = self.job.notes.topics.clone();
+        let topics = if topics.len() > 1 {
+            let answer = reader.ask(&analysis::ask_grouping(&topics, duration))?;
+            analysis::read_grouping(&answer, &topics, duration)
+        } else {
+            analysis::tidy_sections(topics, duration)
+        };
+        self.job.edit.sections = topics
+            .into_iter()
+            .zip(1..)
+            .map(|(topic, id)| Section {
+                id,
+                start: topic.start,
+                title: topic.title,
+                seen: false,
+                reviewed: false,
+            })
+            .collect();
+        self.job.notes.topics.clear();
+        self.publish()
+    }
+
+    /// Reads one request's worth of the transcript for cuts, and marks it as read.
+    fn look_for_cuts(
+        &mut self,
+        reader: &mut impl Reader,
+        start: f64,
+        end: f64,
+    ) -> Result<(), Stop> {
+        let lines = self.job.edit.lines.clone();
+        let section = self
+            .job
+            .edit
+            .views()
+            .into_iter()
+            .find(|view| view.contains(start));
+        let (title, until) = section.map_or_else(
+            || (String::new(), end),
+            |view| (view.title.clone(), view.end.min(end)),
+        );
+        let whole = self.job.edit.lines_in(start, until);
+        let range = analysis::chunks(&lines, whole.clone())
+            .into_iter()
+            .next()
+            .unwrap_or(whole.start..whole.start);
+        // The next request starts with the first line this one leaves out.
+        let until = if range.end < whole.end {
+            lines[range.end].start
+        } else {
+            until
+        };
+        let mut found = Vec::new();
+        if !range.is_empty() {
+            let question =
+                analysis::ask_cuts(&lines, range.clone(), &title, &self.job.notes.points);
+            let answer = reader.ask(&question)?;
+            let (points, proposals) =
+                analysis::read_cuts(&answer, &lines, range, &self.job.notes.points);
+            for proposal in proposals {
+                let covered = proposal
+                    .covered_by
+                    .as_ref()
+                    .map_or(0..0, |point| self.job.edit.lines_in(point.start, point.end));
+                let check = analysis::ask_check(&lines, &proposal, &lines[covered]);
+                if analysis::read_check(&reader.ask(&check)?) {
+                    found.push(self.cut(&proposal, start, until));
+                }
+            }
+            self.job.notes.points.extend(points);
+        }
+        for (from, to) in analysis::quiet(&self.job.edit.words, start, until) {
+            if covered(
+                &found
+                    .iter()
+                    .map(|cut: &Cut| (cut.start, cut.end))
+                    .collect::<Vec<_>>(),
+                from,
+                to,
+            ) > 0.0
+            {
+                continue;
+            }
+            found.push(Cut {
+                id: 0,
+                kind: Kind::NoSpeech,
+                title: "Nobody speaks".into(),
+                reason: format!(
+                    "Nobody speaks for {}. Watch it before you decide.",
+                    super::length(to - from)
+                ),
+                start: from,
+                end: to,
+                need: None,
+                term: None,
+                decision: None,
+                edges: None,
+            });
+        }
+        let edit = &mut self.job.edit;
+        let next = edit.cuts.iter().map(|cut| cut.id).max().unwrap_or_default() + 1;
+        for (cut, id) in found.into_iter().zip(next..) {
+            edit.cuts.push(Cut { id, ..cut });
+        }
+        edit.cuts.sort_by(|a, b| a.start.total_cmp(&b.start));
+        if until < end - 0.05 {
+            edit.pending[0].0 = until.max(start + 0.05);
+        } else {
+            edit.pending.remove(0);
+        }
+        Ok(())
+    }
+
+    fn cut(&self, proposal: &Proposal, low: f64, high: f64) -> Cut {
+        /// Silence to leave beside a word, when there is any.
+        const MARGIN: f64 = 0.15;
+        let edit = &self.job.edit;
+        let first = &edit.lines[proposal.lines.start];
+        let last = &edit.lines[proposal.lines.end - 1];
+        let before = (first.words.0.checked_sub(1)).map_or(low, |index| edit.words[index].end);
+        let after = edit.words.get(last.words.1).map_or(high, |word| word.start);
+        let start = first.start - ((first.start - before) / 2.0).clamp(0.0, MARGIN);
+        let end = last.end + ((after - last.end) / 2.0).clamp(0.0, MARGIN);
+        let need = proposal.covered_by.as_ref().map(|point| Need {
+            start: point.start,
+            end: point.end,
+        });
+        let touches = |&(from, to): &(usize, usize)| {
+            let (from, to) = (edit.words[from].start, edit.words[to - 1].end);
+            let inside = |start: f64, end: f64| from < end && to > start;
+            inside(start, end)
+                || need
+                    .as_ref()
+                    .is_some_and(|need| inside(need.start, need.end))
+        };
+        let term = edit
+            .terms
+            .iter()
+            .find(|term| !term.settled() && term.spans.iter().any(touches))
+            .map(|term| term.id);
+        Cut {
+            id: 0,
+            kind: proposal.kind,
+            title: proposal.title.clone(),
+            reason: proposal.reason.clone(),
+            start: start.max(low),
+            end: end.min(high),
+            need,
+            term,
+            decision: None,
+            edges: None,
+        }
+    }
+}
+
+/// The recognizer's words in recording time. It hears each clip from its first range to its
+/// last, so words inside footage that was already cut are dropped.
+fn words(layout: &Layout, report: &speech::Report) -> Vec<Word> {
+    let mut words = Vec::new();
+    for (index, (clip, audio)) in layout.clips.iter().zip(&report.audio).enumerate() {
+        let Some(&(from, _)) = clip.ranges.first() else {
+            continue;
+        };
+        for word in &audio.words {
+            let Some(start) = layout.time(index, from + word.start) else {
+                continue;
+            };
+            let end = start + (word.end - word.start).max(0.02) / clip.speed;
+            words.push(Word {
+                start,
+                end: end.min(layout.duration),
+                ..word.clone()
+            });
+        }
+    }
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::model::tests::word;
+    use super::*;
+    use serde_json::json;
+
+    /// Answers each kind of question the way a model would.
+    struct Script;
+
+    impl Reader for Script {
+        fn ask(&mut self, question: &Question) -> Result<String, Stop> {
+            let has = |name: &str| question.schema["properties"].get(name).is_some();
+            let number = |text: &str| {
+                question
+                    .prompt
+                    .lines()
+                    .filter(|line| line.contains(text))
+                    .find_map(|line| line.split_once(':')?.0.parse::<usize>().ok())
+            };
+            Ok(if has("words") {
+                json!({"words": [
+                    {"line": 1, "heard": "ابورت کنترلر", "term": "AbortController",
+                     "sure": false, "reason": "It cancels a request"},
+                    {"line": 5, "heard": "ابورت کنترلر", "term": "AbortController",
+                     "sure": false, "reason": "It cancels a request"},
+                    {"line": 0, "heard": "ریکت", "term": "React", "sure": true, "reason": ""},
+                ]})
+            } else if has("topics") {
+                json!({"topics": [{"line": 0, "title": "Build the form"},
+                                  {"line": 3, "title": "Fix the request"}]})
+            } else if has("sections") {
+                json!({"sections": [{"first": 0, "title": "Build the form"},
+                                    {"first": 1, "title": "Fix the request"}]})
+            } else if has("cuts") {
+                let again = number("دوباره");
+                let known = number("The form");
+                json!({
+                    "points": number("فرم").map(|line| json!({
+                        "from": line, "to": line, "text": "The form"})).into_iter().collect::<Vec<_>>(),
+                    "cuts": again.map(|line| json!({
+                        "from": line, "to": line + 1, "kind": "repeat", "covered_by": known,
+                        "title": "Same form", "reason": "It is the same form"}))
+                        .into_iter().collect::<Vec<_>>(),
+                })
+            } else {
+                json!({"safe": true})
+            }
+            .to_string())
+        }
+    }
+
+    fn job() -> Job {
+        let clip = MainClip {
+            id: "a".into(),
+            path: "live.mkv".into(),
+            stream: Some(1),
+            offset: 0,
+            skip_gap: false,
+            length: 600_000,
+            speed: 1.0,
+            ranges: vec![(0.0, 600.0)],
+        };
+        let mut job = Job::new(Layout::new(vec![clip]), vec!["React".into()]);
+        let mut words = Vec::new();
+        for (start, line) in [
+            (10.0, "این فرم با ریکت"),
+            (40.0, "بعد ابورت کنترلر میاد"),
+            (70.0, "تموم شد دیگه"),
+            (300.0, "حالا بریم سراغ درخواست"),
+            (330.0, "دوباره همون رو می‌سازیم"),
+            (350.0, "باز هم ابورت کنترلر"),
+            (400.0, "خداحافظ"),
+        ] {
+            let mut time = start;
+            for text in line.split(' ') {
+                words.push(word(time, text));
+                time += 0.5;
+            }
+        }
+        job.edit.words = Arc::new(words);
+        job.edit.rebuild_lines();
+        job.notes.transcribed = true;
+        job
+    }
+
+    #[test]
+    fn a_scan_finds_words_sections_and_cuts_and_publishes_each_part() {
+        let job = job();
+        let token = Arc::new(Progress::new(Status::new(&job)));
+        let active = Arc::downgrade(&token);
+        let mut run = Run {
+            job,
+            active: &active,
+        };
+        run.read(&mut Script, |_| Ok(())).unwrap();
+        let edit = &run.job.edit;
+        assert_eq!(edit.fixes.len(), 1);
+        assert!(edit.lines[0].text.ends_with("React"));
+        assert_eq!(edit.terms.len(), 1);
+        assert_eq!(edit.sections.len(), 2);
+        assert!((edit.sections[1].start - 300.0).abs() < 1e-9);
+        let kinds: Vec<_> = edit.cuts.iter().map(|cut| cut.kind).collect();
+        assert_eq!(
+            kinds.iter().filter(|&&kind| kind == Kind::Repeat).count(),
+            1
+        );
+        assert!(kinds.contains(&Kind::NoSpeech));
+        let repeat = edit.cuts.iter().find(|it| it.kind == Kind::Repeat).unwrap();
+        assert_eq!(repeat.need.as_ref().map(|need| need.start), Some(10.0));
+        assert_eq!(repeat.term, Some(edit.terms[0].id));
+        assert!(run.job.finished());
+        let mut ids: Vec<_> = edit.cuts.iter().map(|cut| cut.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), edit.cuts.len());
+        let found = token.lock().unwrap().found.clone().unwrap();
+        assert_eq!(*found, run.job);
+    }
+
+    #[test]
+    fn a_paused_scan_stops_and_resumes_where_it_was() {
+        struct Limited(Script, usize);
+        impl Reader for Limited {
+            fn ask(&mut self, question: &Question) -> Result<String, Stop> {
+                self.1 = self.1.checked_sub(1).ok_or(Stop::Interrupted)?;
+                self.0.ask(question)
+            }
+        }
+        let whole = {
+            let job = job();
+            let token = Arc::new(Progress::new(Status::new(&job)));
+            let active = Arc::downgrade(&token);
+            let mut run = Run {
+                job,
+                active: &active,
+            };
+            run.read(&mut Script, |_| Ok(())).unwrap();
+            run.job.edit
+        };
+        let mut job = job();
+        for _ in 0..20 {
+            let token = Arc::new(Progress::new(Status::new(&job)));
+            let active = Arc::downgrade(&token);
+            let mut run = Run {
+                job: job.clone(),
+                active: &active,
+            };
+            let result = run.read(&mut Limited(Script, 2), |_| Ok(()));
+            let found = token.lock().unwrap().found.clone();
+            if let Some(found) = found {
+                job = (*found).clone();
+            }
+            if result.is_ok() {
+                break;
+            }
+        }
+        assert!(job.finished());
+        assert_eq!(job.edit, whole);
+    }
+
+    #[test]
+    fn a_word_heard_right_the_second_time_is_corrected() {
+        let job = job();
+        let active = Weak::new();
+        let mut run = Run {
+            job,
+            active: &active,
+        };
+        run.job.edit.terms = vec![super::super::model::Term {
+            id: 4,
+            spans: vec![(5, 7)],
+            suggestion: "AbortController".into(),
+            reason: String::new(),
+            answer: None,
+        }];
+        run.settle_heard(&[4], &["و".into()]);
+        assert_eq!(run.job.edit.terms.len(), 1);
+        run.settle_heard(&[4], &["بعدabortcontrollerمیاد".into()]);
+        assert!(run.job.edit.terms.is_empty());
+        assert_eq!(run.job.edit.fixes[0].text, "AbortController");
+    }
+
+    #[test]
+    fn time_left_counts_only_this_run() {
+        let status = Status::at(0.5, 3, 0.0, Duration::from_secs(100));
+        assert!((status.overall() - 0.72).abs() < 1e-4);
+        let left = status.remaining().unwrap();
+        assert!((left - 100.0 * 0.28 / 0.22).abs() < 1.0);
+        assert!(
+            Status::at(0.72, 3, 0.0, Duration::from_secs(100))
+                .remaining()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recognized_words_move_to_recording_time_without_cut_footage() {
+        let clip = |id: &str, ranges: Vec<(f64, f64)>| MainClip {
+            id: id.into(),
+            path: "live.mkv".into(),
+            stream: Some(1),
+            offset: 0,
+            skip_gap: false,
+            length: 0,
+            speed: 1.0,
+            ranges,
+        };
+        let layout = Layout::new(vec![
+            clip("a", vec![(5.0, 15.0), (25.0, 35.0)]),
+            clip("b", vec![(100.0, 110.0)]),
+        ]);
+        let audio = |times: &[f64]| super::super::super::cleanup::model::Audio {
+            words: times.iter().map(|&time| word(time, "a")).collect(),
+            ..Default::default()
+        };
+        let report = speech::Report {
+            audio: vec![audio(&[1.0, 12.0, 21.0]), audio(&[2.0])],
+            transcribed: true,
+            notice: None,
+        };
+        let starts: Vec<_> = words(&layout, &report)
+            .iter()
+            .map(|word| word.start)
+            .collect();
+        assert_eq!(starts, [1.0, 11.0, 22.0]);
+    }
+}

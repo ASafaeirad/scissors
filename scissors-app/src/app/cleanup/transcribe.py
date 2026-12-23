@@ -80,6 +80,7 @@ for path in paths:
                         start=left / rate + float(word.start),
                         end=left / rate + float(word.end),
                         text=word.word,
+                        probability=round(float(word.probability), 3),
                     ))
         # Publish only whole chunks. The editor can save these while Whisper runs.
         result = dict(clip=int(path.stem), samples=end, complete=end == length, words=words)

@@ -100,6 +100,9 @@ impl ScissorsRoot {
             let cleanup = &self.project.cleanup;
             return self.is_processing || !cleanup.open;
         }
+        if kind.is_livestream() {
+            return self.is_processing || !self.project.livestream.open;
+        }
         self.text_input_target(kind)
             .is_none_or(|target| self.edit_target_locked(&target))
     }
@@ -175,6 +178,9 @@ impl ScissorsRoot {
                 })
                 .unwrap_or_default(),
             ScissorsTextInputKind::PersianFillers => self.project.cleanup.word_draft.clone(),
+            ScissorsTextInputKind::LivestreamTerm
+            | ScissorsTextInputKind::LivestreamSpelling
+            | ScissorsTextInputKind::LivestreamSection => self.livestream_draft(kind).to_owned(),
             ScissorsTextInputKind::PresetName => self.settings_ui.preset_name_draft.clone(),
             ScissorsTextInputKind::ExportAudioBitrate
             | ScissorsTextInputKind::ExportVideoCustomWidth
@@ -280,6 +286,11 @@ impl ScissorsRoot {
                 Some(next)
             }
             ScissorsTextInputKind::PersianFillers => Some(self.edit_filler_draft(candidate)),
+            ScissorsTextInputKind::LivestreamTerm
+            | ScissorsTextInputKind::LivestreamSpelling
+            | ScissorsTextInputKind::LivestreamSection => {
+                Some(self.edit_livestream_draft(kind, candidate))
+            }
             ScissorsTextInputKind::PresetName => {
                 let next: String = candidate.chars().filter(|ch| !ch.is_control()).collect();
                 self.settings_ui.preset_name_draft.clone_from(&next);
@@ -823,6 +834,11 @@ impl ScissorsRoot {
         let Some(kind) = self.active_text_input_kind(window) else {
             return;
         };
+        if kind.is_livestream() {
+            self.commit_livestream_draft(kind, cx);
+            cx.notify();
+            return;
+        }
         if kind.is_word_list() {
             self.commit_filler_draft();
             self.pause_text_input_cursor(cx);
@@ -842,6 +858,11 @@ impl ScissorsRoot {
         let Some(kind) = self.active_text_input_kind(window) else {
             return;
         };
+        if kind.is_livestream() {
+            self.cancel_livestream_draft(kind);
+            cx.notify();
+            return;
+        }
         if kind.is_word_list() {
             if self.clear_filler_draft() {
                 self.pause_text_input_cursor(cx);

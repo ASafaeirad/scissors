@@ -344,6 +344,8 @@ fn project_timeline_exports_sequence_and_previews_the_same_frames_and_audio() ->
     clip_config.end_time = Some("1".to_string());
     config.timeline_sources = vec![
         TimelineSource {
+            fade_in_millis: 0,
+            fade_out_millis: 0,
             path: path_arg(&red),
             kind: "video".to_string(),
             offset_millis: 0,
@@ -354,6 +356,8 @@ fn project_timeline_exports_sequence_and_previews_the_same_frames_and_audio() ->
             config: Box::new(clip_config.clone()),
         },
         TimelineSource {
+            fade_in_millis: 0,
+            fade_out_millis: 0,
             path: path_arg(&blue),
             kind: "video".to_string(),
             offset_millis: 1000,
@@ -367,6 +371,8 @@ fn project_timeline_exports_sequence_and_previews_the_same_frames_and_audio() ->
     clip_config.selected_audio_tracks = vec![0];
     clip_config.audio_volume = 25.0;
     config.timeline_sources.push(TimelineSource {
+        fade_in_millis: 0,
+        fade_out_millis: 0,
         path: path_arg(&music),
         kind: "audio".to_string(),
         offset_millis: 500,
@@ -534,6 +540,8 @@ fn project_preview_keeps_a_seeked_later_clip_silent_until_its_offset() -> TestRe
         config.start_time = start.map(str::to_string);
         config.end_time = Some(end.to_string());
         TimelineSource {
+            fade_in_millis: 0,
+            fade_out_millis: 0,
             path: path_arg(path),
             kind: "video".to_string(),
             offset_millis,
@@ -598,6 +606,8 @@ fn project_track_speed_changes_export_duration_and_keeps_audio() -> TestResult {
         let mut config = video_config("mp4", "libx264", "aac");
         config.selected_audio_tracks = vec![source_track];
         config.timeline_sources = vec![scissors_core::types::TimelineSource {
+            fade_in_millis: 0,
+            fade_out_millis: 0,
             path: path_arg(&input),
             kind: "video".to_string(),
             offset_millis: 0,
