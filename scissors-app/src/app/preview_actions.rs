@@ -556,6 +556,7 @@ impl ScissorsRoot {
                 }
                 if !self.preview_media_snapshot_sync_blocked() {
                     self.check_cleanup_preview(cx);
+                    self.check_livestream_preview(cx);
                 }
             } else if (self.preview_ui.playback.duration() - duration).abs() > f64::EPSILON {
                 let previous_duration = self.preview_ui.playback.duration();
@@ -2185,6 +2186,7 @@ impl ScissorsRoot {
         cx: Option<&Context<Self>>,
     ) -> bool {
         self.clear_cleanup_preview();
+        self.project.livestream.clear_playing();
         if command.seek_to.is_some() || command.play {
             self.preview_ui.preview_axis_time = None;
         }
@@ -2242,6 +2244,12 @@ impl ScissorsRoot {
         // Always issue: earlier rate changes may still be queued ahead of this one.
         self.issue_preview_playback_rate(cx);
         true
+    }
+
+    /// Sets the preview speed directly, for controls that show every rate.
+    pub(super) fn set_preview_playback_rate(&mut self, rate: f64, cx: Option<&Context<Self>>) {
+        self.preview_ui.playback_rate = rate;
+        self.issue_preview_playback_rate(cx);
     }
 
     /// Catches a new session up with a rate chosen while it was starting.

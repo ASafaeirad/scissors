@@ -37,6 +37,7 @@ fn talk(length: f64) -> Audio {
                     start: time,
                     end: time + word,
                     text: format!(" {text}"),
+                    probability: None,
                 });
                 time += word + 0.05;
             }

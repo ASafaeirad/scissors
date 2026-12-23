@@ -214,6 +214,7 @@ mod tests {
         let mut key = DecodeKey {
             path: path.to_string_lossy().into_owned(),
             stream: None,
+            start_millis: 0,
             duration_millis: 1000,
         };
         let waveform = decode(&key).expect("decode the first audio stream");

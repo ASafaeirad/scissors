@@ -1,0 +1,114 @@
+section	0	Welcome and the goal
+section	270	Plan the search box
+section	612	Build the search box
+section	2840	Fix duplicate requests
+section	4760	Handle stale results
+section	7640	Test and clean up
+section	9660	Questions and wrap-up
+cut	off-topic	Waiting for viewers	20	220	Small talk while people join. The goal of the stream comes right after it.			
+cut	off-topic	Sound check	365	537	Checking the microphone with viewers.			
+cut	repeat	Layout explained twice	810	1090	The same layout is explained at 00:12:40.			
+cut	waiting	Install and restart	1205	1600	Waiting for the packages to install.			
+cut	off-topic	Font question	1755	2040	A viewer asks about the editor font.			
+cut	repeat	Same typo again	2180	2470	The same error is found and fixed at 00:35:30.			
+cut	no-speech	Silent styling	2550	2808	Nobody speaks for 4:18. Watch it before you decide.			
+cut	off-topic	Greeting late viewers	2885	2971	Greetings in the middle of the bug report. The bug is named before them and shown after them.			
+cut	repeat	Repeated test	3131	3267	The first test at 00:51:50 already shows the bug with caching off. Two more runs give the same result. Keep the first failure and the explanation that follows.	3110	3131	
+cut	off-topic	Keyboard question	3460	3730	A viewer asks about the keyboard. The debugging stops here and picks up again at 01:02:10.			
+cut	repeat	StrictMode again	3842	4045	The same explanation is at 00:55:20. This one adds no new detail.	3320	3370	3
+cut	no-speech	Silent coding	4110	4420	Nobody speaks for 5:10. Scissors listens but does not watch the screen, so watch it before you decide.			
+cut	waiting	Waiting for the install	4502	4733	Waiting for a package. Nothing is explained meanwhile.			
+cut	repeat	Bug explained again	4870	5200	The same bug is explained at 01:20:10.	4810	4860	
+cut	waiting	Browser froze	5340	5780	The browser freezes and is opened again.			
+cut	repeat	Cleanup written again	5895	6300	You write the same cleanup at 01:08:30. This one only changes the name.	4110	4420	
+cut	no-speech	Silent testing	6390	6820	Nobody speaks for 7:10. Watch it before you decide.			
+cut	off-topic	Vue or React?	6905	7250	A question from the chat that has nothing to do with this fix.			
+cut	repeat	Same demo again	7258	7618	The same demo runs at 01:45:20 and 01:53:50.			
+cut	repeat	Test setup repeated	7740	8140	The same setup is explained at 02:08:00.			
+cut	waiting	Tests running	8250	8640	Waiting for the tests to finish.			
+cut	no-speech	Silent renaming	8770	9140	Nobody speaks for 6:10. Watch it before you decide.			
+cut	off-topic	Weekend plans	9240	9590	Chatting with viewers about the weekend.			
+cut	off-topic	Career questions	9750	10340	Good questions, but not about this tutorial.			
+cut	off-topic	Long goodbye	10420	10770	Thanking viewers one by one.			
+line	8	سلام، صدای من میاد؟
+line	20	چند دقیقه صبر کنیم بقیه هم برسن.
+line	220	امروز یک جستجوی سریع می‌سازیم.
+line	350	اول نقشه رو ببینیم.
+line	365	صدای میکروفون خوبه؟
+line	537	فقط یک request برای هر جستجو.
+line	728	اینجا از یوز افکت استفاده می‌کنیم.
+line	785	یک input داریم و یک لیست.
+line	810	دوباره از اول بگم.
+line	1090	حالا useState رو اضافه می‌کنیم.
+line	1188	با npm install شروع می‌کنیم.
+line	1205	هنوز داره نصب می‌کنه.
+line	1600	سرور بالا اومد.
+line	1738	متن input توی state می‌مونه.
+line	1755	فونت ادیتورم رو پرسیدن.
+line	2040	حالا onChange رو وصل کنیم.
+line	2162	این خطا از اسم prop میاد.
+line	2180	باز هم همون اشتباه.
+line	2470	درست شد، نتیجه‌ها میان.
+line	2530	کمی ظاهرش رو مرتب کنیم.
+line	2808	ظاهرش خوب شد.
+line	2872	برنامه کار می‌کنه، ولی یک باگ داریم.
+line	2885	سلام به دوستانی که تازه رسیدن.
+line	2930	خوبم، مرسی. شما چطورید؟
+line	2971	هر جستجو دو بار به سرور می‌ره.
+line	3110	حتی با کش خاموش، هنوز دو تا request داریم.
+line	3131	بذارید یک بار دیگه تست کنم.
+line	3182	باز هم دو تا request، همون نتیجه.
+line	3246	یک بار دیگه refresh می‌کنم، فرقی نکرد.
+line	3267	بیایید ببینیم چند تا listener ثبت شده.
+line	3320	این به خاطر ری اکت استریک مود است، نه کد ما.
+line	3442	پس هر بار یک listener جدید اضافه می‌شه.
+line	3460	یکی پرسیده کیبوردم چیه.
+line	3570	بذارید صداش رو بشنوید.
+line	3730	خب، برگردیم به useEffect.
+line	3821	پس React.StrictMode هم دو بار اجراش می‌کنه.
+line	3842	دوباره بگم، React.StrictMode فقط در حالت توسعه این کار رو می‌کنه.
+line	3948	توی production این اتفاق نمی‌افته.
+line	4045	حالا cleanup رو بنویسیم.
+line	4092	باید removeEventListener رو اینجا برگردونیم.
+line	4420	حالا فقط یک request می‌ره.
+line	4480	یک پکیج برای تست نصب می‌کنم.
+line	4502	صبر کنیم تموم بشه.
+line	4630	اینترنت امروز کنده.
+line	4733	نصب شد. بریم سراغ نتیجه‌های قدیمی.
+line	4810	نتیجهٔ قدیمی بعد از نتیجهٔ جدید می‌رسه.
+line	4870	یعنی اول react رو می‌زنم، بعد react hooks.
+line	5200	راه حلش AbortController هست.
+line	5264	با ابورت کنترلر درخواست قبلی را لغو می‌کنیم.
+line	5321	signal رو به fetch می‌دیم.
+line	5340	مرورگر هنگ کرد، یک لحظه.
+line	5780	خب، دوباره باز شد.
+line	5870	abort رو توی cleanup صدا می‌زنیم.
+line	5895	مثل قبل، یک cleanup برمی‌گردونیم.
+line	6300	درخواست قبلی لغو شد.
+line	6365	چند بار سریع تایپ می‌کنم.
+line	6820	همیشه آخرین نتیجه می‌مونه.
+line	6880	خطای AbortError رو نادیده می‌گیریم.
+line	6905	می‌پرسن Vue بهتره یا React.
+line	7250	برگردیم به کد.
+line	7258	یک بار دیگه نشون بدم.
+line	7618	حالا تست بنویسیم.
+line	7710	تست باید یک request ببینه.
+line	7740	دوباره توضیح بدم render چیه.
+line	8140	تست اول پاس شد.
+line	8225	همهٔ تست‌ها رو اجرا می‌کنم.
+line	8250	صبر کنیم تا تموم بشه.
+line	8640	سه تا تست پاس شد.
+line	8750	اسم‌ها رو مرتب کنم.
+line	9140	کد خیلی خواناتر شد.
+line	9220	این هم نسخهٔ نهایی.
+line	9240	آخر هفته می‌ریم کوه.
+line	9590	کد رو توی GitHub می‌ذارم.
+line	9725	چند تا سؤال جواب بدم.
+line	9750	برای کار اول، پروژه بسازید.
+line	10340	سؤال آخر دربارهٔ useEffect بود.
+line	10390	خلاصه، هر effect یک cleanup می‌خواد.
+line	10420	مرسی که موندید.
+line	10770	تا هفتهٔ بعد، خداحافظ.
+term	1	728	یوز افکت	useEffect	The speaker names a React hook. useEffect is in your terms.
+term	2	5264	ابورت کنترلر	AbortController	AbortController is in your terms and fits the sentence.
+term	3	3320	ری اکت استریک مود	React.StrictMode	This one is not in your terms and the sound is unclear. Listen before you accept it.

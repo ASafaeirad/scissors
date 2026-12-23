@@ -108,6 +108,7 @@ pub(in crate::app) struct Button {
     variant: ButtonVariant,
     size: ButtonSize,
     icon: Option<Symbol>,
+    leading: Option<gpui::AnyElement>,
     trailing_icon: Option<Symbol>,
     enabled: bool,
     selected: bool,
@@ -127,6 +128,7 @@ impl Button {
             variant,
             size: ButtonSize::default(),
             icon: None,
+            leading: None,
             trailing_icon: None,
             enabled: true,
             selected: false,
@@ -137,6 +139,12 @@ impl Button {
 
     pub(in crate::app) const fn icon(mut self, icon: Symbol) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// Something other than an icon before the label, such as a sample of a pattern.
+    pub(in crate::app) fn leading(mut self, element: impl gpui::IntoElement) -> Self {
+        self.leading = Some(element.into_any_element());
         self
     }
 
@@ -185,6 +193,7 @@ impl Button {
             variant,
             size,
             icon,
+            leading,
             trailing_icon,
             enabled,
             selected,
@@ -232,6 +241,7 @@ impl Button {
             .when_some(icon, |this, icon| {
                 this.child(m3_icon(icon, false, metrics.icon, content))
             })
+            .children(leading)
             // Positioned, so it paints over the progress fill.
             .child(div().relative().child(label.clone()))
             .when_some(trailing_icon, |this, icon| {

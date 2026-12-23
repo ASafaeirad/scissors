@@ -313,6 +313,7 @@ impl Session {
                             start: word.start + shift,
                             end: word.end + shift,
                             text: word.text.clone(),
+                            probability: word.probability,
                         })
                         .collect(),
                 }

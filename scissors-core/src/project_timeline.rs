@@ -164,6 +164,24 @@ fn clip_span(clip: &TimelineSource, start: f64, end: f64) -> Option<ClipSpan> {
     })
 }
 
+/// Fades of `clip` as `(kind, start, length)`, in the clip's own output seconds from `skip`.
+/// A window that opens inside a fade leaves that fade out, so a short preview never starts
+/// darker than the footage; an export always renders whole clips.
+fn fades(clip: &TimelineSource, skip: f64) -> Vec<(&'static str, f64, f64)> {
+    let seconds = |millis| std::time::Duration::from_millis(millis).as_secs_f64();
+    let length = seconds(clip_duration_millis(clip));
+    let mut fades = Vec::new();
+    let lead = seconds(clip.fade_in_millis).min(length / 2.0);
+    if lead > 0.0 && skip <= 0.0 {
+        fades.push(("in", 0.0, lead));
+    }
+    let tail = seconds(clip.fade_out_millis).min(length / 2.0);
+    if tail > 0.0 && skip <= length - tail {
+        fades.push(("out", length - tail - skip, tail));
+    }
+    fades
+}
+
 /// Add the inputs and filter graph that render `window` of the project.
 ///
 /// Only clips inside the window are opened, each seeked to its first visible
@@ -281,8 +299,11 @@ pub(crate) fn add_graph_with_decoder_threads(
                 "setsar=1".to_string(),
                 format!("fps={fps}"),
                 "format=yuv420p".to_string(),
-                format!("setpts=PTS-STARTPTS+{:.6}/TB", span.from),
             ]);
+            for (kind, start, length) in fades(clip, span.skip) {
+                filters.push(format!("fade=t={kind}:st={start:.6}:d={length:.6}"));
+            }
+            filters.push(format!("setpts=PTS-STARTPTS+{:.6}/TB", span.from));
             chains.push(format!(
                 "[{input_label}]{}[clip_v_{index}]",
                 filters.join(",")
@@ -307,6 +328,9 @@ pub(crate) fn add_graph_with_decoder_threads(
                 filters.extend(build_audio_cut_filters(&span.cuts));
                 filters.extend(build_audio_filters(config));
                 filters.extend(speed_audio_filters(clip.speed));
+                for (kind, start, length) in fades(clip, span.skip) {
+                    filters.push(format!("afade=t={kind}:st={start:.6}:d={length:.6}"));
+                }
                 filters.extend([
                     "aresample=48000".to_string(),
                     "aformat=sample_fmts=fltp:channel_layouts=stereo".to_string(),
@@ -425,6 +449,8 @@ mod tests {
             duration_millis: 60_000,
             muted: false,
             speed: 1.0,
+            fade_in_millis: 0,
+            fade_out_millis: 0,
             hidden: false,
             config: Box::new(config),
         }
@@ -653,5 +679,34 @@ mod tests {
                 .unwrap()
                 .contains("enable='gte(t,10.000000)*lt(t,20.000000)'")
         );
+    }
+
+    #[test]
+    fn section_fades_follow_the_clip_and_skip_a_window_that_opens_inside_them() {
+        let mut faded = clip(0, None, "00:00:10.000", &[]);
+        assert!(fades(&faded, 0.0).is_empty());
+        faded.fade_in_millis = 250;
+        faded.fade_out_millis = 250;
+        assert_eq!(fades(&faded, 0.0), [("in", 0.0, 0.25), ("out", 9.75, 0.25)]);
+        assert_eq!(fades(&faded, 4.0), [("out", 5.75, 0.25)]);
+        assert!(fades(&faded, 9.9).is_empty());
+        let mut args = Vec::new();
+        add_graph(
+            &mut args,
+            &[faded],
+            &RenderWindow {
+                width: 64,
+                height: 36,
+                fps: 30,
+                start: 0.0,
+                end: 10.0,
+                video: true,
+                audio: true,
+                realtime: false,
+            },
+        );
+        let graph = args.last().unwrap();
+        assert!(graph.contains(",fade=t=out:st=9.750000:d=0.250000"));
+        assert!(graph.contains(",afade=t=in:st=0.000000:d=0.250000"));
     }
 }

@@ -1603,7 +1603,7 @@ fn side_panel(title: &'static str) -> gpui::Stateful<gpui::Div> {
     scroll_column().gap(rem(20.0)).child(heading(title))
 }
 
-fn clip_name(path: &str) -> String {
+pub(in crate::app) fn clip_name(path: &str) -> String {
     let name = std::path::Path::new(path)
         .file_name()
         .map_or_else(|| path.into(), std::ffi::OsStr::to_string_lossy);
@@ -1619,7 +1619,7 @@ pub(super) fn length(seconds: f64) -> String {
     }
 }
 
-fn time_left(seconds: Option<f64>) -> String {
+pub(in crate::app) fn time_left(seconds: Option<f64>) -> String {
     match seconds {
         None => "Working out the time left".to_owned(),
         Some(seconds) if seconds >= 60.0 => {
@@ -1839,7 +1839,7 @@ fn piece_element(
 
 /// Breaks pieces into lines no wider than `width`, given each piece's width and a space's.
 /// A piece wider than the line gets a line of its own.
-fn break_lines(widths: &[f32], space: f32, width: f32) -> Vec<Range<usize>> {
+pub(in crate::app) fn break_lines(widths: &[f32], space: f32, width: f32) -> Vec<Range<usize>> {
     let mut lines = Vec::new();
     let mut start = 0;
     let mut used = 0.0;
@@ -1885,17 +1885,26 @@ fn width_probe(width: &Rc<Cell<Pixels>>, list: &gpui::ListState) -> impl IntoEle
 /// together so an English phrase inside Persian keeps its left-to-right order.
 /// Pauses belong to the timeline, independent of the digits inside them.
 fn visual_order(line: &[Piece], rtl: bool) -> Vec<usize> {
+    let words = line.iter().map(|piece| match piece.look {
+        Look::Pause { .. } if rtl => "\u{200f}",
+        Look::Pause { .. } => "\u{200e}",
+        _ => piece.text.as_str(),
+    });
+    word_order(words, rtl)
+}
+
+/// The visual order of words that are shaped one by one, first the leftmost.
+pub(in crate::app) fn word_order<'a>(
+    words: impl IntoIterator<Item = &'a str>,
+    rtl: bool,
+) -> Vec<usize> {
     use unicode_bidi::{Level, ParagraphBidiInfo};
 
     let mut text = String::new();
-    let mut positions = Vec::with_capacity(line.len());
-    for piece in line {
+    let mut positions = Vec::new();
+    for word in words {
         positions.push(text.len());
-        if matches!(piece.look, Look::Pause { .. }) {
-            text.push(if rtl { '\u{200f}' } else { '\u{200e}' });
-        } else {
-            text.push_str(&piece.text);
-        }
+        text.push_str(word);
         text.push(' ');
     }
     let base = if rtl { Level::rtl() } else { Level::ltr() };

@@ -31,6 +31,7 @@ pub struct AppSettings {
     pub max_concurrency: usize,
     pub default_output_directory: Option<PathBuf>,
     pub persian_fillers: String,
+    pub technical_terms: Vec<String>,
     pub custom_presets: Vec<PresetDefinition>,
 }
 
@@ -47,6 +48,7 @@ impl AppSettings {
             max_concurrency: valid_max_concurrency(max_concurrency),
             default_output_directory,
             persian_fillers: DEFAULT_PERSIAN_FILLERS.into(),
+            technical_terms: Vec::new(),
             custom_presets: normalize_custom_presets(
                 presets
                     .iter()
@@ -65,6 +67,7 @@ impl Default for AppSettings {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             default_output_directory: None,
             persian_fillers: DEFAULT_PERSIAN_FILLERS.into(),
+            technical_terms: Vec::new(),
             custom_presets: Vec::new(),
         }
     }
@@ -299,6 +302,7 @@ struct PersistedAppSettings {
     max_concurrency: usize,
     default_output_directory: Option<PathBuf>,
     persian_fillers: String,
+    technical_terms: Vec<String>,
     custom_presets: Vec<PresetDefinition>,
 }
 
@@ -325,6 +329,7 @@ impl PersistedAppSettings {
             max_concurrency: valid_max_concurrency(settings.max_concurrency),
             default_output_directory: settings.default_output_directory.clone(),
             persian_fillers: settings.persian_fillers.clone(),
+            technical_terms: settings.technical_terms.clone(),
             custom_presets: normalize_custom_presets(settings.custom_presets.clone()),
         }
     }
@@ -346,6 +351,7 @@ impl PersistedAppSettings {
             max_concurrency: valid_max_concurrency(self.max_concurrency),
             default_output_directory: self.default_output_directory,
             persian_fillers: self.persian_fillers,
+            technical_terms: self.technical_terms,
             custom_presets: normalize_custom_presets(self.custom_presets),
         }
     }
@@ -362,6 +368,7 @@ impl Default for PersistedAppSettings {
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             default_output_directory: None,
             persian_fillers: DEFAULT_PERSIAN_FILLERS.into(),
+            technical_terms: Vec::new(),
             custom_presets: Vec::new(),
         }
     }
@@ -695,6 +702,7 @@ mod tests {
             max_concurrency: 4,
             default_output_directory: Some(PathBuf::from("/tmp/scissors-output")),
             persian_fillers: "راستش، به قول معروف".into(),
+            technical_terms: vec!["useEffect".into(), "React.StrictMode".into()],
             custom_presets: vec![PresetDefinition::custom(
                 "custom-preset-1".to_string(),
                 "Review MP4".to_string(),

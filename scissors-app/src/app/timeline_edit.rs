@@ -350,26 +350,150 @@ impl TimelineEditor<'_> {
     /// Apply reviewed cuts as one edit. Use the scanned layout for gap lengths and
     /// source ids, even after a split gives the remaining footage a new id.
     pub(super) fn remove_suggestions(&mut self, items: &[cleanup::model::Suggestion]) -> usize {
-        use cleanup::model::{Finding, gap_start, main_track};
-
-        let primary = self.tracks.primary();
-        if self.is_processing || self.export_open || self.tracks[primary].locked || items.is_empty()
-        {
+        if items.is_empty() || !self.main_track_ready() {
             return 0;
         }
-        let sources = self.project_timeline_clips();
-        let track = main_track(&sources, primary);
-        if track.len()
-            != self
+        let before = self.snapshot();
+        let applied = self.cut_main_track(items);
+        if applied > 0 {
+            self.history.push(before);
+        }
+        applied
+    }
+
+    /// Whether every clip on the main track is loaded and may change.
+    fn main_track_ready(&self) -> bool {
+        let primary = self.tracks.primary();
+        !self.is_processing
+            && !self.export_open
+            && !self.tracks[primary].locked
+            && self
                 .clips
                 .iter()
                 .filter(|clip| clip.track == primary)
-                .count()
-        {
+                .all(|clip| self.source_metadata.metadata_for(&clip.id).is_some())
+    }
+
+    /// Applies a livestream draft to the main track as one undoable edit: retimes the reviewed
+    /// clips, cuts `items`, and fades where sections meet. `starts` holds each section's clip and
+    /// source second, before any cut. Returns how many of `items` were cut.
+    pub(super) fn apply_draft(
+        &mut self,
+        items: &[cleanup::model::Suggestion],
+        speed: f64,
+        reviewed: &std::collections::HashSet<String>,
+        starts: &[(String, f64)],
+    ) -> usize {
+        use cleanup::model::main_track;
+
+        if items.is_empty() || !self.main_track_ready() {
             return 0;
         }
-
         let before = self.snapshot();
+        if (speed - 1.0).abs() > f64::EPSILON {
+            self.retime_main_track(speed, reviewed);
+        }
+        let primary = self.tracks.primary();
+        let sources = self.project_timeline_clips();
+        let track = main_track(&sources, primary);
+        let cuts: Vec<_> = items
+            .iter()
+            .filter_map(|item| item.position(&track))
+            .collect();
+        let joins: Vec<f64> = starts
+            .iter()
+            .filter_map(|(id, time)| {
+                let (_, source) = sources.iter().find(|(clip, _)| clip.id == *id)?;
+                let at = scissors_core::clip_time::project_time(source, *time);
+                let removed: f64 = cuts
+                    .iter()
+                    .map(|&(from, to)| (at.min(to) - from).max(0.0))
+                    .sum();
+                Some(at - removed)
+            })
+            .collect();
+        let applied = self.cut_main_track(items);
+        if applied == 0 {
+            self.restore_snapshot(before);
+            return 0;
+        }
+        for time in joins {
+            self.fade_main_track(time);
+        }
+        self.history.push(before);
+        applied
+    }
+
+    /// Plays the reviewed clips faster and closes up what that frees, keeping existing gaps.
+    fn retime_main_track(&mut self, speed: f64, reviewed: &std::collections::HashSet<String>) {
+        use cleanup::model::{gap_start, main_track};
+
+        let primary = self.tracks.primary();
+        let track = main_track(&self.project_timeline_clips(), primary);
+        let mut end = 0;
+        for (index, clip) in track.iter().enumerate() {
+            let gap = clip.offset.saturating_sub(gap_start(&track, index));
+            let position = self.clips.iter().position(|p| p.id == clip.id).unwrap();
+            let placement = self.clips.placement_mut(position);
+            if reviewed.contains(&clip.id) {
+                placement.speed = (placement.speed * speed).min(20.0);
+            }
+            placement.offset_millis = end + gap;
+            let sources = self.project_timeline_clips();
+            let (_, source) = sources.iter().find(|(p, _)| p.id == clip.id).unwrap();
+            end += gap + scissors_core::clip_time::duration_millis(source);
+        }
+    }
+
+    /// Fades the main track down to `time` and up from it, splitting the clip there if needed.
+    fn fade_main_track(&mut self, time: f64) {
+        /// How close a cut has to be to a section's start to carry its fade.
+        const SEAM: f64 = 0.1;
+        /// Milliseconds on either side of the seam.
+        const FADE: u64 = 250;
+
+        let primary = self.tracks.primary();
+        let seconds = |millis| std::time::Duration::from_millis(millis).as_secs_f64();
+        let mut clips: Vec<_> = self
+            .project_timeline_clips()
+            .into_iter()
+            .filter(|(clip, _)| clip.track == primary)
+            .collect();
+        clips.sort_by_key(|(clip, _)| clip.offset_millis);
+        let Some(at) = clips.iter().rposition(|(clip, source)| {
+            let start = seconds(clip.offset_millis);
+            let end = start + scissors_core::clip_time::duration_seconds(source);
+            start <= time + SEAM && time + SEAM < end
+        }) else {
+            return;
+        };
+        let (clip, source) = &clips[at];
+        let index = self.clips.iter().position(|p| p.id == clip.id).unwrap();
+        if (seconds(clip.offset_millis) - time).abs() <= SEAM {
+            if at > 0 {
+                let previous = &clips[at - 1].0.id;
+                let left = self.clips.iter().position(|p| p.id == *previous).unwrap();
+                self.clips.placement_mut(left).fades.1 = FADE;
+                self.clips.placement_mut(index).fades.0 = FADE;
+            }
+            return;
+        }
+        let split = format_time(scissors_core::clip_time::source_time(source, time));
+        let offset = crate::numeric::rounded_f64_to_u64(time * 1000.0);
+        let ending = clip.fades.1;
+        if self.split_clip(index, offset, split.clone(), split) {
+            self.clips.placement_mut(index).fades.1 = FADE;
+            self.clips.placement_mut(index + 1).fades = (FADE, ending);
+        }
+    }
+
+    /// Cuts `items` from the main track without recording an undo step.
+    fn cut_main_track(&mut self, items: &[cleanup::model::Suggestion]) -> usize {
+        use cleanup::model::{Finding, gap_start, main_track};
+
+        let primary = self.tracks.primary();
+        let sources = self.project_timeline_clips();
+        let track = main_track(&sources, primary);
         let mut applied = 0;
         let mut shift = 0;
         for (i, clip) in track.iter().enumerate() {
@@ -395,9 +519,6 @@ impl TimelineEditor<'_> {
             let (count, removed) = self.cut_speech_ranges(index, source, ranges);
             applied += count;
             shift += removed;
-        }
-        if applied > 0 {
-            self.history.push(before);
         }
         applied
     }
@@ -695,6 +816,7 @@ impl TimelineEditor<'_> {
                     muted: false,
                     unlinked: None,
                     speed: 1.0,
+                    fades: (0, 0),
                 },
                 instance: file,
                 metadata: Some(Box::new(metadata)),
@@ -768,6 +890,9 @@ impl TimelineEditor<'_> {
         }
         file.config.start_time = Some(right_start);
         right.offset_millis = offset;
+        // The fades stay at the outer edges.
+        right.fades.0 = 0;
+        self.clips.placement_mut(index).fades.1 = 0;
         self.file_queue
             .file_by_id_mut(&left_id)
             .unwrap()
@@ -1171,6 +1296,8 @@ pub(super) fn sources(
                 muted: placement.muted || track.is_some_and(|track| track.muted),
                 speed: placement.speed,
                 hidden: track.is_some_and(|track| track.hidden),
+                fade_in_millis: placement.fades.0,
+                fade_out_millis: placement.fades.1,
                 config: Box::new(core_config_from_gpui(&file.config)),
             };
             Some((placement.clone(), source))

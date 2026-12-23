@@ -90,6 +90,7 @@ pub enum VisualFixture {
     CleanupTimeline,
     ExportDialog,
     ExportProgress,
+    Livestream(LivestreamFixture),
     M3Gallery,
     PreviewCrop,
     PreviewReady,
@@ -105,9 +106,69 @@ pub enum VisualFixture {
     WorkspaceImage,
 }
 
+/// The states of Edit livestream, each a `livestream-<name>` fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LivestreamFixture {
+    Menu,
+    Setup,
+    Missing,
+    Scan,
+    Stopped,
+    Scanned,
+    Words,
+    Sections,
+    Changed,
+    Review,
+    Compare,
+    Finished,
+    Return,
+    Resumed,
+    Empty,
+    Draft,
+    Confirm,
+    Evidence,
+}
+
+impl LivestreamFixture {
+    pub const ALL: [(&'static str, Self); 18] = [
+        ("menu", Self::Menu),
+        ("setup", Self::Setup),
+        ("missing", Self::Missing),
+        ("scan", Self::Scan),
+        ("stopped", Self::Stopped),
+        ("scanned", Self::Scanned),
+        ("words", Self::Words),
+        ("sections", Self::Sections),
+        ("changed", Self::Changed),
+        ("review", Self::Review),
+        ("compare", Self::Compare),
+        ("finished", Self::Finished),
+        ("return", Self::Return),
+        ("resumed", Self::Resumed),
+        ("empty", Self::Empty),
+        ("draft", Self::Draft),
+        ("confirm", Self::Confirm),
+        ("evidence", Self::Evidence),
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, fixture)| *fixture)
+    }
+}
+
 #[must_use]
 pub fn visual_fixture_from_env_value(value: Option<&str>) -> Option<VisualFixture> {
-    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+    let value = value.map(str::trim).map(str::to_ascii_lowercase);
+    if let Some(name) = value
+        .as_deref()
+        .and_then(|value| value.strip_prefix("livestream-"))
+    {
+        return LivestreamFixture::from_name(name).map(VisualFixture::Livestream);
+    }
+    match value.as_deref() {
         Some("app-settings") => Some(VisualFixture::AppSettings),
         Some("app-settings-theme-open") => Some(VisualFixture::AppSettingsThemeOpen),
         Some("app-settings-ui-open") => Some(VisualFixture::AppSettingsUiOpen),
@@ -408,6 +469,10 @@ mod tests {
                 ("cleanup-timeline", VisualFixture::CleanupTimeline),
                 ("export-dialog", VisualFixture::ExportDialog),
                 ("export-progress", VisualFixture::ExportProgress),
+                (
+                    "livestream-review",
+                    VisualFixture::Livestream(LivestreamFixture::Review),
+                ),
                 ("m3-gallery", VisualFixture::M3Gallery),
                 ("preview-crop", VisualFixture::PreviewCrop),
                 ("preview-ready", VisualFixture::PreviewReady),

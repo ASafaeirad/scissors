@@ -3,10 +3,10 @@
 
 use super::{
     Button, ButtonSize, ButtonVariant, Checkbox, Chip, ColorScheme, ColorSwatch, IconButton,
-    IconButtonSize, IconButtonVariant, LinearProgress, ListItem, M3Text, Menu, MenuItem,
+    IconButtonSize, IconButtonVariant, LinearProgress, ListItem, M3Text, Menu, MenuItem, Notice,
     PresetItem, SegmentedButton, Select, Slider, Switch, SwitchRow, Symbol, TextField, Toast,
-    Toggle, caption, color, div, list_subheader, media_tag, panel, section_heading, theme,
-    tooltip_bubble,
+    Toggle, caption, color, div, key_hint, list_subheader, media_tag, panel, section_heading,
+    theme, tooltip_bubble,
 };
 use crate::app::{Context, ScissorsRoot, Window};
 use crate::material::{spacing, typography};
@@ -95,7 +95,9 @@ impl ScissorsRoot {
                         Toast::new("gallery-toast", "Open water deleted")
                             .action("Undo", |_, _, _| {})
                             .build(scheme),
-                    ),
+                    )
+                    .child(section_heading("Notice", scheme))
+                    .child(notice(scheme, window, cx)),
             )
             .child(
                 column(scheme)
@@ -365,6 +367,26 @@ fn icon_button_rows(
                 .size(IconButtonSize::Compact)
                 .build(scheme, window, cx),
         )
+}
+
+/// A notice whose main action shows the key that does the same.
+fn notice(
+    scheme: &ColorScheme,
+    window: &mut Window,
+    cx: &mut Context<ScissorsRoot>,
+) -> gpui::Stateful<gpui::Div> {
+    Notice::new("gallery-notice", "The first 1:12:40 are saved.")
+        .title("The scan stopped when Scissors closed")
+        .action(
+            Button::new(
+                "gallery-notice-resume",
+                "Resume scan",
+                ButtonVariant::Filled,
+            )
+            .leading(key_hint("R", true, scheme))
+            .build(scheme, window, cx),
+        )
+        .build(scheme)
 }
 
 fn chip_row(

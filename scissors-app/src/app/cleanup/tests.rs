@@ -8,6 +8,7 @@ fn word(start: f64, end: f64, text: &str) -> Word {
         start,
         end,
         text: text.into(),
+        probability: None,
     }
 }
 

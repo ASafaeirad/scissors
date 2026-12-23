@@ -100,6 +100,7 @@ impl ScissorsRoot {
             drag_drop_ui: DragDropUiState::default(),
             default_output_directory: persisted_settings.default_output_directory,
             persian_fillers: persisted_settings.persian_fillers,
+            technical_terms: persisted_settings.technical_terms,
             text_input_ui: ScissorsTextInputUiState::default(),
             source_metadata: SourceMetadataStore::default(),
             conversion_processes,
@@ -169,6 +170,7 @@ impl ScissorsRoot {
 
         persistence.save(&AppSettings {
             persian_fillers: self.persian_fillers.clone(),
+            technical_terms: self.technical_terms.clone(),
             ..AppSettings::from_runtime(
                 self.appearance,
                 1,

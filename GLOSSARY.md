@@ -24,6 +24,23 @@ _Avoid_: Detached audio
 **Track**:
 A timeline lane containing a clip. Selecting a track selects that clip's properties.
 
+**Livestream edit**:
+A review that turns one or more long clips on V1 into a shorter video. It stays off the timeline until its draft is applied, and is saved with the project.
+
+**Section**:
+A stretch of a livestream edit about one topic, reviewed on its own. Sections follow each other without gaps.
+_Avoid_: Chapter, segment
+
+**Suggestion**:
+A passage that could be removed, with a reason. Nothing is removed until the user decides so.
+
+**Draft**:
+What is left of a livestream edit after the cuts marked for removal.
+_Avoid_: Preview, export
+
+**Join**:
+The point in a draft where the footage on both sides of a cut meets.
+
 **Export queue**:
 Conversion jobs waiting to run or currently running.
 

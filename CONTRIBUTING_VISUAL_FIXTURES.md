@@ -80,6 +80,24 @@ the final GPUI rendering.
 | `cleanup-scanning` | One 12:34 clip 42% through transcription | Big percentage, time left, the three steps, **Stop scan**, the rules beside it, and the dimmed unscanned part of the strip. |
 | `cleanup-review` | A synthetic Persian talk with fillers, a restart («از دِو، از دِولاپر»), English terms, Persian digits, 161 pauses and one kept filler | Right-to-left transcript lines with pause pills, struck-out fillers, unsure marks, the dashed kept mark and the outlined current mark; rule panel counts, unsure card, time saved, the current suggestion card, and the cut strip in both themes. |
 | `cleanup-timeline` | The `cleanup-review` talk back in the editor, zoomed to the first 40 s, with a pause whose edges were dragged | The **Suggestions** toggle, the review bar, pause, filler and unsure patterns on V1, the dashed kept band, and the outlined current band with its edge grips in both themes. |
+| `livestream-menu` | The editor with two recordings on V1 | The **AI Assistant** menu with nothing saved. Click the button to open it. |
+| `livestream-return` | The editor with a review in progress | The **AI Assistant** menu with **Resume review** on top. Click the button to open it. |
+| `livestream-setup` | Choosing recordings, a goal and words to listen for | Recording cards, the goal, the ready line with **Details**, and the words of this project and of other recordings. |
+| `livestream-missing` | The setup without a language model | The notice with its ways out, and the disabled **Start scan** with its reason. |
+| `livestream-scan` | A scan that found four sections so far | Percentage, time left, the five steps, and the sections that can already be opened. |
+| `livestream-stopped` | The same scan after Scissors closed | The notice with **Resume scan**. |
+| `livestream-scanned` | A finished scan | The summary with **Review words** and **Open sections**. |
+| `livestream-words` | Three unclear words, the first selected | The Persian line as heard and as suggested, the marked word, text sizes, the four answers and **Edit spelling**. |
+| `livestream-sections` | Three of seven sections reviewed | Draft length bars, progress boxes, the draft meter, the selected section, and the recording with its bands and boundaries. |
+| `livestream-changed` | Two sections edited on the timeline | The notice with **Check 2 sections again**. |
+| `livestream-review` | The second suggestion of a section | The queue, the player, the three decisions with their keys, the transcript around the cut, and the timeline with its grips. |
+| `livestream-compare` | The same suggestion beside its first version | Both pictures with their names and times. |
+| `livestream-finished` | The summary of a reviewed section | Its new length, the decisions and **Next**. |
+| `livestream-resumed` | A review opened again | The welcome line. |
+| `livestream-empty` | A section without suggestions | **Mark as reviewed**, and the timeline without a cut. |
+| `livestream-draft` | A finished draft with 24 joins | Its length, **Output speed**, the text on both sides of a join, the list of joins, and the draft's timeline. |
+| `livestream-evidence` | A draft where a cut relies on a passage that is cut too | The notice, the **Check** row and the dot on the timeline. |
+| `livestream-confirm` | The question before the draft goes to the timeline | Lengths, counts, the fade switch, and **Apply 24 cuts**. |
 | `m3-gallery` | Gallery of the `app::m3` components | Buttons, icon buttons, toggles, words, accents, segments, switches, checkboxes, sliders, progress, tags over footage, toast, fields, menus, presets and details in both themes. |
 | `project-timeline` | One library source reused on V1 and V2, plus audio clips on A1 and A2 | Toolbar (play, timecode, undo/redo, split, delete, Snap (S) to close gaps on the main track, Smart guides (G) to snap dragged and resized clip edges to other clips with guide lines, zoom slider, Fit), track headers with hide/mute/lock and the track menu, timecode ruler with playhead handle, scrollbar, status line, library import/add controls, instance selection, movement within and across tracks, trim handles, selected track speed at 2x, video thumbnails over a waveform band of the selected audio track (decoded from `/tmp/scissors_project_fixture/video.mp4` when present), and project timeline in both themes. Check Ctrl+wheel and touchpad pinch zoom, horizontal or Shift+wheel panning, and Fit. Zoom must keep the visible start time fixed and leave output duration unchanged; moving and trimming clips must keep the view scale stable. |
 | `project-import` | The `project-timeline` project with files held over the window | The library as a drop target, with the count of usable and skipped files. |
@@ -93,6 +111,10 @@ the final GPUI rendering.
 | `workspace-empty` | Empty workspace | Welcome/import screen, empty project timeline, primary and secondary import actions, and first-run visual balance. |
 | `workspace-audio` | Workspace with a selected audio source | Library card for audio media, audio metadata display, preview controls hidden for audio-only sources, and audio conversion defaults. |
 | `workspace-image` | Workspace with a selected image source | Library card for image media, image metadata display, image preview state, and image conversion defaults. |
+
+The `livestream-*` fixtures use a synthetic three-hour Persian stream. For pictures and sound they
+need `/tmp/scissors_project_fixture/Live coding, part 1.mkv` (1:32:10) and `Live coding, part 2.mkv`
+(1:27:50).
 
 ## Maintenance Checklist
 

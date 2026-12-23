@@ -7,10 +7,16 @@ pub(super) struct DecodeKey {
     pub(super) path: String,
     /// `None` selects the first stream of the decoded kind; `Some` is an absolute stream index.
     pub(super) stream: Option<u32>,
+    /// Where the decoded part starts in the source.
+    pub(super) start_millis: u64,
     pub(super) duration_millis: u64,
 }
 
 impl DecodeKey {
+    pub(super) const fn start(&self) -> f64 {
+        std::time::Duration::from_millis(self.start_millis).as_secs_f64()
+    }
+
     pub(super) const fn duration(&self) -> f64 {
         std::time::Duration::from_millis(self.duration_millis).as_secs_f64()
     }
@@ -46,12 +52,25 @@ pub(super) fn request<T: Send + Sync + 'static>(
     decode: fn(&DecodeKey) -> Option<T>,
     cx: &mut Context<ScissorsRoot>,
 ) -> Option<Arc<T>> {
+    request_from(path, stream, (0.0, duration), capacity, decode, cx)
+}
+
+/// Like [`request`], for the part of the source that starts at `start` and lasts `duration`.
+pub(super) fn request_from<T: Send + Sync + 'static>(
+    path: &str,
+    stream: Option<u32>,
+    (start, duration): (f64, f64),
+    capacity: usize,
+    decode: fn(&DecodeKey) -> Option<T>,
+    cx: &mut Context<ScissorsRoot>,
+) -> Option<Arc<T>> {
     if !duration.is_finite() || duration <= 0.0 {
         return None;
     }
     let key = DecodeKey {
         path: path.into(),
         stream,
+        start_millis: crate::numeric::rounded_f64_to_u64(start.max(0.0) * 1000.0),
         duration_millis: crate::numeric::rounded_f64_to_u64(duration * 1000.0),
     };
     if cx.try_global::<Cache<T>>().is_none() {

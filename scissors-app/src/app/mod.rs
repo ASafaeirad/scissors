@@ -17,6 +17,7 @@ mod input;
 mod inspector;
 mod labels;
 mod library;
+mod livestream;
 mod m3;
 mod media_assets;
 mod metadata;
@@ -238,6 +239,8 @@ pub struct ScissorsRoot {
     drag_drop_ui: DragDropUiState,
     default_output_directory: Option<std::path::PathBuf>,
     persian_fillers: String,
+    /// Technical words kept for every livestream scan, spelled as they should read.
+    technical_terms: Vec<String>,
     text_input_ui: ScissorsTextInputUiState,
     source_metadata: SourceMetadataStore,
     conversion_processes: ConversionProcessController,

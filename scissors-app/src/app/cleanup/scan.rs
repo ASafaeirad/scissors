@@ -27,11 +27,11 @@ pub(in crate::app) struct Status {
     /// Whether this scan transcribes speech.
     pub transcribes: bool,
     pub started: Instant,
-    pub(super) checkpoint: Option<Arc<Checkpoint>>,
+    pub(in crate::app) checkpoint: Option<Arc<Checkpoint>>,
 }
 
 impl Status {
-    pub(super) fn new(transcribes: bool) -> Self {
+    pub(in crate::app) fn new(transcribes: bool) -> Self {
         Self {
             step: 0,
             fraction: 0.0,
@@ -42,7 +42,7 @@ impl Status {
     }
 
     /// Completed fraction of the whole scan. Transcription takes most of it.
-    pub(super) fn overall(&self) -> f32 {
+    pub(in crate::app) fn overall(&self) -> f32 {
         let weights: [f32; 3] = if self.transcribes {
             [0.08, 0.88, 0.04]
         } else {
@@ -65,7 +65,7 @@ impl Status {
     }
 }
 
-pub(super) type Progress = Mutex<Status>;
+pub(in crate::app) type Progress = Mutex<Status>;
 
 fn status(active: &Weak<Progress>, step: usize, fraction: f32) {
     if let Some(progress) = active.upgrade()
@@ -78,7 +78,7 @@ fn status(active: &Weak<Progress>, step: usize, fraction: f32) {
 
 /// A completed pause scan or the last whole Whisper chunk of one V1 clip.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub(super) struct ClipScan {
+pub(in crate::app) struct ClipScan {
     pub audio: Audio,
     /// Position in the 16 kHz PCM, independent of temporary files.
     pub samples: u64,
@@ -87,14 +87,14 @@ pub(super) struct ClipScan {
 
 #[derive(Clone, Debug)]
 pub(in crate::app) struct Checkpoint {
-    pub(super) track: Arc<[MainClip]>,
-    pub(super) vocabulary: String,
-    pub(super) transcribes: bool,
-    pub(super) clips: Vec<Arc<ClipScan>>,
+    pub(in crate::app) track: Arc<[MainClip]>,
+    pub(in crate::app) vocabulary: String,
+    pub(in crate::app) transcribes: bool,
+    pub(in crate::app) clips: Vec<Arc<ClipScan>>,
 }
 
 impl Checkpoint {
-    pub(super) fn new(track: Vec<MainClip>, vocabulary: String, transcribes: bool) -> Self {
+    pub(in crate::app) fn new(track: Vec<MainClip>, vocabulary: String, transcribes: bool) -> Self {
         Self {
             clips: vec![Arc::default(); track.len()],
             track: track.into(),
@@ -148,14 +148,18 @@ impl Checkpoint {
     }
 }
 
-pub(super) struct Report {
+pub(in crate::app) struct Report {
     /// Pauses and words per V1 clip, relative to each clip's extracted audio.
     pub audio: Vec<Audio>,
     pub transcribed: bool,
     pub notice: Option<&'static str>,
 }
 
-pub(super) fn scan(
+#[expect(
+    clippy::too_many_lines,
+    reason = "The scan reads each clip, then transcribes what it found."
+)]
+pub(in crate::app) fn scan(
     checkpoint: &mut Checkpoint,
     gpu: bool,
     active: &Weak<Progress>,
@@ -168,7 +172,8 @@ pub(super) fn scan(
     }
     let dir = builder.prefix("scissors-speech-").tempdir()?;
     let track = checkpoint.track.clone();
-    let phrases = if checkpoint.transcribes {
+    let transcribes = checkpoint.transcribes;
+    let phrases = if transcribes {
         phrases(&checkpoint.vocabulary)
     } else {
         Vec::new()
@@ -192,10 +197,10 @@ pub(super) fn scan(
             let pcm = dir.path().join(format!("{index}.pcm"));
             // The shorter boundaries isolate brief hesitations. Reviewable
             // pauses are still filtered at half a second of project time.
-            let minimum = if phrases.is_empty() {
-                0.5 * clip.speed
-            } else {
+            let minimum = if transcribes {
                 (0.5 * clip.speed).min(0.14)
+            } else {
+                0.5 * clip.speed
             };
             let mut command = Command::new(crate::runtime_binaries::ffmpeg_executable());
             command
@@ -217,18 +222,18 @@ pub(super) fn scan(
                     "-af",
                     &format!("asetpts=PTS-STARTPTS,silencedetect=noise=-35dB:d={minimum:.6}"),
                 ]);
-            if phrases.is_empty() {
-                command.args(["-f", "null", "-"]);
-            } else {
+            if transcribes {
                 command
                     .args(["-ar", "16000", "-ac", "1", "-f", "s16le"])
                     .arg(&pcm);
+            } else {
+                command.args(["-f", "null", "-"]);
             }
             match run(&mut command, active, || Ok(())) {
                 Ok(log) => {
                     let data = Arc::make_mut(&mut checkpoint.clips[index]);
                     data.audio.pauses = pauses(&log);
-                    data.complete = phrases.is_empty();
+                    data.complete = !transcribes;
                     if data.complete {
                         checkpoint.publish(active);
                     }
@@ -242,12 +247,12 @@ pub(super) fn scan(
             }
         }
     }
-    let mut transcribed = finished && checkpoint.transcribes;
+    let mut spoken = finished && checkpoint.transcribes;
     if !finished && decoded.is_empty() && notice.is_none() {
         notice = Some("No unmuted V1 audio selected. Checked empty space only.");
-    } else if !phrases.is_empty() && !decoded.is_empty() {
+    } else if transcribes && !decoded.is_empty() {
         match transcribe(dir.path(), &decoded, checkpoint, &phrases, gpu, active) {
-            Ok(()) => transcribed = true,
+            Ok(()) => spoken = true,
             Err(Some(message)) => notice = Some(message),
             Err(None) => return Err(io::ErrorKind::Interrupted.into()),
         }
@@ -259,21 +264,14 @@ pub(super) fn scan(
             .iter()
             .map(|clip| clip.audio.clone())
             .collect(),
-        transcribed,
+        transcribed: spoken,
         notice,
     })
 }
 
-fn transcribe(
-    dir: &Path,
-    decoded: &[usize],
-    checkpoint: &mut Checkpoint,
-    phrases: &[String],
-    gpu: bool,
-    active: &Weak<Progress>,
-) -> Result<(), Option<&'static str>> {
-    status(active, 1, 0.0);
-    let mut command = std::env::var_os("SCISSORS_WHISPER_PYTHON").map_or_else(
+/// The interpreter that has Faster Whisper: the user's own, or one `uv` sets up.
+pub(in crate::app) fn whisper_python(gpu: bool) -> Command {
+    std::env::var_os("SCISSORS_WHISPER_PYTHON").map_or_else(
         || {
             let mut setup = Command::new("uv");
             setup.args([
@@ -291,7 +289,19 @@ fn transcribe(
             setup
         },
         Command::new,
-    );
+    )
+}
+
+fn transcribe(
+    dir: &Path,
+    decoded: &[usize],
+    checkpoint: &mut Checkpoint,
+    phrases: &[String],
+    gpu: bool,
+    active: &Weak<Progress>,
+) -> Result<(), Option<&'static str>> {
+    status(active, 1, 0.0);
+    let mut command = whisper_python(gpu);
     fs::write(dir.join("prompt.txt"), phrases.join("، "))
         .map_err(|_| Some("Cannot prepare Whisper vocabulary."))?;
     command

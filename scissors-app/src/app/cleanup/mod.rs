@@ -6,8 +6,8 @@ mod fixture;
 pub(super) mod model;
 mod review;
 mod saved;
-mod scan;
-mod screen;
+pub(super) mod scan;
+pub(super) mod screen;
 mod view;
 
 use super::{project::ClipPlacement, *};
@@ -17,7 +17,7 @@ use scissors_core::types::TimelineSource;
 use std::collections::HashSet;
 
 pub(super) use saved::SavedCleanup;
-pub(super) use view::{EdgeDrag, bands, suggestions_toggle, toolbar};
+pub(super) use view::{EdgeDrag, bands, dots, suggestions_toggle, toolbar};
 
 #[derive(Default)]
 pub(super) struct Cleanup {
@@ -195,7 +195,7 @@ impl ScissorsRoot {
 
     // A project opens before its clip probes finish. Missing metadata during that
     // window is not a timeline edit and must never discard the saved review.
-    fn cleanup_loading(&self) -> bool {
+    pub(super) fn cleanup_loading(&self) -> bool {
         let primary = self.project.tracks.primary();
         self.project.clips.iter().any(|clip| {
             clip.track == primary

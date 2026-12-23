@@ -309,6 +309,12 @@ pub struct TimelineSource {
     /// Hidden visual clips leave the picture but keep their audio.
     #[serde(default)]
     pub hidden: bool,
+    /// Picture and sound come up from black over this much project time. 0 starts at full.
+    #[serde(default)]
+    pub fade_in_millis: u64,
+    /// Picture and sound go down to black over this much project time at the end.
+    #[serde(default)]
+    pub fade_out_millis: u64,
     pub config: Box<ConversionConfig>,
 }
 
