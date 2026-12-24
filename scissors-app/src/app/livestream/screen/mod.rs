@@ -634,7 +634,12 @@ fn scrubbed(
                     }
                 }),
         );
-    m3::apply_accessible(lane, gpui::Role::Slider, label, true, None, &ui.scheme).aria_value(value)
+    // No focus ring: a click focuses the lane, and the playhead already shows where the keys act.
+    lane.role(gpui::Role::Slider)
+        .aria_label(label)
+        .aria_value(value)
+        .focusable()
+        .tab_stop(true)
 }
 
 /// A suggestion on a lane that shows `window` of the recording. Clicking it opens it.
