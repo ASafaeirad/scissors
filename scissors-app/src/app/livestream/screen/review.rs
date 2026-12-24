@@ -24,17 +24,16 @@ pub(super) fn screen(root: &mut ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpu
     root.project.livestream.place.cut = cut.map(|cut| cut.id);
     let cut = cut.filter(|_| !finished);
     let queue = queue(root, shown, cut, ui);
-    let top = columns().child(queue);
-    let top = if finished {
-        top.child(summary(shown, ui))
+    let player = player(root, shown, cut, ui);
+    let side = if finished {
+        summary(shown, ui)
     } else {
-        let player = player(root, shown, cut, ui);
-        let side = match cut {
+        match cut {
             Some(cut) => why(root, shown, cut, ui),
             None => nothing(ui),
-        };
-        top.child(player).child(side)
+        }
     };
+    let top = columns().child(queue).child(player).child(side);
     let timeline = timeline(root, shown, cut, ui);
     column().flex_1().gap(rem(GAP)).child(top).child(timeline)
 }
@@ -231,15 +230,9 @@ fn player(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) ->
             )
             .child(original(shown, ui)),
         (None, _) => div().justify_center().child(
-            ui.play(
-                "livestream-play-all",
-                "Play section",
-                shown.is_playing(Play::Section),
-                ButtonVariant::Tonal,
-                |root, _, cx| root.play_livestream_section(cx),
-            )
-            .flex_1()
-            .max_w(rem(340.0)),
+            ui.play_section("livestream-play-all", root, shown)
+                .flex_1()
+                .max_w(rem(340.0)),
         ),
     };
     let controls = controls
@@ -247,7 +240,9 @@ fn player(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) ->
         .flex_none()
         .items_center()
         .gap(rem(CONTROL_GAP))
-        .when(cut.is_some(), |row| row.child(speeds));
+        .when(cut.is_some() || livestream.finished, |row| {
+            row.child(speeds)
+        });
     let decisions = cut.map(|cut| decisions(shown, cut, ui));
     let width = ui.room(2.0f32.mul_add(GAP, LEFT + RIGHT));
     column()
@@ -843,13 +838,10 @@ fn summary(shown: &Shown, ui: &mut Ui) -> gpui::Div {
         |root, _, cx| root.close_livestream(cx),
     );
     pane(&scheme)
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .justify_center()
+        .flex_none()
+        .w(rem(RIGHT))
         .child(
-            column()
-                .w(rem(480.0))
+            scroll("livestream-reviewed-summary")
                 .gap(rem(20.0))
                 .child(
                     div()
@@ -917,9 +909,21 @@ fn timeline(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) 
         (Zoom::Recording, _) => (0.0, edit.duration),
         _ => (view.start, view.end),
     };
-    let span = (window.1 - window.0).max(1.0);
+    let span = (window.1 - window.0).max(f64::EPSILON);
     let at = |time: f64| (time - window.0) / span;
     let edges = cut.map(|cut| edges(cut, ui));
+    let play = cut.map(|_| {
+        let hint = ui.key_hint("Space", false);
+        ui.play(
+            "livestream-play-from-here",
+            "Play from here",
+            shown.is_playing(Play::FromPlayhead),
+            ButtonVariant::Tonal,
+            |root, _, cx| root.play_livestream_from_playhead(cx),
+        )
+        .flex_none()
+        .children(hint)
+    });
     let zooms = [
         ("Cut", Zoom::Cut),
         ("Section", Zoom::Section),
@@ -982,6 +986,11 @@ fn timeline(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) 
         .flat_map(|cut| [grip(cut, true, window, ui), grip(cut, false, window, ui)])
         .collect();
     let visible = shown.time >= window.0 && shown.time <= window.1;
+    let lane_label = match zoom {
+        Zoom::Cut => "Timeline around the cut",
+        Zoom::Section => "Section timeline",
+        Zoom::Recording => "Recording timeline",
+    };
     let dragged = area.clone();
     let lane = scrubbed(
         div()
@@ -1024,7 +1033,7 @@ fn timeline(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) 
             .when(visible, |lane| {
                 lane.child(playhead(at(shown.time), &scheme))
             }),
-        "Timeline around the cut",
+        lane_label,
         clock(shown.time),
         &area,
         current,
@@ -1049,9 +1058,11 @@ fn timeline(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) 
             div()
                 .flex()
                 .flex_none()
+                .flex_wrap()
                 .items_center()
                 .gap(rem(CONTROL_GAP))
                 .min_h(rem(40.0))
+                .children(play)
                 .children(edges)
                 .child(grow())
                 .child(m3::caption("Show", &scheme))

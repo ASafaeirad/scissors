@@ -343,10 +343,6 @@ fn saved(shown: &Shown, ui: &mut Ui) -> Vec<gpui::Stateful<gpui::Div>> {
         .collect()
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "The panel shows one section with everything that can be done to it."
-)]
 fn side(root: &mut ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
     let scheme = ui.scheme;
     let view = shown.section();
@@ -380,13 +376,7 @@ fn side(root: &mut ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
         )
         .flex_1();
     let play = ui
-        .play(
-            "livestream-play-section",
-            "Play section",
-            shown.is_playing(Play::Section),
-            ButtonVariant::Tonal,
-            |root, _, cx| root.play_livestream_section(cx),
-        )
+        .play_section("livestream-play-section", root, shown)
         .flex_1();
     let name = if root.project.livestream.naming.is_some() {
         rename(root, ui)

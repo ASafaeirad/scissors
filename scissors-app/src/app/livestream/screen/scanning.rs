@@ -69,9 +69,7 @@ fn progress(root: &ScissorsRoot, ui: &mut Ui) -> gpui::Div {
     let steps = scan::STEPS.into_iter().enumerate().map(|(index, name)| {
         let state = match index.cmp(&current) {
             std::cmp::Ordering::Less => "Done".to_owned(),
-            std::cmp::Ordering::Equal => {
-                format!("{:.0}%", (part.clamp(0.0, 1.0) * 100.0).floor())
-            }
+            std::cmp::Ordering::Equal => format!("{}%", progress_percent(part)),
             std::cmp::Ordering::Greater => "Next".to_owned(),
         };
         step(name, state, index == current, index > current, &scheme)
@@ -86,7 +84,7 @@ fn progress(root: &ScissorsRoot, ui: &mut Ui) -> gpui::Div {
                 .child(
                     div()
                         .m3_type(typography::DISPLAY_LARGE)
-                        .child(format!("{:.0}%", (livestream.fraction() * 100.0).floor())),
+                        .child(format!("{}%", progress_percent(livestream.fraction()))),
                 )
                 .child(
                     div()

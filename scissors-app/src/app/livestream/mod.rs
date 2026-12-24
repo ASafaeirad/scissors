@@ -52,6 +52,11 @@ fn many(count: usize, one: &str, more: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { more })
 }
 
+/// Whole percentage points completed. An empty sum can report negative zero.
+fn progress_percent(fraction: f32) -> u32 {
+    crate::numeric::f64_to_u32(f64::from(fraction.clamp(0.0, 1.0) * 100.0))
+}
+
 /// The lengths a finished video can aim for, in seconds.
 const GOALS: [(&str, Option<(f64, f64)>); 4] = [
     ("No goal", None),
@@ -105,6 +110,8 @@ enum Zoom {
 enum Play {
     Word,
     Section,
+    EditedSection,
+    FromPlayhead,
     /// A cut as the draft would play it.
     Joined,
     Original,
@@ -253,6 +260,14 @@ pub(super) struct Livestream {
 }
 
 impl Livestream {
+    fn previews_edited_section(&self, view: &model::SectionView) -> bool {
+        match self.screen() {
+            Screen::Review => self.finished,
+            Screen::Sections => view.progress == model::Progress::Done,
+            _ => false,
+        }
+    }
+
     pub(super) fn record_split(&mut self, left: &str, right: &str) {
         let Some(job) = self.job.as_mut() else { return };
         let layout = &job.layout;
@@ -1823,17 +1838,28 @@ impl ScissorsRoot {
         true
     }
 
-    /// Plays whatever the screen is about, as its first play button does.
+    /// Starts playback for the active screen when Space is pressed.
     fn play_livestream_here(&mut self, cx: &Context<Self>) {
-        match self.project.livestream.screen() {
+        let livestream = &self.project.livestream;
+        match livestream.screen() {
             Screen::Setup | Screen::Scan => {}
             Screen::Words => self.play_livestream_word(cx),
-            Screen::Review if self.project.livestream.cut().is_some() => {
-                self.play_livestream_cut(true, cx);
+            Screen::Review if !livestream.finished && livestream.cut().is_some() => {
+                self.play_livestream_from_playhead(cx);
             }
             Screen::Sections | Screen::Review => self.play_livestream_section(cx),
             Screen::Draft => self.play_livestream_draft(cx),
         }
+    }
+
+    fn play_livestream_from_playhead(&mut self, cx: &Context<Self>) {
+        let from = self.livestream_time();
+        let livestream = &mut self.project.livestream;
+        let Some(end) = livestream.edit().map(|edit| edit.duration) else {
+            return;
+        };
+        livestream.comparing = false;
+        self.play_livestream(Play::FromPlayhead, (from, end), &[], cx);
     }
 
     fn play_livestream_word(&mut self, cx: &Context<Self>) {
@@ -1850,10 +1876,16 @@ impl ScissorsRoot {
     fn play_livestream_section(&mut self, cx: &Context<Self>) {
         let time = self.livestream_time();
         let livestream = &self.project.livestream;
-        let Some(views) = livestream.edit().map(Edit::views) else {
+        let Some(edit) = livestream.edit() else {
             return;
         };
+        let views = edit.views();
         if let Some(view) = livestream.section(&views) {
+            if livestream.previews_edited_section(view) {
+                let skips = edit.removed();
+                self.play_livestream(Play::EditedSection, (view.start, view.end), &skips, cx);
+                return;
+            }
             let from = if view.contains(time) && time < view.end - 1.0 {
                 time
             } else {
