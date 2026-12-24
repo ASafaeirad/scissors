@@ -46,6 +46,9 @@ pub struct ShapedGlyph {
     /// The position of this glyph in its containing line.
     pub position: Point<Pixels>,
 
+    /// Offset applied when painting, independent of wrapping and hit testing.
+    pub paint_offset: Point<Pixels>,
+
     /// The index of this glyph in the original text.
     pub index: usize,
 
@@ -966,6 +969,7 @@ mod tests {
         ShapedGlyph {
             id: GlyphId(0),
             position: point(px(x), px(0.)),
+            paint_offset: Point::default(),
             index,
             is_emoji: false,
         }

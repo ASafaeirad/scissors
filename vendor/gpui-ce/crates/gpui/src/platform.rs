@@ -935,6 +935,7 @@ impl PlatformTextSystem for NoopTextSystem {
                 glyphs.push(ShapedGlyph {
                     id: glyph,
                     position: point(position, px(0.)),
+                    paint_offset: Point::default(),
                     index: ix,
                     is_emoji: glyph.0 == 2,
                 });

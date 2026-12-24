@@ -161,6 +161,7 @@ impl ShapedLine {
                     .map(|g| ShapedGlyph {
                         id: g.id,
                         position: point(g.position.x - x_offset, g.position.y),
+                        paint_offset: g.paint_offset,
                         index: g.index - byte_index,
                         is_emoji: g.is_emoji,
                     })
@@ -517,23 +518,25 @@ fn paint_line(
                 }
 
                 let max_glyph_bounds = Bounds {
-                    origin: glyph_origin,
+                    origin: glyph_origin + glyph.paint_offset,
                     size: max_glyph_size,
                 };
 
                 let content_mask = window.content_mask();
                 if max_glyph_bounds.intersects(&content_mask.bounds) {
-                    let vertical_offset = point(px(0.0), glyph.position.y);
+                    let paint_origin = max_glyph_bounds.origin
+                        + baseline_offset
+                        + point(px(0.0), glyph.position.y);
                     if glyph.is_emoji {
                         window.paint_emoji(
-                            glyph_origin + baseline_offset + vertical_offset,
+                            paint_origin,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
                         )?;
                     } else {
                         window.paint_glyph(
-                            glyph_origin + baseline_offset + vertical_offset,
+                            paint_origin,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
@@ -767,6 +770,7 @@ mod tests {
             .map(|&(index, x)| ShapedGlyph {
                 id: GlyphId(0),
                 position: point(px(x), px(0.0)),
+                paint_offset: Point::default(),
                 index,
                 is_emoji: false,
             })
@@ -859,18 +863,21 @@ mod tests {
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(0.0), px(0.0)),
+                                paint_offset: Point::default(),
                                 index: 0,
                                 is_emoji: false,
                             },
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(10.0), px(0.0)),
+                                paint_offset: Point::default(),
                                 index: 1,
                                 is_emoji: false,
                             },
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(20.0), px(0.0)),
+                                paint_offset: Point::default(),
                                 index: 2,
                                 is_emoji: false,
                             },
@@ -882,18 +889,21 @@ mod tests {
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(30.0), px(0.0)),
+                                paint_offset: Point::default(),
                                 index: 3,
                                 is_emoji: false,
                             },
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(40.0), px(0.0)),
+                                paint_offset: Point::default(),
                                 index: 4,
                                 is_emoji: false,
                             },
                             ShapedGlyph {
                                 id: GlyphId(0),
                                 position: point(px(50.0), px(0.0)),
+                                paint_offset: Point::default(),
                                 index: 5,
                                 is_emoji: false,
                             },
