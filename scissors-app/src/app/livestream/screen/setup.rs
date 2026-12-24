@@ -25,11 +25,7 @@ fn recordings(root: &ScissorsRoot, ui: &mut Ui) -> gpui::Div {
     let scheme = ui.scheme;
     let track = root.livestream_track();
     let skipped = &root.project.livestream.skipped_clips;
-    let chosen: Vec<_> = track
-        .iter()
-        .filter(|clip| !skipped.contains(&clip.id))
-        .cloned()
-        .collect();
+    let chosen = root.livestream_recordings();
     let summary = format!(
         "{}, {}",
         many(chosen.len(), "recording", "recordings"),
@@ -38,7 +34,14 @@ fn recordings(root: &ScissorsRoot, ui: &mut Ui) -> gpui::Div {
     let mut cards: Vec<_> = track
         .iter()
         .enumerate()
-        .map(|(index, clip)| recording(index, clip, !skipped.contains(&clip.id), ui))
+        .map(|(index, clip)| {
+            recording(
+                index,
+                clip,
+                clip.stream.is_some() && !skipped.contains(&clip.id),
+                ui,
+            )
+        })
         .collect();
     if cards.len() % 2 == 1 {
         cards.push(div().id("livestream-recording-none").flex_1());
@@ -137,27 +140,15 @@ fn recording(
     let id = clip.id.clone();
     let selector = format!("livestream-recording-{index}");
     let hover = scheme.surface_container_high;
-    let over = scheme.on_media_scrim;
+    let enabled = clip.stream.is_some();
     let check = div()
         .absolute()
         .left(rem(8.0))
         .top(rem(8.0))
-        .size(rem(28.0))
-        .flex()
-        .items_center()
-        .justify_center()
         .rounded(rem(shape::CORNER_SLIM))
-        .border_2()
-        .border_color(color(over))
-        .bg(color(if chosen { over } else { scheme.media_scrim }))
-        .when(chosen, |check| {
-            check.child(m3::m3_icon(
-                Symbol::Check,
-                false,
-                20.0,
-                color(scheme.media_scrim.with_alpha(1.0)),
-            ))
-        });
+        .bg(color(scheme.surface_container))
+        .p(rem(4.0))
+        .child(m3::checkbox_mark(chosen, enabled, &scheme));
     let card = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector)
@@ -170,8 +161,10 @@ fn recording(
         .pb(rem(12.0))
         .rounded(rem(shape::CORNER_SMALL))
         .bg(color(scheme.surface_container))
-        .hover(move |card| card.bg(color(hover)))
-        .cursor_pointer()
+        .when(enabled, |card| {
+            card.hover(move |card| card.bg(color(hover)))
+                .cursor_pointer()
+        })
         .child(
             div()
                 .relative()
@@ -212,6 +205,9 @@ fn recording(
                 .child(m3::caption(note.clone(), &scheme).truncate()),
         )
         .on_click(ui.listen(move |root, _, _| {
+            if !enabled {
+                return;
+            }
             let skipped = &mut root.project.livestream.skipped_clips;
             if !skipped.remove(&id) {
                 skipped.insert(id.clone());
@@ -221,7 +217,7 @@ fn recording(
         card,
         gpui::Role::CheckBox,
         format!("{name}, {note}"),
-        true,
+        enabled,
         None,
         &scheme,
     )
@@ -336,19 +332,36 @@ fn missing(root: &ScissorsRoot, lacks: machine::Lacks, ui: &mut Ui) -> gpui::Sta
     let again = ui.press(again, "livestream-check", !checking, |root, _, cx| {
         root.check_livestream_models(true, cx);
     });
-    let pauses = ui.button(
-        "livestream-only-pauses",
-        "Only remove pauses",
-        ButtonVariant::Tonal,
-        |root, _, cx| {
-            root.close_livestream(cx);
-            root.open_cleanup(cx);
-        },
-    );
-    notice
-        .action(again.bg(color(scheme.surface_container_highest)))
-        .action(pauses.bg(color(scheme.surface_container_highest)))
-        .build(&scheme)
+    let setup = matches!(root.project.cleanup.stage, cleanup::Stage::Setup);
+    let mut notice = notice.action(again);
+    if setup || matches!(root.project.cleanup.stage, cleanup::Stage::Reviewing(_)) {
+        let pauses = ui.button(
+            "livestream-only-pauses",
+            if setup {
+                "Only remove pauses"
+            } else {
+                "Open speech cleanup"
+            },
+            ButtonVariant::Tonal,
+            move |root, _, cx| {
+                let selection = root
+                    .livestream_recordings()
+                    .into_iter()
+                    .map(|clip| clip.id)
+                    .collect();
+                root.close_livestream(cx);
+                root.open_cleanup(cx);
+                if setup && matches!(root.project.cleanup.stage, cleanup::Stage::Setup) {
+                    let cleanup = &mut root.project.cleanup;
+                    cleanup.selection = Some(selection);
+                    cleanup.rules.pauses = true;
+                    cleanup.rules.fillers = false;
+                }
+            },
+        );
+        notice = notice.action(pauses);
+    }
+    notice.build(&scheme)
 }
 
 /// What is missing, naming the language model so it can also be pulled by hand.
@@ -487,7 +500,7 @@ fn chips(root: &ScissorsRoot, terms: Vec<String>, saved: bool, ui: &mut Ui) -> O
 }
 
 fn term_field(root: &mut ScissorsRoot, ui: &mut Ui) -> gpui::Div {
-    let kind = ScissorsTextInputKind::LivestreamTerm;
+    let kind = LivestreamField::Term;
     let value = root.project.livestream.term_draft.clone();
     let field = field(
         root,
@@ -513,13 +526,14 @@ fn term_field(root: &mut ScissorsRoot, ui: &mut Ui) -> gpui::Div {
 /// A text field of this editor.
 pub(super) fn field(
     root: &mut ScissorsRoot,
-    kind: ScissorsTextInputKind,
+    field: LivestreamField,
     id: &'static str,
     placeholder: &'static str,
     ui: &mut Ui,
 ) -> gpui::Stateful<gpui::Div> {
+    let kind = ScissorsTextInputKind::Livestream(field);
     let focus = root.ensure_text_input_focus(kind, ui.cx);
-    let value = root.livestream_draft(kind).to_owned();
+    let value = root.livestream_draft(field).to_owned();
     let focused = focus.is_focused(ui.window);
     let colors = m3::text_field_colors(focused, false, &ui.scheme);
     let input = input::m3_text_input(

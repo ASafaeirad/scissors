@@ -45,7 +45,11 @@ fn show(
         window.activate_window();
         let root = cx.new(|_| {
             let mut root = ScissorsRoot::new();
-            root.apply_livestream_fixture(stage);
+            root.apply_visual_fixture(Some(VisualFixture::Livestream(stage)));
+            // UI tests feed rechecks scripted local answers.
+            if !root.project.livestream.unfinished() {
+                root.project.livestream.ended = Ended::Paused;
+            }
             root
         });
         let focus = cx.focus_handle();
@@ -143,6 +147,11 @@ fn a_section_is_reviewed_with_the_keyboard_and_undone() {
     click(cx, "livestream-check-word");
     click(cx, "livestream-use");
     assert_eq!(read(&root, cx, |it| it.edit().unwrap().words_left()), 0);
+    root.update(cx, |root, _| {
+        let live = &mut root.project.livestream;
+        assert!(live.edit().unwrap().cut(11).unwrap().checking);
+        scan::tests::finish_checks(live);
+    });
     click(cx, "livestream-tabs-segment-1");
     click(cx, "livestream-review");
     for key in ["k", "k", "r", "r", "r"] {
@@ -231,4 +240,427 @@ fn a_livestream_survives_saving() {
     let text = serde_json::to_string(&saved).unwrap();
     let read: SavedLivestream = serde_json::from_str(&text).unwrap();
     assert_eq!(read, saved);
+}
+
+#[test]
+fn review_probe_deferred_term() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Review);
+    click(cx, "livestream-cut-10");
+    read(&root, cx, |it| {
+        assert_eq!(
+            it.edit().unwrap().state(it.cut().unwrap()),
+            model::State::Held
+        );
+    });
+    cx.simulate_keystrokes("l");
+    click(cx, "livestream-cut-10");
+    cx.simulate_keystrokes("r");
+    read(&root, cx, |it| {
+        let edit = it.edit().unwrap();
+        assert_eq!(edit.words_left(), 1);
+        assert_ne!(edit.cut(11).unwrap().decision, Some(Decision::Remove));
+    });
+}
+
+fn example_clip(id: &str, from: f64, to: f64, offset: u64) -> MainClip {
+    MainClip {
+        id: id.into(),
+        path: "x.mkv".into(),
+        stream: Some(1),
+        offset,
+        skip_gap: false,
+        length: crate::numeric::rounded_f64_to_u64((to - from) * 1000.0),
+        speed: 1.0,
+        ranges: vec![(from, to)],
+    }
+}
+#[test]
+fn review_probe_scope() {
+    let scanned = Layout::new(vec![example_clip("a", 0., 60., 0)]);
+    let track = [
+        example_clip("a", 0., 60., 0),
+        example_clip("b", 60., 120., 60000),
+    ];
+    let timeline = Timeline {
+        scanned: &scanned,
+        track: &track,
+    };
+    assert_eq!(timeline.clips(), HashSet::from(["a".to_owned()]));
+}
+#[test]
+fn review_probe_wrong_copy() {
+    let scanned = Layout::new(vec![example_clip("a", 0., 60., 0)]);
+    let track = [example_clip("b", 0., 60., 0)];
+    let timeline = Timeline {
+        scanned: &scanned,
+        track: &track,
+    };
+    assert_eq!(timeline.cuts(10., 20.), vec![]);
+}
+#[test]
+fn review_probe_evidence_lost() {
+    let mut root = ScissorsRoot::new();
+    root.apply_livestream_fixture(LivestreamFixture::Draft);
+    let edit = root.project.livestream.edit().unwrap();
+    let cut = edit
+        .cuts
+        .iter()
+        .find(|cut| (cut.start - 5895.0).abs() < 1e-6)
+        .unwrap();
+    let need = cut.need.as_ref().unwrap();
+    let gone = [(need.start, need.end)];
+    let remapped = edit.without(&gone, &gone);
+    let cut = remapped.cut(cut.id).unwrap();
+    assert!(
+        remapped.loose(cut) || cut.decision != Some(Decision::Remove),
+        "{cut:?}"
+    );
+}
+#[test]
+fn review_probe_whole_clip_cut() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
+    root.update(cx, |root, _| {
+        let edit = root.project.livestream.edit_mut().unwrap();
+        edit.cuts.truncate(1);
+        edit.cuts[0].start = 0.0;
+        edit.cuts[0].end = 5530.0;
+        root.project.livestream.speed = None;
+    });
+    click(cx, "livestream-apply-now");
+    root.read_with(cx, |root, _| {
+        assert!(
+            (root.project_duration() - 5270.0).abs() < 1e-6,
+            "{:?}",
+            root.project.error
+        );
+    });
+}
+#[test]
+fn review_probe_reopening_applied_footage() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
+    click(cx, "livestream-apply-now");
+    root.update(cx, |root, cx| {
+        root.sync_livestream();
+        root.open_livestream_sections(cx);
+        root.open_livestream_cut(9, false, cx);
+        root.decide_livestream_cut(Decision::Keep, cx);
+        let live = &root.project.livestream;
+        assert!(
+            live.changed().is_empty(),
+            "Keep triggered manual edit warning: {:?}",
+            live.changed()
+        );
+    });
+}
+
+#[test]
+fn review_probe_manual_speed() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
+    root.update(cx, |root, cx| {
+        let first = root.project.clips[0].id.clone();
+        let second = root.project.clips[1].id.clone();
+        assert!(root.set_project_clip_speed(&first, 2.0));
+        let edit = root.project.livestream.edit_mut().unwrap();
+        edit.cuts.truncate(1);
+        edit.cuts[0].start = 6000.0;
+        edit.cuts[0].end = 6030.0;
+        root.project.livestream.speed = None;
+        root.sync_livestream();
+        assert!(root.project.livestream.changed().is_empty());
+        root.apply_livestream(cx);
+        let speed = |id: &str| {
+            root.project
+                .clips
+                .iter()
+                .find(|c| c.id == id)
+                .unwrap()
+                .speed
+        };
+        assert_eq!((speed(&first), speed(&second)), (2.0, 1.0));
+    });
+}
+#[test]
+fn review_probe_fallback() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Missing);
+    click(cx, "livestream-only-pauses");
+    root.read_with(cx, |root, _| {
+        assert!(root.project.cleanup.open);
+        assert!(!root.project.cleanup.rules.fillers);
+    });
+}
+#[test]
+fn review_probe_distinct_languages() {
+    assert!(!model::same_word("C++", "C#"));
+}
+
+#[test]
+fn review_probe_assistant_menu_keyboard() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Menu);
+    click(cx, "timeline-cleanup");
+    cx.simulate_keystrokes("down enter");
+    root.read_with(cx, |root, _| assert!(root.project.cleanup.open));
+}
+#[test]
+fn review_probe_dispute_after_approval() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Draft);
+    root.update(cx, |root, cx| {
+        let term = root
+            .project
+            .livestream
+            .edit()
+            .unwrap()
+            .cut(11)
+            .unwrap()
+            .term
+            .unwrap();
+        root.select_livestream_term(term, cx);
+        root.settle_livestream_term(&Answer::Later, cx);
+        assert!(!root.livestream_cuts_left().contains(&11));
+    });
+}
+#[test]
+fn review_probe_no_unselected_playback() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Draft);
+    root.update(cx, |root, cx| {
+        assert!(root.add_library_clip("library-live-0"));
+        let mut clips = root.livestream_track();
+        let skipped = clips.remove(1);
+        let mut job = Job::new(Layout::new(clips), vec![]);
+        job.edit.pending.clear();
+        root.project.livestream.job = Some(job);
+        root.start_livestream_playback(Play::Draft, (0.0, 11060.0), &[], cx);
+        let playing = root.project.livestream.playing.as_ref().unwrap();
+        let start = Duration::from_millis(skipped.offset).as_secs_f64();
+        let end = Duration::from_millis(skipped.offset + skipped.length).as_secs_f64();
+        assert!(
+            playing
+                .remaining
+                .iter()
+                .all(|&(a, b)| b <= start || a >= end)
+                && playing.stop <= start,
+            "{playing:?}, unselected: {start}–{end}"
+        );
+    });
+}
+#[test]
+fn review_probe_non_uniform_retime_export() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
+    root.update(cx, |root, cx| {
+        let first = root.project.clips[0].id.clone();
+        let second = root.project.clips[1].id.clone();
+        assert!(root.set_project_clip_speed(&first, 3.0));
+        let edit = root.project.livestream.edit_mut().unwrap();
+        edit.cuts.truncate(1);
+        edit.cuts[0].start = 6000.0;
+        edit.cuts[0].end = 6030.0;
+        root.project.livestream.speed = None;
+        root.sync_livestream();
+        root.apply_livestream(cx);
+        let speed = root
+            .project
+            .clips
+            .iter()
+            .find(|c| c.id == second)
+            .unwrap()
+            .speed;
+        let dir = tempfile::tempdir().unwrap();
+        assert!((speed - 1.0).abs() < 1e-6);
+        let write = root
+            .project_snapshot()
+            .write(&dir.path().join("draft.scissors"));
+        assert!(write.is_ok(), "failed to save at speed {speed}: {write:?}");
+    });
+}
+
+#[test]
+fn review_probe_wrong_copy_apply() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
+    root.update(cx, |root, cx| {
+        assert!(root.add_library_clip("library-live-0"));
+        let first = root.project.clips[0].id.clone();
+        let live = &mut root.project.livestream;
+        live.speed = None;
+        let job = live.job.as_mut().unwrap();
+        job.layout = Arc::new(Layout::new(vec![job.layout.clips[0].clone()]));
+        job.edit.duration = job.layout.duration;
+        job.edit.cuts.truncate(1);
+        job.edit.sections.truncate(1);
+        assert!(root.remove_project_clip(&first));
+        root.sync_livestream();
+        assert!(!root.project.livestream.changed().is_empty());
+        let before = root.project_duration();
+        root.apply_livestream(cx);
+        assert!(
+            (before - root.project_duration()).abs() < 1e-6,
+            "a different copy was cut"
+        );
+    });
+}
+
+#[test]
+fn an_overlapping_join_opens_each_contributing_cut() {
+    for (selector, expected) in [
+        ("livestream-change-decision-1", 1),
+        ("livestream-change-decision-2", 2),
+    ] {
+        let mut app = TestAppContext::single();
+        let (root, cx) = show(&mut app, LivestreamFixture::Draft);
+        root.update(cx, |root, _| {
+            let live = &mut root.project.livestream;
+            live.place.join = 0;
+            let edit = live.edit_mut().unwrap();
+            edit.cuts[0].end = edit.cuts[1].start + 1.0;
+        });
+        click(cx, selector);
+        read(&root, cx, |live| {
+            assert_eq!(live.screen(), Screen::Review);
+            assert_eq!(live.place.cut, Some(expected));
+        });
+    }
+}
+
+#[test]
+fn review_time_filters_and_zoom_survive_reopening() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Review);
+    root.update(cx, |root, cx| {
+        let live = &mut root.project.livestream;
+        live.filter = Filter::Open;
+        live.list = Filter::Later;
+        live.zoom = Zoom::Recording;
+        root.seek_livestream(3194.5, cx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review.scissors");
+        root.project_snapshot().write(&path).unwrap();
+        let mut reopened = ScissorsRoot::new();
+        reopened
+            .replace_project(
+                path.clone(),
+                project_file::ProjectFile::read(&path).unwrap(),
+            )
+            .unwrap();
+        let live = &reopened.project.livestream;
+        assert_eq!(
+            (live.filter, live.list, live.zoom),
+            (Filter::Open, Filter::Later, Zoom::Recording)
+        );
+        assert_eq!(live.place.cut, Some(9));
+        assert_eq!(live.resume_at, Some(3194.5));
+        root.close_livestream(cx);
+        root.seek_livestream(10.0, cx);
+        root.resume_livestream(cx);
+        assert!((root.livestream_time() - 3194.5).abs() < 0.01);
+    });
+}
+
+#[test]
+fn kept_source_time_survives_splits_and_a_new_scan() {
+    let mut original = Job::new(Layout::new(vec![example_clip("a", 0.0, 100.0, 0)]), vec![]);
+    let mut cut = model::tests::cut(1, 20.0, 80.0);
+    cut.decision = Some(Decision::Keep);
+    original.edit.cuts.push(cut);
+    Arc::make_mut(&mut original.layout)
+        .descendants
+        .insert("b".into(), "a".into());
+    let mut next = Job::new(
+        Layout::new(vec![
+            example_clip("duplicate", 0.0, 100.0, 0),
+            example_clip("a", 10.0, 40.0, 100_000),
+            example_clip("b", 60.0, 100.0, 130_000),
+        ]),
+        vec![],
+    );
+    next.preserve_kept(&original);
+    assert_eq!(next.edit.cuts.len(), 1);
+    assert_eq!(next.edit.cuts[0].range(), (110.0, 150.0));
+    assert_eq!(next.edit.cuts[0].decision, Some(Decision::Keep));
+}
+
+#[test]
+fn an_invalid_second_cut_rolls_back_the_whole_draft() {
+    let mut root = ScissorsRoot::new();
+    root.apply_livestream_fixture(LivestreamFixture::Draft);
+    let before = root.project_snapshot();
+    let track = root.livestream_track();
+    let scanned = &root.project.livestream.job.as_ref().unwrap().layout;
+    let timeline = Timeline {
+        scanned,
+        track: &track,
+    };
+    let mut items = timeline.cuts(2.0, 9.0);
+    let mut invalid = items[0].clone();
+    invalid.clip = "missing".into();
+    items.push(invalid);
+    let selected = timeline.clips();
+    assert_eq!(
+        root.timeline_editor()
+            .apply_draft(&items, 1.10, &selected, &[]),
+        0
+    );
+    assert_eq!(root.project_snapshot(), before);
+    assert!(!root.undo_timeline_edit());
+}
+
+#[test]
+fn the_saved_draft_keeps_its_split_descendants_and_speed() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
+    click(cx, "livestream-apply-now");
+    root.update(cx, |root, _| {
+        let live = &root.project.livestream;
+        assert!((live.multiplier() - 1.0).abs() < 1e-6);
+        let saved = live.saved(root.project.clips.iter()).unwrap();
+        let clips = root
+            .project
+            .clips
+            .with_instances(&root.file_queue)
+            .map(|(clip, instance)| project::ClipState {
+                placement: clip.clone(),
+                instance: instance.clone(),
+                metadata: None,
+            })
+            .collect::<Vec<_>>();
+        let mut restored = saved.restore(&clips).unwrap();
+        let timeline = Timeline {
+            scanned: &restored.job.as_ref().unwrap().layout,
+            track: &root.livestream_track(),
+        };
+        assert_eq!(timeline.clips().len(), clips.len());
+        assert!(!timeline.needs_rescan());
+        restored.removed = timeline.removed();
+        assert!(restored.changed().is_empty());
+        assert!((restored.multiplier() - 1.0).abs() < 1e-6);
+        assert!(root.undo_timeline_edit());
+        assert!((root.project.livestream.multiplier() - 1.1).abs() < 1e-6);
+        assert!(root.redo_timeline_edit());
+        assert!((root.project.livestream.multiplier() - 1.0).abs() < 1e-6);
+    });
+}
+
+#[test]
+fn the_keyboard_can_reach_saved_actions_and_the_last_menu_item() {
+    for (keys, then) in [("down enter", Some(Screen::Sections)), ("end enter", None)] {
+        let mut app = TestAppContext::single();
+        let (root, cx) = show(&mut app, LivestreamFixture::Return);
+        click(cx, "timeline-cleanup");
+        cx.simulate_keystrokes(keys);
+        root.read_with(cx, |root, _| {
+            if let Some(screen) = then {
+                assert!(root.project.livestream.open);
+                assert_eq!(root.project.livestream.screen(), screen);
+            } else {
+                assert!(root.project.cleanup.open);
+            }
+        });
+    }
 }

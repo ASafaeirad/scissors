@@ -17,6 +17,7 @@ use super::{
     project_playhead::PlayheadChange,
     *,
 };
+use input::LivestreamField;
 use layout::{Layout, Timeline};
 use model::{Answer, Cut, Decision, Edit, Id, Section, SectionView};
 use scan::Job;
@@ -78,7 +79,7 @@ enum Screen {
 }
 
 /// Which rows a list shows.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Filter {
     #[default]
     All,
@@ -91,7 +92,7 @@ impl Filter {
 }
 
 /// How much of the recording the review timeline shows.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Zoom {
     #[default]
     Cut,
@@ -118,7 +119,7 @@ enum Play {
 struct Playing {
     play: Play,
     stop: f64,
-    skips: Vec<(f64, f64)>,
+    remaining: std::collections::VecDeque<(f64, f64)>,
 }
 
 /// How to take back the last change.
@@ -137,6 +138,7 @@ enum Undo {
 
 #[derive(Clone, Debug)]
 struct Said {
+    scheduled: std::cell::Cell<bool>,
     text: String,
     undo: Option<Undo>,
     since: Instant,
@@ -223,6 +225,7 @@ pub(super) struct Livestream {
     // The timeline since the scan
     /// Recording ranges that no longer play.
     removed: Vec<(f64, f64)>,
+    needs_rescan: bool,
     synced: Option<u64>,
     // Review
     filter: Filter,
@@ -239,6 +242,10 @@ pub(super) struct Livestream {
     said: Option<Said>,
     // Draft
     speed: Option<f64>,
+    /// Last output factor written to the timeline, independent of manual placement speeds.
+    pub(super) applied_speed: Option<f64>,
+    pub(super) generation: u64,
+    resume_at: Option<f64>,
     fade: bool,
     confirming: bool,
     applied: Option<Applied>,
@@ -246,6 +253,27 @@ pub(super) struct Livestream {
 }
 
 impl Livestream {
+    pub(super) fn record_split(&mut self, left: &str, right: &str) {
+        let Some(job) = self.job.as_mut() else { return };
+        let layout = &job.layout;
+        let origin = layout.descendants.get(left).cloned().or_else(|| {
+            layout
+                .clips
+                .iter()
+                .any(|clip| clip.id == left)
+                .then(|| left.to_owned())
+        });
+        if let Some(origin) = origin {
+            Arc::make_mut(&mut job.layout)
+                .descendants
+                .insert(right.to_owned(), origin);
+        }
+    }
+
+    fn multiplier(&self) -> f64 {
+        self.speed() / self.applied_speed.unwrap_or(1.0)
+    }
+
     const fn screen(&self) -> Screen {
         if self.setup || self.job.is_none() {
             Screen::Setup
@@ -326,6 +354,7 @@ impl Livestream {
 
     fn say(&mut self, text: impl Into<String>, undo: Option<Undo>) {
         self.said = Some(Said {
+            scheduled: std::cell::Cell::new(false),
             text: text.into(),
             undo,
             since: Instant::now(),
@@ -338,6 +367,26 @@ impl Livestream {
 
     fn is_playing(&self, play: Play) -> bool {
         self.playing.as_ref().is_some_and(|it| it.play == play)
+    }
+
+    fn already_applied(&self, id: Id) -> bool {
+        self.edit()
+            .and_then(|edit| edit.cut(id))
+            .is_some_and(|cut| {
+                let (start, end) = cut.range();
+                end - start - model::covered(&self.removed, start, end) <= 0.1
+            })
+    }
+
+    fn locked_passage(&mut self, id: Id) -> bool {
+        if !self.already_applied(id) {
+            return false;
+        }
+        self.say(
+            "Already cut. Undo on the timeline to restore this passage.",
+            None,
+        );
+        true
     }
 
     /// Takes what the running scan found since the last look. Everything the user decided
@@ -355,7 +404,7 @@ impl Livestream {
         };
         let found = Arc::unwrap_or_clone(found);
         let edit = &mut job.edit;
-        let reworded =
+        let mut reworded =
             !Arc::ptr_eq(&edit.words, &found.edit.words) || edit.fixes != found.edit.fixes;
         let answered = std::mem::take(&mut edit.terms);
         edit.terms = found
@@ -363,20 +412,43 @@ impl Livestream {
             .terms
             .into_iter()
             .map(|mut term| {
-                if let Some(mine) = answered.iter().find(|mine| mine.id == term.id) {
+                if let Some(mine) = answered
+                    .iter()
+                    .find(|mine| mine.id == term.id && mine.answer.is_some())
+                {
                     term.answer.clone_from(&mine.answer);
                 }
                 term
             })
             .collect();
+        reworded |= edit.terms != answered;
         edit.words = found.edit.words;
         edit.fixes = found.edit.fixes;
         if edit.sections.is_empty() {
             edit.sections = found.edit.sections;
         }
+        for mine in edit.cuts.iter_mut().filter(|cut| cut.checking) {
+            if let Some(checked) = found
+                .edit
+                .cuts
+                .iter()
+                .find(|cut| cut.id == mine.id && !cut.checking)
+            {
+                mine.checking = false;
+                if checked.decision == Some(Decision::Keep) && mine.decision.is_none() {
+                    mine.decision = checked.decision;
+                    mine.reason.clone_from(&checked.reason);
+                }
+            }
+        }
         let known: HashSet<Id> = edit.cuts.iter().map(|cut| cut.id).collect();
-        let new = found.edit.cuts.into_iter();
-        edit.cuts.extend(new.filter(|cut| !known.contains(&cut.id)));
+        let new: Vec<_> = found
+            .edit
+            .cuts
+            .into_iter()
+            .filter(|cut| !known.contains(&cut.id) && !edit.conflicts_with_decisions(cut))
+            .collect();
+        edit.cuts.extend(new);
         edit.cuts.sort_by(|a, b| a.start.total_cmp(&b.start));
         edit.pending = found.edit.pending;
         job.notes = found.notes;
@@ -411,11 +483,12 @@ impl ScissorsRoot {
         let Some(job) = &livestream.job else {
             return;
         };
-        livestream.removed = Timeline {
+        let timeline = Timeline {
             scanned: &job.layout,
             track: &track,
-        }
-        .removed();
+        };
+        livestream.needs_rescan = timeline.needs_rescan();
+        livestream.removed = timeline.removed();
         livestream.synced = Some(revision);
     }
 
@@ -431,7 +504,7 @@ impl ScissorsRoot {
     }
 
     /// The recording time at the playhead.
-    fn livestream_time(&self) -> f64 {
+    pub(super) fn livestream_time(&self) -> f64 {
         let Some(job) = &self.project.livestream.job else {
             return 0.0;
         };
@@ -473,7 +546,15 @@ impl ScissorsRoot {
         if livestream.place.screen == Screen::Review {
             livestream.welcome = !livestream.finished && livestream.place.cut.is_some();
         }
-        self.show_livestream(cx);
+        if let Some(time) = livestream
+            .resume_at
+            .take()
+            .filter(|_| livestream.place.screen == Screen::Review)
+        {
+            self.seek_livestream(time, cx);
+        } else {
+            self.show_livestream(cx);
+        }
     }
 
     /// Opens the list of sections, or the scan when there are none yet.
@@ -491,6 +572,9 @@ impl ScissorsRoot {
     pub(super) fn close_livestream(&mut self, cx: &Context<Self>) {
         self.stop_livestream_playback(cx);
         self.commit_livestream_drafts(cx);
+        if self.project.livestream.screen() == Screen::Review {
+            self.project.livestream.resume_at = Some(self.livestream_time());
+        }
         let livestream = &mut self.project.livestream;
         livestream.open = false;
         livestream.said = None;
@@ -504,6 +588,7 @@ impl ScissorsRoot {
         self.commit_livestream_drafts(cx);
         let livestream = &mut self.project.livestream;
         livestream.setup = false;
+        livestream.resume_at = None;
         livestream.place.screen = screen;
         livestream.said = None;
         livestream.finished = false;
@@ -627,45 +712,45 @@ impl ScissorsRoot {
             scanned: &job.layout,
             track: &track,
         };
-        let (Some(from), Some(stop)) = (timeline.project(start), timeline.project(end)) else {
+        if timeline.needs_rescan() {
+            self.project.livestream.say(
+                "The timeline contains new or overlapping footage. Start a new scan.",
+                None,
+            );
+            return;
+        }
+        let mut remaining: std::collections::VecDeque<_> =
+            timeline.playback(start, end, skips).into();
+        let Some((from, stop)) = remaining.pop_front() else {
             return;
         };
-        let skips = skips
-            .iter()
-            .filter_map(|&(a, b)| Some((timeline.project(a)?, timeline.project(b)?)))
-            .filter(|(a, b)| b - a > 0.02)
-            .collect();
         self.command_livestream(from, true, cx);
-        self.project.livestream.playing = Some(Playing { play, stop, skips });
+        self.project.livestream.playing = Some(Playing {
+            play,
+            stop,
+            remaining,
+        });
     }
 
-    /// Ends or jumps playback at the times the button promised.
     pub(super) fn check_livestream_preview(&mut self, cx: &Context<Self>) {
-        let Some(playing) = &self.project.livestream.playing else {
+        let Some(playing) = self.project.livestream.playing.as_ref() else {
             return;
         };
         let time = self.preview_ui.playback.current_time();
-        if !self.preview_ui.playback.is_playing() {
-            self.project.livestream.playing = None;
-        } else if time >= playing.stop {
-            let next = playing.play == Play::Joins;
-            self.stop_livestream_playback(cx);
-            if next {
-                let join = self.project.livestream.place.join + 1;
-                self.play_livestream_join(join, cx);
+        if time >= playing.stop - 0.01 {
+            let mut playing = playing.clone();
+            if let Some((from, to)) = playing.remaining.pop_front() {
+                playing.stop = to;
+                self.command_livestream(from, true, cx);
+                self.project.livestream.playing = Some(playing);
+            } else {
+                self.stop_livestream_playback(cx);
+                if playing.play == Play::Joins {
+                    self.play_livestream_join(self.project.livestream.place.join + 1, cx);
+                }
             }
-        } else if let Some(&(_, to)) = playing
-            .skips
-            .iter()
-            .find(|(from, to)| time >= *from && time < *to - 0.01)
-        {
-            let playing = playing.clone();
-            self.apply_preview_media_command(
-                PlaybackMediaCommand::seek_and_play(to),
-                true,
-                Some(cx),
-            );
-            self.project.livestream.playing = Some(playing);
+        } else if !self.preview_ui.playback.is_playing() {
+            self.project.livestream.playing = None;
         }
     }
 
@@ -745,6 +830,7 @@ impl ScissorsRoot {
                         Ok(report) => report,
                         Err(message) => {
                             livestream.said = Some(Said {
+                                scheduled: std::cell::Cell::new(false),
                                 text: message,
                                 undo: None,
                                 since: Instant::now(),
@@ -772,7 +858,7 @@ impl ScissorsRoot {
     fn livestream_recordings(&self) -> Vec<MainClip> {
         let skipped = &self.project.livestream.skipped_clips;
         let mut track = self.livestream_track();
-        track.retain(|clip| !skipped.contains(&clip.id));
+        track.retain(|clip| clip.stream.is_some() && !skipped.contains(&clip.id));
         track
     }
 
@@ -830,7 +916,7 @@ impl ScissorsRoot {
     // ---- Scan
 
     fn new_livestream_scan(&mut self, cx: &Context<Self>) {
-        self.commit_livestream_draft(ScissorsTextInputKind::LivestreamTerm, cx);
+        self.commit_livestream_draft(LivestreamField::Term, cx);
         if self.livestream_blocked().is_some() {
             return;
         }
@@ -839,16 +925,23 @@ impl ScissorsRoot {
         for clip in &mut clips {
             clip.skip_gap = false;
         }
-        let job = Job::new(Layout::new(clips), self.livestream_vocabulary());
+        let mut job = Job::new(Layout::new(clips), self.livestream_vocabulary());
+        if let Some(previous) = &self.project.livestream.job {
+            job.preserve_kept(previous);
+        }
         self.stop_livestream_playback(cx);
         let livestream = &mut self.project.livestream;
         livestream.setup = false;
         livestream.place = Place::default();
         livestream.job = Some(job);
+        livestream.needs_rescan = false;
         livestream.scanning = None;
         livestream.synced = None;
         livestream.removed = Vec::new();
         livestream.speed = None;
+        livestream.applied_speed = None;
+        livestream.generation = livestream.generation.wrapping_add(1);
+        livestream.resume_at = None;
         livestream.fade = false;
         livestream.filter = Filter::All;
         livestream.list = Filter::All;
@@ -914,7 +1007,7 @@ impl ScissorsRoot {
                 match result {
                     Ok(()) => {
                         if std::mem::take(&mut livestream.rechecking) {
-                            livestream.say("Checked again. Your decisions are unchanged", None);
+                            livestream.say("Checked again. Review any reopened suggestions", None);
                         }
                     }
                     Err(scan::Stop::Interrupted) => livestream.ended = Ended::Paused,
@@ -947,7 +1040,7 @@ impl ScissorsRoot {
         let track = self.livestream_track();
         let livestream = &mut self.project.livestream;
         let removed = model::union(livestream.removed.clone());
-        if livestream.scanning.is_some() || changed.is_empty() {
+        if livestream.needs_rescan || livestream.scanning.is_some() || changed.is_empty() {
             return;
         }
         let Some(job) = &mut livestream.job else {
@@ -983,39 +1076,61 @@ impl ScissorsRoot {
         self.show_livestream(cx);
     }
 
-    fn settle_livestream_term(&mut self, answer: Answer, cx: &Context<Self>) {
+    fn settle_livestream_term(&mut self, answer: &Answer, cx: &Context<Self>) {
+        self.answer_livestream_terms(answer, false, cx);
+    }
+
+    fn answer_livestream_terms(&mut self, answer: &Answer, all: bool, cx: &Context<Self>) {
         self.stop_livestream_playback(cx);
         let livestream = &mut self.project.livestream;
+        livestream.absorb();
         let Some((job, id)) = livestream.job.as_mut().zip(livestream.place.term) else {
             return;
         };
         let edit = &mut job.edit;
-        let Some(term) = edit.terms.iter_mut().find(|term| term.id == id) else {
-            return;
+        let Some(term) = edit.term(id) else { return };
+        let had = term.answer.is_some();
+        let ids = if all {
+            edit.matching_terms(id)
+        } else {
+            vec![id]
         };
-        let had = term.answer.replace(answer).is_some();
-        let spelling = term.spelling().map(str::to_owned);
+        let mut changed = Vec::new();
+        for term in edit.terms.iter_mut().filter(|term| ids.contains(&term.id)) {
+            let before = term.spelling().map(str::to_owned);
+            let settled = term.settled();
+            term.answer = Some(answer.clone());
+            if !job.notes.rechecked
+                || before.as_deref() != term.spelling()
+                || settled && !term.settled()
+            {
+                changed.push(term.id);
+            }
+        }
+        let spelling = edit
+            .term(id)
+            .and_then(model::Term::spelling)
+            .map(str::to_owned);
         edit.rebuild_lines();
         let next = edit
             .terms
             .iter()
             .find(|term| term.answer.is_none())
             .map(|term| term.id);
-        let used = edit
-            .cuts
-            .iter()
-            .filter(|cut| cut.term == Some(id) && cut.decision.is_some())
-            .count();
         livestream.spelling = None;
-        if had && used > 0 {
-            livestream.say(
-                format!(
-                    "{} this word. Look at {} again",
-                    many(used, "decided suggestion uses", "decided suggestions use"),
-                    if used == 1 { "it" } else { "them" }
-                ),
-                None,
-            );
+        let mut restart = false;
+        if !changed.is_empty() {
+            // The old worker owns a transcript snapshot. Detach it before publishing this one.
+            livestream.scanning = None;
+            let affected = job.reconsider(&changed, &livestream.removed);
+            restart = !job.finished() && livestream.ended != Ended::Paused;
+            if affected {
+                livestream.finished = false;
+                livestream.say(
+                    "The wording changed. Affected cuts need a new check before removal.",
+                    None,
+                );
+            }
         }
         let remember = std::mem::take(&mut livestream.remember);
         if remember
@@ -1024,6 +1139,9 @@ impl ScissorsRoot {
         {
             self.technical_terms.push(spelling);
             self.save_livestream_terms();
+        }
+        if restart {
+            self.start_livestream_scan(cx);
         }
         if let Some(next) = next
             && !had
@@ -1141,6 +1259,13 @@ impl ScissorsRoot {
     fn decide_livestream_cut(&mut self, decision: Decision, cx: &Context<Self>) {
         self.stop_livestream_playback(cx);
         let livestream = &mut self.project.livestream;
+        if livestream
+            .place
+            .cut
+            .is_some_and(|id| livestream.locked_passage(id))
+        {
+            return;
+        }
         let Some((job, id)) = livestream.job.as_mut().zip(livestream.place.cut) else {
             return;
         };
@@ -1148,7 +1273,7 @@ impl ScissorsRoot {
         let Some(cut) = edit.cut(id) else {
             return;
         };
-        if decision == Decision::Remove && edit.waits_for(cut).is_some() {
+        if decision == Decision::Remove && (cut.checking || edit.waits_for(cut).is_some()) {
             return;
         }
         let before = cut.decision;
@@ -1305,6 +1430,9 @@ impl ScissorsRoot {
             return;
         };
         let (id, (from, to)) = (cut.id, cut.range());
+        if livestream.locked_passage(id) {
+            return;
+        }
         let time = time.round();
         if let Some(edit) = livestream.edit_mut() {
             if start {
@@ -1321,14 +1449,21 @@ impl ScissorsRoot {
     fn reset_livestream_edges(&mut self, cx: &Context<Self>) {
         self.stop_livestream_playback(cx);
         let livestream = &mut self.project.livestream;
+        if livestream
+            .place
+            .cut
+            .is_some_and(|id| livestream.locked_passage(id))
+        {
+            return;
+        }
         if let Some((edit, id)) = livestream
             .job
             .as_mut()
             .map(|job| &mut job.edit)
             .zip(livestream.place.cut)
-            && let Some(cut) = edit.cut_mut(id)
+            && let Some(cut) = edit.cut(id)
         {
-            cut.edges = None;
+            edit.set_edges(id, cut.start, cut.end);
         }
     }
 
@@ -1362,6 +1497,9 @@ impl ScissorsRoot {
     /// Keeps the passage of a join that relies on something else that is cut.
     fn keep_livestream_passage(&mut self, id: Id, cx: &Context<Self>) {
         let livestream = &mut self.project.livestream;
+        if livestream.locked_passage(id) {
+            return;
+        }
         let join = livestream.place.join;
         let Some(cut) = livestream.edit_mut().and_then(|edit| edit.cut_mut(id)) else {
             return;
@@ -1383,7 +1521,7 @@ impl ScissorsRoot {
         };
         edit.cuts
             .iter()
-            .filter(|cut| cut.decision == Some(Decision::Remove))
+            .filter(|cut| edit.approved(cut))
             .filter(|cut| {
                 let (start, end) = cut.range();
                 end - start - model::covered(&livestream.removed, start, end) > 0.1
@@ -1415,7 +1553,7 @@ impl ScissorsRoot {
             .collect();
         let reviewed: HashSet<String> = timeline.clips();
         // A draft applied before can already play faster. Only the difference is added.
-        let speed = livestream.speed() / timeline.speed();
+        let speed = livestream.multiplier();
         let starts = if livestream.fade {
             job.edit
                 .views()
@@ -1427,31 +1565,36 @@ impl ScissorsRoot {
             Vec::new()
         };
         let before = job.layout.duration;
-        let after = job.edit.draft_length() / livestream.speed();
+        if timeline.needs_rescan()
+            || items.is_empty()
+            || !livestream.changed().is_empty()
+            || cuts == 0
+        {
+            return;
+        }
+        let after = timeline
+            .playback(0.0, before, &job.edit.removed())
+            .iter()
+            .map(|(a, b)| b - a)
+            .sum::<f64>()
+            / speed;
         let applied = self
             .timeline_editor()
             .apply_draft(&items, speed, &reviewed, &starts);
-        if applied < items.len() {
-            self.project.error = Some(if applied == 0 {
-                "Nothing was applied. Unlock V1 and check that its clips have loaded.".into()
-            } else {
-                format!(
-                    "Applied {applied} of {} cuts. Check the sections that changed for the rest.",
-                    items.len()
-                )
-            });
-            if applied == 0 {
-                return;
-            }
-        } else {
-            let text = format!(
+        if applied != items.len() {
+            self.project.error=Some("The draft could not be applied. Check the clips, speed and V1 lock. Nothing changed.".into());
+            return;
+        }
+        self.project.livestream.applied_speed = Some(self.project.livestream.speed());
+        self.report_applied_draft(
+            format!(
                 "{} applied. {} is now {}",
                 many(cuts, "cut", "cuts"),
                 clock(before),
                 clock(after)
-            );
-            self.report_applied_draft(text, cx);
-        }
+            ),
+            cx,
+        );
         self.close_livestream(cx);
         self.sync_livestream();
         // What was in view is mostly gone, so the shorter video shows from its start.
@@ -1503,21 +1646,17 @@ impl ScissorsRoot {
 
     // ---- Text fields
 
-    pub(super) fn livestream_draft(&self, kind: ScissorsTextInputKind) -> &str {
+    pub(super) fn livestream_draft(&self, kind: LivestreamField) -> &str {
         let livestream = &self.project.livestream;
         match kind {
-            ScissorsTextInputKind::LivestreamSpelling => livestream.spelling.as_deref(),
-            ScissorsTextInputKind::LivestreamSection => livestream.naming.as_deref(),
-            _ => Some(livestream.term_draft.as_str()),
+            LivestreamField::Spelling => livestream.spelling.as_deref(),
+            LivestreamField::Section => livestream.naming.as_deref(),
+            LivestreamField::Term => Some(livestream.term_draft.as_str()),
         }
         .unwrap_or_default()
     }
 
-    pub(super) fn edit_livestream_draft(
-        &mut self,
-        kind: ScissorsTextInputKind,
-        value: &str,
-    ) -> String {
+    pub(super) fn edit_livestream_draft(&mut self, kind: LivestreamField, value: &str) -> String {
         const LONGEST: usize = 80;
         let value: String = value
             .chars()
@@ -1526,22 +1665,23 @@ impl ScissorsRoot {
             .collect();
         let livestream = &mut self.project.livestream;
         match kind {
-            ScissorsTextInputKind::LivestreamSpelling => livestream.spelling = Some(value.clone()),
-            ScissorsTextInputKind::LivestreamSection => livestream.naming = Some(value.clone()),
-            _ => livestream.term_draft.clone_from(&value),
+            LivestreamField::Spelling => livestream.spelling = Some(value.clone()),
+            LivestreamField::Section => livestream.naming = Some(value.clone()),
+            LivestreamField::Term => livestream.term_draft.clone_from(&value),
         }
         value
     }
 
     fn start_livestream_text(
         &mut self,
-        kind: ScissorsTextInputKind,
+        kind: LivestreamField,
         value: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let end = value.len();
         self.edit_livestream_draft(kind, value);
+        let kind = ScissorsTextInputKind::Livestream(kind);
         let runtime = self.text_input_runtime_mut(kind);
         runtime.selected_range = 0..end;
         runtime.selection_reversed = false;
@@ -1551,33 +1691,29 @@ impl ScissorsRoot {
         self.start_text_input_cursor(cx);
     }
 
-    fn reset_livestream_text(&mut self, kind: ScissorsTextInputKind) {
+    fn reset_livestream_text(&mut self, field: LivestreamField) {
+        let kind = ScissorsTextInputKind::Livestream(field);
         let runtime = self.text_input_runtime_mut(kind);
         runtime.selected_range = 0..0;
         runtime.selection_reversed = false;
         runtime.marked_range = None;
-        if kind != ScissorsTextInputKind::LivestreamTerm && self.text_input_ui.active == Some(kind)
-        {
+        if field != LivestreamField::Term && self.text_input_ui.active == Some(kind) {
             self.stop_text_input_cursor();
         }
     }
 
     /// Takes what a field holds, as Enter and its button do.
-    pub(super) fn commit_livestream_draft(
-        &mut self,
-        kind: ScissorsTextInputKind,
-        cx: &Context<Self>,
-    ) {
+    pub(super) fn commit_livestream_draft(&mut self, kind: LivestreamField, cx: &Context<Self>) {
         let livestream = &mut self.project.livestream;
         match kind {
-            ScissorsTextInputKind::LivestreamSpelling => {
+            LivestreamField::Spelling => {
                 let text = livestream.spelling.take().unwrap_or_default();
                 let text = text.trim();
                 if !text.is_empty() {
-                    self.settle_livestream_term(Answer::Edit(text.to_owned()), cx);
+                    self.settle_livestream_term(&Answer::Edit(text.to_owned()), cx);
                 }
             }
-            ScissorsTextInputKind::LivestreamSection => {
+            LivestreamField::Section => {
                 let name = livestream.naming.take().unwrap_or_default();
                 let id = livestream.place.section;
                 if !name.trim().is_empty()
@@ -1588,7 +1724,7 @@ impl ScissorsRoot {
                     name.trim().clone_into(&mut section.title);
                 }
             }
-            _ => {
+            LivestreamField::Term => {
                 let draft = std::mem::take(&mut livestream.term_draft);
                 let term = draft.trim();
                 let known = livestream
@@ -1605,12 +1741,12 @@ impl ScissorsRoot {
         self.reset_livestream_text(kind);
     }
 
-    pub(super) fn cancel_livestream_draft(&mut self, kind: ScissorsTextInputKind) {
+    pub(super) fn cancel_livestream_draft(&mut self, kind: LivestreamField) {
         let livestream = &mut self.project.livestream;
         match kind {
-            ScissorsTextInputKind::LivestreamSpelling => livestream.spelling = None,
-            ScissorsTextInputKind::LivestreamSection => livestream.naming = None,
-            _ => livestream.term_draft.clear(),
+            LivestreamField::Spelling => livestream.spelling = None,
+            LivestreamField::Section => livestream.naming = None,
+            LivestreamField::Term => livestream.term_draft.clear(),
         }
         self.reset_livestream_text(kind);
     }
@@ -1618,13 +1754,13 @@ impl ScissorsRoot {
     /// Leaving a screen keeps a typed name or term, but never settles a word by accident.
     fn commit_livestream_drafts(&mut self, cx: &Context<Self>) {
         if self.project.livestream.naming.is_some() {
-            self.commit_livestream_draft(ScissorsTextInputKind::LivestreamSection, cx);
+            self.commit_livestream_draft(LivestreamField::Section, cx);
         }
         if !self.project.livestream.term_draft.is_empty() {
-            self.commit_livestream_draft(ScissorsTextInputKind::LivestreamTerm, cx);
+            self.commit_livestream_draft(LivestreamField::Term, cx);
         }
         if self.project.livestream.spelling.is_some() {
-            self.cancel_livestream_draft(ScissorsTextInputKind::LivestreamSpelling);
+            self.cancel_livestream_draft(LivestreamField::Spelling);
         }
     }
 

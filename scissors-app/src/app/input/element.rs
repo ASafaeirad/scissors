@@ -288,7 +288,7 @@ fn text_input_editable(
     let field = field
         .key_context(if kind.is_preview_timecode() {
             SCISSORS_TIMECODE_TEXT_INPUT_CONTEXT
-        } else if kind.is_word_list() {
+        } else if kind.is_inline_text() {
             SCISSORS_WORD_LIST_TEXT_INPUT_CONTEXT
         } else {
             SCISSORS_TEXT_INPUT_CONTEXT
@@ -308,10 +308,13 @@ fn text_input_editable(
                 .on_action(cx.listener(ScissorsRoot::text_input_copy))
                 .on_action(cx.listener(ScissorsRoot::text_input_cut))
                 .on_action(cx.listener(ScissorsRoot::text_input_paste))
-                .when(kind.is_preview_timecode() || kind.is_word_list(), |this| {
-                    this.on_action(cx.listener(ScissorsRoot::text_input_commit))
-                        .on_action(cx.listener(ScissorsRoot::text_input_cancel))
-                })
+                .when(
+                    kind.is_preview_timecode() || kind.is_inline_text(),
+                    |this| {
+                        this.on_action(cx.listener(ScissorsRoot::text_input_commit))
+                            .on_action(cx.listener(ScissorsRoot::text_input_cancel))
+                    },
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |root, event: &MouseDownEvent, window, cx| {

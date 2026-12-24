@@ -56,6 +56,7 @@ fn scanned(layout: Layout) -> Job {
                         .zip(number(7))
                         .map(|(start, end)| Need { start, end }),
                     term: cells[8].parse().ok(),
+                    checking: false,
                     decision: None,
                     edges: None,
                 });

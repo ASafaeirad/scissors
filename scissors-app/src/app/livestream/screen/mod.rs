@@ -14,9 +14,9 @@ use super::{
 use crate::material::{ColorScheme, Symbol, shape, typography};
 use m3::{Button, ButtonVariant, M3Text, SegmentedButton};
 use parts::{
-    Area, CONTROL_GAP, GAP, Look, PANE_PADDING, Piece, Speech, Ui, along, band, bar, column,
-    corner_tag, facts, fraction, frame, grow, heading, mark, measured, pane, playhead,
-    progress_box, rem, scroll, solid_mark, step, sub, tick, ticks, title_tag,
+    Area, CONTROL_GAP, GAP, Look, PANE_PADDING, Piece, Speech, Ui, along, band, column, corner_tag,
+    facts, fraction, frame, grow, heading, mark, measured, pane, playhead, progress_box, rem,
+    scroll, solid_mark, step, sub, tick, ticks, title_tag,
 };
 
 /// Lanes that turn a pointer into a time, measured on the last paint.
@@ -46,6 +46,7 @@ pub(super) struct Shown {
     /// The playhead in recording time.
     time: f64,
     changed: Vec<(f64, f64)>,
+    output_length: f64,
     playing: Option<Play>,
 }
 
@@ -75,8 +76,7 @@ impl Shown {
         let Some(line) = self.edit.caption_at(self.time) else {
             return row.when(!self.edit.lines.is_empty(), |row| {
                 row.text_color(color(ui.scheme.on_surface_variant))
-                    .m3_type(typography::BODY_LARGE)
-                    .text_size(rem(18.0))
+                    .m3_type(typography::VIDEO_CAPTION)
                     .child("No speech here")
             });
         };
@@ -85,8 +85,8 @@ impl Shown {
             &Piece::words(&line.text),
             Speech {
                 width,
-                size: 18.0,
-                line: 30.0,
+                size: typography::VIDEO_CAPTION.size,
+                line: typography::VIDEO_CAPTION.line_height,
                 center: true,
             },
         );
@@ -156,6 +156,15 @@ impl ScissorsRoot {
             .position(|view| view.id == livestream.place.section)
             .unwrap_or(0);
         Some(Shown {
+            output_length: Timeline {
+                scanned: &job.layout,
+                track: &self.livestream_track(),
+            }
+            .playback(0.0, job.edit.duration, &job.edit.removed())
+            .iter()
+            .map(|(from, to)| to - from)
+            .sum::<f64>()
+                / livestream.multiplier(),
             edit: job.edit.clone(),
             layout: job.layout.clone(),
             views,
@@ -279,6 +288,9 @@ fn header(root: &ScissorsRoot, shown: Option<&Shown>, ui: &mut Ui) -> gpui::Div 
     let error = root.project.error.clone();
     let failed = error.is_some();
     let note = error.or_else(|| {
+        if reviewing.is_some() && livestream.needs_rescan {
+            return Some("New or overlapping footage. Start a new scan from Sections.".to_owned());
+        }
         (screen == Screen::Setup)
             .then(|| setup::note(root))
             .flatten()
@@ -295,13 +307,15 @@ fn header(root: &ScissorsRoot, shown: Option<&Shown>, ui: &mut Ui) -> gpui::Div 
                 toast
             };
             // The toast goes away by itself, even when nothing else changes.
-            let left = TOAST.saturating_sub(said.since.elapsed()) + Duration::from_millis(50);
-            ui.cx
-                .spawn(async move |this, cx| {
-                    cx.background_executor().timer(left).await;
-                    this.update(cx, |_, cx| cx.notify()).ok();
-                })
-                .detach();
+            if !said.scheduled.replace(true) {
+                let left = TOAST.saturating_sub(said.since.elapsed()) + Duration::from_millis(50);
+                ui.cx
+                    .spawn(async move |this, cx| {
+                        cx.background_executor().timer(left).await;
+                        this.update(cx, |_, cx| cx.notify()).ok();
+                    })
+                    .detach();
+            }
             toast
                 .build(&scheme)
                 .min_h(rem(40.0))
@@ -410,7 +424,10 @@ fn action(
         },
         Screen::Draft => {
             let cuts = root.livestream_cuts_left().len();
-            let ready = cuts > 0 && !root.is_processing && shown.changed.is_empty();
+            let ready = cuts > 0
+                && !root.is_processing
+                && shown.changed.is_empty()
+                && !livestream.needs_rescan;
             let button = Button::new(
                 "livestream-apply",
                 format!("Apply {}", many(cuts, "cut", "cuts")),
@@ -461,10 +478,14 @@ fn meter(
         .id("livestream-meter")
         .role(gpui::Role::Meter)
         .aria_label(format!(
-            "Draft is {} of {}. {goal_text}.",
+            "Draft is {} of {}. {} reviewed. {goal_text}.",
             length(draft),
-            length(whole)
+            length(whole),
+            length(reviewed)
         ))
+        .aria_numeric_value(reviewed)
+        .aria_min_numeric_value(0.0)
+        .aria_max_numeric_value(whole)
         .flex_none()
         .w(rem(270.0))
         .mr(rem(10.0))
@@ -494,7 +515,14 @@ fn meter(
                 .rounded(rem(HEIGHT / 2.0))
                 .bg(color(scheme.surface_container))
                 .child(fill(draft, scheme.surface_container_highest))
-                .child(fill(reviewed, scheme.primary))
+                .child(
+                    fill(reviewed, scheme.primary).child(
+                        div()
+                            .size_full()
+                            .rounded(rem(HEIGHT / 2.0))
+                            .bg(gpui::pattern_slash(color(scheme.on_primary), 1.5, 6.0)),
+                    ),
+                )
                 .children(goal.map(|(low, high)| {
                     let high = high.min(whole);
                     let low = low.min(high);
@@ -538,7 +566,6 @@ fn title(text: String) -> gpui::Div {
         .min_w_0()
         .m3_type(typography::TRANSCRIPT)
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .line_height(rem(25.0))
         .child(text)
 }
 

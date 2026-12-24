@@ -2,7 +2,6 @@
 use super::*;
 
 const SIZES: [(&str, f32); 3] = [("100%", 1.0), ("125%", 1.25), ("150%", 1.5)];
-const SENTENCE: f32 = 30.0;
 
 pub(super) fn screen(root: &mut ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
     let current = root
@@ -45,17 +44,11 @@ fn list(shown: &Shown, current: Option<usize>, ui: &Ui) -> gpui::Div {
     };
     let rows = shown.edit.terms.iter().enumerate().map(|(index, term)| {
         let selected = current == Some(index);
-        let state = match term.answer {
-            None => "To check",
-            Some(Answer::Use | Answer::Edit(_)) => "Corrected",
-            Some(Answer::Keep) => "Left as heard",
-            Some(Answer::Later) => "Saved for later",
-        };
-        let mark = match term.answer {
-            None => mark(State::Open, selected, &scheme),
-            Some(Answer::Use | Answer::Edit(_)) => solid_mark(selected, &scheme),
-            Some(Answer::Keep) => mark(State::Keep, selected, &scheme),
-            Some(Answer::Later) => mark(State::Later, selected, &scheme),
+        let (state, mark) = match term.answer {
+            None => ("To check", mark(State::Open, selected, &scheme)),
+            Some(Answer::Use | Answer::Edit(_)) => ("Corrected", solid_mark(selected, &scheme)),
+            Some(Answer::Keep) => ("Left as heard", mark(State::Keep, selected, &scheme)),
+            Some(Answer::Later) => ("Saved for later", mark(State::Later, selected, &scheme)),
         };
         let id = term.id;
         ui.row(
@@ -178,8 +171,8 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
     });
     let look = Speech {
         width: ui.room(TAKEN),
-        size: SENTENCE * SIZES[size].1,
-        line: SENTENCE * SIZES[size].1 * 1.9,
+        size: typography::WORD_COMPARISON.size * SIZES[size].1,
+        line: typography::WORD_COMPARISON.line_height * SIZES[size].1,
         center: true,
     };
     let playing = shown.is_playing(Play::Word);
@@ -197,15 +190,13 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
         Some(size),
         |root, size, _| root.project.livestream.text_size = size,
     );
-    let listen = ui
-        .play(
-            "livestream-listen",
-            "Listen",
-            playing,
-            ButtonVariant::Tonal,
-            |root, _, cx| root.play_livestream_word(cx),
-        )
-        .bg(color(scheme.surface_container_highest));
+    let listen = ui.play(
+        "livestream-listen",
+        "Listen",
+        playing,
+        ButtonVariant::Tonal,
+        |root, _, cx| root.play_livestream_word(cx),
+    );
     let version = |id: &'static str,
                    name: &'static str,
                    active: bool,
@@ -222,12 +213,6 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
             .px(rem(20.0))
             .py(rem(16.0))
             .rounded(rem(shape::CORNER_SMALL))
-            .border_2()
-            .border_color(color(if active {
-                scheme.primary
-            } else {
-                scheme.surface_container
-            }))
             .bg(color(scheme.surface_container))
             .child(
                 div()
@@ -241,6 +226,17 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
                     .child(
                         div()
                             .text_color(color(scheme.on_surface_variant))
+                            .flex()
+                            .items_center()
+                            .gap(rem(8.0))
+                            .when(active, |row| {
+                                row.child(m3::m3_icon(
+                                    Symbol::Check,
+                                    false,
+                                    20.0,
+                                    color(scheme.on_surface_variant),
+                                ))
+                            })
                             .child(name),
                     )
                     .children(listen),
@@ -273,32 +269,27 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
                 use_it.size(m3::ButtonSize::Medium),
                 "livestream-use",
                 true,
-                |root, _, cx| root.settle_livestream_term(Answer::Use, cx),
+                |root, _, cx| root.settle_livestream_term(&Answer::Use, cx),
             ),
             ui.press(
                 edit.size(m3::ButtonSize::Medium),
                 "livestream-edit",
                 true,
                 move |root, window, cx| {
-                    root.start_livestream_text(
-                        ScissorsTextInputKind::LivestreamSpelling,
-                        &spelling,
-                        window,
-                        cx,
-                    );
+                    root.start_livestream_text(LivestreamField::Spelling, &spelling, window, cx);
                 },
             ),
             ui.press(
                 keep.size(m3::ButtonSize::Medium),
                 "livestream-heard",
                 true,
-                |root, _, cx| root.settle_livestream_term(Answer::Keep, cx),
+                |root, _, cx| root.settle_livestream_term(&Answer::Keep, cx),
             ),
             ui.press(
                 later.size(m3::ButtonSize::Medium),
                 "livestream-word-later",
                 true,
-                |root, _, cx| root.settle_livestream_term(Answer::Later, cx),
+                |root, _, cx| root.settle_livestream_term(&Answer::Later, cx),
             ),
         ];
         div()
@@ -357,7 +348,7 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
 }
 
 fn edit_spelling(root: &mut ScissorsRoot, ui: &mut Ui) -> gpui::Div {
-    let kind = ScissorsTextInputKind::LivestreamSpelling;
+    let kind = LivestreamField::Spelling;
     let empty = root.livestream_draft(kind).trim().is_empty();
     let field = setup::field(root, kind, "livestream-spelling", "Correct spelling", ui);
     let save = Button::new(
@@ -401,12 +392,7 @@ fn reason(root: &ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gpui
         .edit
         .cuts
         .iter()
-        .filter(|cut| {
-            shown
-                .edit
-                .waits_for(cut)
-                .is_some_and(|word| word.id == term.id)
-        })
+        .filter(|cut| !term.settled() && shown.edit.depends_on(cut, term))
         .count();
     let notice = (waiting > 0).then(|| {
         m3::Notice::new(
@@ -422,13 +408,13 @@ fn reason(root: &ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gpui
         .mark(mark(State::Held, false, &scheme))
         .build(&scheme)
     });
-    let places = (term.spans.len() > 1).then(|| {
-        m3::caption(
-            format!(
-                "It was heard {} times. Your answer covers all of them.",
-                term.spans.len()
-            ),
-            &scheme,
+    let matching = shown.edit.matching_terms(term.id).len();
+    let places = (matching > 1).then(|| {
+        ui.button(
+            "livestream-use-all",
+            format!("Use suggestion for all {matching} matches"),
+            ButtonVariant::Tonal,
+            |root, _, cx| root.answer_livestream_terms(&Answer::Use, true, cx),
         )
     });
     let remember = m3::Checkbox::new(

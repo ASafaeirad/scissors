@@ -1,5 +1,6 @@
 //! The draft as it would be cut: its length, its joins and the way onto the timeline.
 use super::*;
+use model::kept;
 
 const SIDE: f32 = 420.0;
 
@@ -20,25 +21,6 @@ fn recorded(removed: &[(f64, f64)], place: f64) -> f64 {
         time += end - start;
     }
     time
-}
-
-/// What stays of `start..end`.
-fn kept(removed: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
-    let mut from = start;
-    for &(a, b) in removed {
-        if b <= from || a >= end {
-            continue;
-        }
-        if a > from {
-            out.push((from, a));
-        }
-        from = b;
-    }
-    if end > from {
-        out.push((from, end));
-    }
-    out
 }
 
 fn speed_text(speed: f64) -> String {
@@ -188,11 +170,14 @@ fn size(root: &ScissorsRoot, shown: &Shown, draft: &Draft, ui: &Ui) -> gpui::Div
     let exports = if speed > 1.001 {
         format!(
             "Exports as {} at {}",
-            length(draft.length / speed),
+            length(shown.output_length),
             speed_text(speed)
         )
     } else {
-        "Exports at normal speed".to_owned()
+        format!(
+            "Exports as {} at the timeline speed",
+            length(shown.output_length)
+        )
     };
     let undecided = shown.edit.undecided();
     pane(&scheme)
@@ -205,9 +190,7 @@ fn size(root: &ScissorsRoot, shown: &Shown, draft: &Draft, ui: &Ui) -> gpui::Div
                 .gap(rem(12.0))
                 .child(
                     div()
-                        .m3_type(typography::DISPLAY_MEDIUM)
-                        .text_size(rem(40.0))
-                        .line_height(rem(42.0))
+                        .m3_type(typography::DISPLAY_SMALL)
                         .child(length(draft.length)),
                 )
                 .child(
@@ -379,8 +362,7 @@ fn selected_join(shown: &Shown, draft: &Draft, join: &model::Join, ui: &mut Ui) 
                     "Compare both",
                     ButtonVariant::Tonal,
                     move |root, _, cx| root.open_livestream_cut(id, true, cx),
-                )
-                .bg(color(scheme.surface_container_highest));
+                );
             let keep = ui.button(
                 "livestream-keep-passage",
                 "Keep this passage",
@@ -398,13 +380,6 @@ fn selected_join(shown: &Shown, draft: &Draft, join: &model::Join, ui: &mut Ui) 
             .action(keep)
             .build(&scheme)
         });
-    let first = shown.edit.cuts[join.cuts[0]].id;
-    let change = ui.button(
-        "livestream-change-decision",
-        "Change this decision",
-        ButtonVariant::Tonal,
-        move |root, _, cx| root.open_livestream_cut(first, false, cx),
-    );
     column()
         .flex_none()
         .gap(rem(12.0))
@@ -428,7 +403,43 @@ fn selected_join(shown: &Shown, draft: &Draft, join: &model::Join, ui: &mut Ui) 
         )
         .children(flag)
         .child(pair(shown, draft, join, ui))
-        .child(change)
+        .child(decisions(shown, join, ui))
+}
+
+fn decisions(shown: &Shown, join: &model::Join, ui: &mut Ui) -> gpui::Stateful<gpui::Div> {
+    let scheme = ui.scheme;
+    let change = join
+        .cuts
+        .iter()
+        .map(|&index| {
+            let cut = &shown.edit.cuts[index];
+            let id = cut.id;
+            let label = if join.cuts.len() == 1 {
+                "Change this decision".to_owned()
+            } else {
+                format!("Change {}", cut.title)
+            };
+            let selector = if join.cuts.len() == 1 {
+                "livestream-change-decision".to_owned()
+            } else {
+                format!("livestream-change-decision-{id}")
+            };
+            Button::new(selector.clone(), label, ButtonVariant::Tonal)
+                .build(&scheme, ui.window, ui.cx)
+                .debug_selector(move || selector)
+                .on_click(ui.listen(move |root, _, cx| root.open_livestream_cut(id, false, cx)))
+        })
+        .collect::<Vec<_>>();
+    let visible = crate::numeric::usize_to_f32(change.len().min(3));
+    div()
+        .id("livestream-join-decisions")
+        .flex()
+        .flex_col()
+        .overflow_y_scroll()
+        .h(rem(visible.mul_add(40.0 + CONTROL_GAP, -CONTROL_GAP)))
+        .flex_none()
+        .gap(rem(CONTROL_GAP))
+        .children(change)
 }
 
 /// What is said right before and right after a join.
@@ -676,17 +687,17 @@ pub(super) fn confirm(
     let loose = edit
         .cuts
         .iter()
-        .filter(|cut| cut.decision == Some(Decision::Remove) && edit.loose(cut))
+        .filter(|cut| edit.approved(cut) && edit.loose(cut))
         .count();
     let after = edit.draft_length();
     let mut rows = vec![
         ("Length now".to_owned(), length(edit.duration)),
         ("Length after".to_owned(), length(after)),
     ];
-    if speed > 1.001 {
+    if speed > 1.001 || (after - shown.output_length).abs() > 0.5 {
         rows.push((
             format!("Exported at {}", speed_text(speed)),
-            length(after / speed),
+            length(shown.output_length),
         ));
     }
     let none = |count: usize| {
@@ -696,7 +707,7 @@ pub(super) fn confirm(
             count.to_string()
         }
     };
-    let undecided = edit.undecided() + edit.saved_for_later();
+    let undecided = edit.undecided();
     rows.push((
         "Kept by you".to_owned(),
         match kept.as_slice() {

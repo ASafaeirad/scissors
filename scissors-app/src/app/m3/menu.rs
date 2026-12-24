@@ -23,6 +23,8 @@ pub(in crate::app) const fn menu_colors(enabled: bool, scheme: &ColorScheme) -> 
 
 pub(in crate::app) struct MenuItem {
     label: SharedString,
+    selector: Option<&'static str>,
+    description: Option<SharedString>,
     icon: Option<Symbol>,
     shortcut: Option<SharedString>,
     checked: bool,
@@ -33,12 +35,22 @@ impl MenuItem {
     pub(in crate::app) fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            selector: None,
+            description: None,
             icon: None,
             shortcut: None,
             checked: false,
             enabled: true,
             focus: None,
         }
+    }
+    pub(in crate::app) const fn selector(mut self, selector: &'static str) -> Self {
+        self.selector = Some(selector);
+        self
+    }
+    pub(in crate::app) fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
     }
     pub(in crate::app) const fn icon(mut self, icon: Symbol) -> Self {
         self.icon = Some(icon);
@@ -70,6 +82,7 @@ impl MenuItem {
 pub(in crate::app) struct Menu {
     id: SharedString,
     items: Vec<MenuItem>,
+    header: Option<gpui::Div>,
     on_select: Option<SelectHandler>,
 }
 impl Menu {
@@ -77,8 +90,13 @@ impl Menu {
         Self {
             id: id.into(),
             items,
+            header: None,
             on_select: None,
         }
+    }
+    pub(in crate::app) fn header(mut self, header: gpui::Div) -> Self {
+        self.header = Some(header);
+        self
     }
     pub(in crate::app) fn on_select(
         mut self,
@@ -114,22 +132,32 @@ impl Menu {
             .shadow(menu_shadows(scheme))
             .occlude()
             .bg(color(colors.container))
-            .text_color(color(colors.content));
+            .text_color(color(colors.content))
+            .role(Role::Menu)
+            .children(self.header);
         for (index, item) in self.items.into_iter().enumerate() {
             let colors = menu_colors(item.enabled, scheme);
             let select = self.on_select.clone();
             let key_select = select.clone();
             let item_focus = item.focus.clone();
             let key_focuses = focuses.clone();
-            let row_id = format!("{}-{index}", self.id);
+            let row_id = item
+                .selector
+                .map_or_else(|| format!("{}-{index}", self.id), str::to_owned);
+            let described = item.description.is_some();
+            let accessible = item.description.as_ref().map_or_else(
+                || item.label.clone(),
+                |text| SharedString::from(format!("{}, {text}", item.label)),
+            );
             let row = div()
                 .id(row_id.clone())
                 .debug_selector(move || row_id)
                 .flex()
                 .items_center()
-                .h(theme::ui_rem(40.0))
+                .min_h(theme::ui_rem(40.0))
+                .when(described, |row| row.py(theme::ui_rem(8.0)))
                 .rounded(theme::ui_rem(shape::CORNER_SLIM))
-                .whitespace_nowrap()
+                .when(!described, gpui::Styled::whitespace_nowrap)
                 .px(theme::ui_rem(10.0))
                 .gap(theme::ui_rem(10.0))
                 .m3_type(typography::LABEL_LARGE)
@@ -137,7 +165,15 @@ impl Menu {
                 .when_some(item.icon, |row, icon| {
                     row.child(m3_icon(icon, false, 18.0, color(colors.content)))
                 })
-                .child(div().flex_1().child(item.label.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().child(item.label))
+                        .when_some(item.description, |col, text| {
+                            col.child(super::caption(text, scheme))
+                        }),
+                )
                 .when(item.checked, |row| {
                     row.child(m3_icon(Symbol::Check, false, 16.0, color(colors.content)))
                 })
@@ -163,8 +199,8 @@ impl Menu {
                 });
             let row = apply_accessible(
                 row,
-                Role::Button,
-                item.label,
+                Role::MenuItem,
+                accessible,
                 item.enabled,
                 item.focus.as_ref(),
                 scheme,

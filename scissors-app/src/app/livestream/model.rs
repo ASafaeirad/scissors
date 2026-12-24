@@ -1,6 +1,6 @@
 //! What the scan found in a livestream and what the user decided about it. Lengths, joins and
 //! progress are always worked out from the decisions, so one change updates every number.
-use super::super::cleanup::model::{Word, normalize};
+use super::super::cleanup::model::Word;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -72,12 +72,48 @@ pub(super) struct Cut {
     pub term: Option<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision: Option<Decision>,
+    /// A change to the transcript requires a fresh safety check before removal.
+    #[serde(default)]
+    pub checking: bool,
     /// Where the user moved the cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edges: Option<(f64, f64)>,
 }
 
 impl Cut {
+    fn remap(&self, map: impl Fn(f64) -> f64, gone: impl Fn(f64, f64) -> bool) -> Self {
+        let lost = self
+            .need
+            .as_ref()
+            .is_some_and(|need| gone(need.start, need.end));
+        Self {
+            decision: if lost && self.decision == Some(Decision::Remove) {
+                None
+            } else {
+                self.decision
+            },
+            checking: self.checking && !lost,
+            reason: if lost {
+                "The earlier explanation was self. Review this passage again before removing it."
+                    .into()
+            } else {
+                self.reason.clone()
+            },
+            start: map(self.start),
+            end: map(self.end),
+            edges: self.edges.map(|(start, end)| (map(start), map(end))),
+            need: self
+                .need
+                .as_ref()
+                .filter(|need| !gone(need.start, need.end))
+                .map(|need| Need {
+                    start: map(need.start),
+                    end: map(need.end),
+                }),
+            ..self.clone()
+        }
+    }
+
     pub(super) fn range(&self) -> (f64, f64) {
         self.edges.unwrap_or((self.start, self.end))
     }
@@ -325,6 +361,51 @@ pub(super) struct Edit {
 }
 
 impl Edit {
+    /// Migrate grouped answers and automatic fixes into independently editable occurrences.
+    pub(super) fn expose_corrections(&mut self) {
+        let mut next = self
+            .terms
+            .iter()
+            .map(|term| term.id)
+            .max()
+            .unwrap_or_default();
+        let mut extra = Vec::new();
+        for term in &mut self.terms {
+            for span in term.spans.split_off(1) {
+                next += 1;
+                extra.push(Term {
+                    id: next,
+                    spans: vec![span],
+                    ..term.clone()
+                });
+            }
+        }
+        self.terms.extend(extra);
+        for fix in std::mem::take(&mut self.fixes).iter() {
+            next += 1;
+            self.terms.push(Term{id:next,spans:vec![fix.span],suggestion:fix.text.clone(),answer:Some(Answer::Use), reason:"Corrected automatically. Listen and choose Keep original to revert this occurrence.".into()});
+        }
+        self.terms.sort_by_key(|term| term.spans[0].0);
+    }
+
+    pub(super) fn matching_terms(&self, id: Id) -> Vec<Id> {
+        let Some(term) = self.term(id) else {
+            return Vec::new();
+        };
+        let heard = |term: &Term| spoken(&self.words, term.spans[0], &[]);
+        let original = heard(term);
+        self.terms
+            .iter()
+            .filter(|other| {
+                other.id == id
+                    || (!other.settled()
+                        && other.suggestion == term.suggestion
+                        && same_word(&heard(other), &original))
+            })
+            .map(|term| term.id)
+            .collect()
+    }
+
     /// Rebuilds the transcript's lines with every correction in place.
     pub(super) fn rebuild_lines(&mut self) {
         let mut fixes: Vec<_> = self
@@ -376,20 +457,49 @@ impl Edit {
         self.terms.iter().filter(|term| !term.settled()).count()
     }
 
-    /// The word a cut still waits for. Deciding about the cut anyway settles that.
+    pub(super) fn depends_on(&self, cut: &Cut, term: &Term) -> bool {
+        if cut.term == Some(term.id) {
+            return true;
+        }
+        let (start, end) = cut.range();
+        term.spans.iter().any(|&(from, to)| {
+            let Some((first, last)) = self.words.get(from).zip(self.words.get(to - 1)) else {
+                return false;
+            };
+            let overlaps = |a, b| first.start < b && last.end > a;
+            overlaps(start, end)
+                || cut
+                    .need
+                    .as_ref()
+                    .is_some_and(|need| overlaps(need.start, need.end))
+        })
+    }
+
     pub(super) fn waits_for(&self, cut: &Cut) -> Option<&Term> {
-        cut.term
-            .filter(|_| cut.decision.is_none())
-            .and_then(|id| self.term(id))
-            .filter(|term| !term.settled())
+        self.terms
+            .iter()
+            .find(|term| !term.settled() && self.depends_on(cut, term))
+    }
+
+    pub(super) fn conflicts_with_decisions(&self, new: &Cut) -> bool {
+        self.cuts.iter().any(|old| {
+            let (a, b) = old.range();
+            old.decision.is_some()
+                && ((new.start < b && new.end > a) || (new.start < old.end && new.end > old.start))
+        })
+    }
+
+    pub(super) fn approved(&self, cut: &Cut) -> bool {
+        cut.decision == Some(Decision::Remove) && !cut.checking && self.waits_for(cut).is_none()
     }
 
     pub(super) fn state(&self, cut: &Cut) -> State {
         match cut.decision {
             Some(Decision::Keep) => State::Keep,
+            Some(Decision::Remove) if !self.approved(cut) => State::Held,
             Some(Decision::Remove) => State::Remove,
             Some(Decision::Later) => State::Later,
-            None if self.waits_for(cut).is_some() => State::Held,
+            None if cut.checking || self.waits_for(cut).is_some() => State::Held,
             None => State::Open,
         }
     }
@@ -398,10 +508,20 @@ impl Edit {
         union(
             self.cuts
                 .iter()
-                .filter(|cut| cut.decision == Some(Decision::Remove) && Some(cut.id) != skip)
+                .filter(|cut| self.approved(cut) && Some(cut.id) != skip)
                 .map(Cut::range)
                 .collect(),
         )
+    }
+
+    /// Old projects could save a removal even while a word was still disputed.
+    pub(super) fn reopen_disputed(&mut self) {
+        for index in 0..self.cuts.len() {
+            let cut = &self.cuts[index];
+            if cut.decision == Some(Decision::Remove) && !self.approved(cut) {
+                self.cuts[index].decision = None;
+            }
+        }
     }
 
     /// The recording ranges the draft leaves out.
@@ -490,7 +610,7 @@ impl Edit {
     }
 
     pub(super) fn joins(&self) -> Vec<Join> {
-        let marked = |cut: &Cut| cut.decision == Some(Decision::Remove);
+        let marked = |cut: &Cut| self.approved(cut);
         self.removed()
             .into_iter()
             .map(|(start, end)| Join {
@@ -518,6 +638,13 @@ impl Edit {
         let end = end.clamp(start + 1.0, high.max(start + 1.0));
         let moved = (start - cut.start).abs() > 0.05 || (end - cut.end).abs() > 0.05;
         cut.edges = moved.then_some((start, end));
+        if self
+            .cut(id)
+            .is_some_and(|cut| cut.decision == Some(Decision::Remove) && !self.approved(cut))
+            && let Some(cut) = self.cut_mut(id)
+        {
+            cut.decision = None;
+        }
     }
 
     /// Moves the line between two sections, leaving each at least half a minute.
@@ -609,20 +736,7 @@ impl Edit {
             if left < 1.0 || (recheck && cut.decision.is_none()) {
                 return None;
             }
-            Some(Cut {
-                start: map(cut.start),
-                end: map(cut.end),
-                edges: cut.edges.map(|(start, end)| (map(start), map(end))),
-                need: cut
-                    .need
-                    .as_ref()
-                    .filter(|need| !gone(need.start, need.end))
-                    .map(|need| Need {
-                        start: map(need.start),
-                        end: map(need.end),
-                    }),
-                ..cut.clone()
-            })
+            Some(cut.remap(map, gone))
         });
         let mut edit = Self {
             fixes: Arc::new(
@@ -669,13 +783,45 @@ impl Edit {
     }
 }
 
-/// Whether two spellings name the same thing, ignoring case, spaces and punctuation.
+/// Preserve identifier punctuation and the position of digits, including for mixed Persian text.
+pub(super) fn technical_key(text: &str) -> String {
+    text.trim()
+        .trim_end_matches(['.', ',', '،', '؟', '?', '!', '؛', ':', '。'])
+        .chars()
+        .filter_map(|c| match c {
+            'ي' | 'ى' => Some('ی'),
+            'ك' => Some('ک'),
+            'آ' | 'أ' | 'إ' => Some('ا'),
+            '\u{064b}'..='\u{065f}' | '\u{0670}' | 'ـ' | '\u{200c}' => None,
+            _ if c.is_whitespace() => None,
+            _ => Some(c),
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 pub(super) fn same_word(a: &str, b: &str) -> bool {
-    // Normalizing drops digits, but `h264` and `h265` are different things.
-    let digits = |text: &str| -> String { text.chars().filter(|c| c.is_numeric()).collect() };
-    let plain = |text: &str| (normalize(text).to_lowercase(), digits(text));
-    let (a, b) = (plain(a), plain(b));
-    a != Default::default() && a == b
+    let key = technical_key(a);
+    !key.is_empty() && key == technical_key(b)
+}
+
+/// What stays of `start..end`.
+pub(super) fn kept(removed: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut from = start;
+    for &(a, b) in removed {
+        if b <= from || a >= end {
+            continue;
+        }
+        if a > from {
+            out.push((from, a));
+        }
+        from = b;
+    }
+    if end > from {
+        out.push((from, end));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -701,6 +847,7 @@ pub(super) mod tests {
             end,
             need: None,
             term: None,
+            checking: false,
             decision: None,
             edges: None,
         }
@@ -778,6 +925,58 @@ pub(super) mod tests {
         edit.terms[0].answer = None;
         edit.cuts[0].decision = Some(Decision::Keep);
         assert_eq!(edit.state(&edit.cuts[0]), State::Keep);
+    }
+
+    #[test]
+    fn all_unresolved_dependencies_guard_approval_including_moved_edges() {
+        let mut edit = edit();
+        let start = edit.cuts[0].start;
+        edit.words = Arc::new(vec![word(start - 2.0, "one"), word(start + 1.0, "two")]);
+        for (index, id) in [1, 2].into_iter().enumerate() {
+            edit.terms.push(Term {
+                id,
+                spans: vec![(index, index + 1)],
+                suggestion: "React".into(),
+                reason: String::new(),
+                answer: None,
+            });
+        }
+        let cut = edit.cuts[0].clone();
+        assert_eq!(edit.waits_for(&cut).unwrap().id, 2);
+        edit.terms[1].answer = Some(Answer::Use);
+        edit.cuts[0].decision = Some(Decision::Remove);
+        assert!(edit.approved(&edit.cuts[0]));
+        edit.set_edges(cut.id, start - 3.0, cut.end);
+        assert_eq!(edit.cuts[0].decision, None);
+        assert_eq!(edit.waits_for(&edit.cuts[0]).unwrap().id, 1);
+        assert!(edit.removed().is_empty());
+    }
+
+    #[test]
+    fn old_grouped_answers_and_automatic_fixes_can_be_reverted_one_at_a_time() {
+        let mut edit = Edit {
+            words: Arc::new(vec![word(0.0, "ریکت"), word(1.0, "ریکت"), word(2.0, "نود")]),
+            fixes: Arc::new(vec![Fix {
+                span: (2, 3),
+                text: "Node".into(),
+            }]),
+            terms: vec![Term {
+                id: 7,
+                spans: vec![(0, 1), (1, 2)],
+                suggestion: "React".into(),
+                reason: String::new(),
+                answer: None,
+            }],
+            ..Edit::default()
+        };
+        edit.expose_corrections();
+        assert_eq!(edit.matching_terms(7), [7, 8]);
+        edit.terms[0].answer = Some(Answer::Use);
+        assert_eq!(edit.terms[1].answer, None);
+        assert_eq!(edit.terms[2].spelling(), Some("Node"));
+        edit.terms[2].answer = Some(Answer::Keep);
+        edit.rebuild_lines();
+        assert_eq!(edit.lines[0].text, "React ریکت نود");
     }
 
     #[test]

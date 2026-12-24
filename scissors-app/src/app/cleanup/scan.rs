@@ -148,19 +148,66 @@ impl Checkpoint {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::app) enum Notice {
+    Decode,
+    Muted,
+    Vocabulary,
+    Timestamps,
+    Interpreter,
+    Gpu,
+    Whisper,
+    Incomplete,
+}
+
+impl Notice {
+    pub(super) const fn message(self) -> &'static str {
+        match self {
+            Self::Decode => "FFmpeg could not read some V1 audio.",
+            Self::Muted => "No unmuted V1 audio selected. Checked empty space only.",
+            Self::Vocabulary => "Cannot prepare Whisper vocabulary.",
+            Self::Timestamps => "Cannot prepare Whisper timestamps.",
+            Self::Interpreter => {
+                "Persian scan unavailable. Install uv or set SCISSORS_WHISPER_PYTHON."
+            }
+            Self::Gpu => "GPU transcription failed. Turn off NVIDIA GPU and scan again.",
+            Self::Whisper => "Persian scan failed. Check the Whisper model and first-run download.",
+            Self::Incomplete => "Missing Whisper timestamps.",
+        }
+    }
+}
+
 pub(in crate::app) struct Report {
     /// Pauses and words per V1 clip, relative to each clip's extracted audio.
     pub audio: Vec<Audio>,
     pub transcribed: bool,
-    pub notice: Option<&'static str>,
+    pub notice: Option<Notice>,
+}
+
+pub(super) fn scan(
+    checkpoint: &mut Checkpoint,
+    gpu: bool,
+    active: &Weak<Progress>,
+) -> io::Result<Report> {
+    scan_with_policy(checkpoint, false, gpu, active)
+}
+
+/// Livestream setup owns all model downloads.
+pub(in crate::app) fn scan_local(
+    checkpoint: &mut Checkpoint,
+    gpu: bool,
+    active: &Weak<Progress>,
+) -> io::Result<Report> {
+    scan_with_policy(checkpoint, true, gpu, active)
 }
 
 #[expect(
     clippy::too_many_lines,
     reason = "The scan reads each clip, then transcribes what it found."
 )]
-pub(in crate::app) fn scan(
+fn scan_with_policy(
     checkpoint: &mut Checkpoint,
+    offline: bool,
     gpu: bool,
     active: &Weak<Progress>,
 ) -> io::Result<Report> {
@@ -242,16 +289,24 @@ pub(in crate::app) fn scan(
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
                 Err(_) => {
                     let _ = fs::remove_file(pcm);
-                    notice = Some("FFmpeg could not read some V1 audio.");
+                    notice = Some(Notice::Decode);
                 }
             }
         }
     }
     let mut spoken = finished && checkpoint.transcribes;
     if !finished && decoded.is_empty() && notice.is_none() {
-        notice = Some("No unmuted V1 audio selected. Checked empty space only.");
+        notice = Some(Notice::Muted);
     } else if transcribes && !decoded.is_empty() {
-        match transcribe(dir.path(), &decoded, checkpoint, &phrases, gpu, active) {
+        match transcribe(
+            dir.path(),
+            &decoded,
+            checkpoint,
+            &phrases,
+            gpu,
+            offline,
+            active,
+        ) {
             Ok(()) => spoken = true,
             Err(Some(message)) => notice = Some(message),
             Err(None) => return Err(io::ErrorKind::Interrupted.into()),
@@ -298,12 +353,24 @@ fn transcribe(
     checkpoint: &mut Checkpoint,
     phrases: &[String],
     gpu: bool,
+    offline: bool,
     active: &Weak<Progress>,
-) -> Result<(), Option<&'static str>> {
+) -> Result<(), Option<Notice>> {
     status(active, 1, 0.0);
     let mut command = whisper_python(gpu);
-    fs::write(dir.join("prompt.txt"), phrases.join("، "))
-        .map_err(|_| Some("Cannot prepare Whisper vocabulary."))?;
+    if offline {
+        command
+            .env("HF_HUB_OFFLINE", "1")
+            .env("SCISSORS_WHISPER_LOCAL_ONLY", "1");
+        if let Some(path) = std::env::var_os("SCISSORS_WHISPER_MODEL")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_dir())
+            && let Ok(path) = path.canonicalize()
+        {
+            command.env("SCISSORS_WHISPER_MODEL", path);
+        }
+    }
+    fs::write(dir.join("prompt.txt"), phrases.join("، ")).map_err(|_| Some(Notice::Vocabulary))?;
     command
         .current_dir(dir)
         .env("SCISSORS_WHISPER_LANGUAGE", SPEECH_LANGUAGE)
@@ -314,7 +381,7 @@ fn transcribe(
         dir.join("offsets.json"),
         serde_json::to_vec(&offsets).unwrap(),
     )
-    .map_err(|_| Some("Cannot prepare Whisper timestamps."))?;
+    .map_err(|_| Some(Notice::Timestamps))?;
     let mut next = 0;
     run(&mut command, active, || {
         checkpoint.read_chunks(dir, &mut next, active)
@@ -323,18 +390,18 @@ fn transcribe(
         Some(if error.kind() == io::ErrorKind::Interrupted {
             return None;
         } else if error.kind() == io::ErrorKind::NotFound {
-            "Persian scan unavailable. Install uv or set SCISSORS_WHISPER_PYTHON."
+            Notice::Interpreter
         } else if gpu {
-            "GPU transcription failed. Turn off NVIDIA GPU and scan again."
+            Notice::Gpu
         } else {
-            "Persian scan failed. Check the Whisper model and first-run download."
+            Notice::Whisper
         })
     })?;
     if decoded
         .iter()
         .any(|&index| !checkpoint.clips[index].complete)
     {
-        return Err(Some("Missing Whisper timestamps."));
+        return Err(Some(Notice::Incomplete));
     }
     Ok(())
 }

@@ -3002,6 +3002,16 @@ mod visual_fixtures {
     use super::*;
 
     #[test]
+    fn livestream_fixture_opens_the_editor_with_a_saved_review() {
+        let mut root = ScissorsRoot::new();
+        root.apply_visual_fixture(Some(VisualFixture::Livestream(
+            crate::LivestreamFixture::Review,
+        )));
+        assert!(root.project.livestream.open);
+        assert!(root.project_duration() > 0.0);
+    }
+
+    #[test]
     fn app_settings_fixture_opens_runtime_settings_sheet() {
         let mut root = ScissorsRoot::new();
 

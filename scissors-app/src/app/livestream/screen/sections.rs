@@ -94,6 +94,15 @@ fn list(root: &ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
 
 /// What to do about sections that were edited on the timeline since the scan.
 fn changed(root: &ScissorsRoot, shown: &Shown, ui: &mut Ui) -> Option<gpui::Stateful<gpui::Div>> {
+    if root.project.livestream.needs_rescan {
+        let setup = ui.button(
+            "livestream-rescan",
+            "Choose recordings",
+            ButtonVariant::Tonal,
+            |root, _, cx| root.open_livestream_setup(cx),
+        );
+        return Some(m3::Notice::new("livestream-ambiguous","A trim added footage or made split clips overlap. Scan the current recordings before applying cuts.").action(setup).build(&ui.scheme));
+    }
     let count = shown
         .views
         .iter()
@@ -369,9 +378,6 @@ fn side(root: &mut ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
                 root.review_livestream_section(id, cx);
             },
         )
-        .when(view.ready, |button| {
-            button.bg(color(scheme.surface_container_highest))
-        })
         .flex_1();
     let play = ui
         .play(
@@ -450,7 +456,7 @@ fn side(root: &mut ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
 }
 
 fn rename(root: &mut ScissorsRoot, ui: &mut Ui) -> gpui::Div {
-    let kind = ScissorsTextInputKind::LivestreamSection;
+    let kind = LivestreamField::Section;
     let empty = root.livestream_draft(kind).trim().is_empty();
     let field = setup::field(root, kind, "livestream-name", "Section name", ui);
     let save = Button::new("livestream-save-name", "Save", ButtonVariant::Filled);
@@ -477,12 +483,7 @@ fn controls(shown: &Shown, ui: &mut Ui) -> gpui::Div {
             "livestream-rename",
             true,
             move |root, window, cx| {
-                root.start_livestream_text(
-                    ScissorsTextInputKind::LivestreamSection,
-                    &name,
-                    window,
-                    cx,
-                );
+                root.start_livestream_text(LivestreamField::Section, &name, window, cx);
             },
         ),
         ui.press(

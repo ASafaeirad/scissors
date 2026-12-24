@@ -37,6 +37,8 @@ compute_type = "float16" if gpu else "int8"
 try:
     model = WhisperModel(name, device=device, compute_type=compute_type, local_files_only=True)
 except OSError:
+    if os.environ.get("SCISSORS_WHISPER_LOCAL_ONLY") == "1":
+        raise
     model = WhisperModel(name, device=device, compute_type=compute_type)
 
 prompt = Path("prompt.txt").read_text(encoding="utf-8")[:300]

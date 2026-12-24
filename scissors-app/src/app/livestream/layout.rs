@@ -1,7 +1,10 @@
 //! Recording time: seconds along the scanned clips, laid end to end. Everything the editor
 //! stores uses it, so a decision survives any later move, split or undo on the timeline.
 use super::super::cleanup::model::{AudioKind, Finding, MainClip, Suggestion};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 /// The clips a scan covers, in the order they played on the main track.
 #[derive(Clone, Debug, PartialEq)]
@@ -9,6 +12,8 @@ pub(super) struct Layout {
     pub clips: Vec<MainClip>,
     /// Recording time where each clip starts.
     starts: Vec<f64>,
+    /// Current split piece to the exact placement scanned. Never infer identity from a path.
+    pub descendants: HashMap<String, String>,
     pub duration: f64,
 }
 
@@ -18,6 +23,29 @@ fn length(clip: &MainClip) -> f64 {
 }
 
 const EDGE: f64 = 1e-6;
+
+/// At an internal boundary the next retained range owns the instant.
+fn source_at(clip: &MainClip, elapsed: f64) -> Option<f64> {
+    let mut left = elapsed.max(0.0) * clip.speed;
+    for &(from, to) in &clip.ranges {
+        if left < to - from - EDGE {
+            return Some(from + left.max(0.0));
+        }
+        left -= to - from;
+    }
+    clip.ranges.last().map(|&(_, to)| to)
+}
+
+fn elapsed_at(clip: &MainClip, source: f64) -> Option<f64> {
+    let mut elapsed = 0.0;
+    for &(from, to) in &clip.ranges {
+        if (from - EDGE..=to + EDGE).contains(&source) {
+            return Some((elapsed + source.clamp(from, to) - from) / clip.speed);
+        }
+        elapsed += to - from;
+    }
+    None
+}
 
 impl Layout {
     pub(super) fn new(clips: Vec<MainClip>) -> Self {
@@ -33,6 +61,7 @@ impl Layout {
         Self {
             clips,
             starts,
+            descendants: HashMap::new(),
             duration,
         }
     }
@@ -44,30 +73,14 @@ impl Layout {
             .starts
             .partition_point(|&start| start <= time)
             .checked_sub(1)?;
-        let clip = &self.clips[index];
-        let mut left = (time - self.starts[index]) * clip.speed;
-        for &(from, to) in &clip.ranges {
-            if left < to - from {
-                return Some((index, from + left));
-            }
-            left -= to - from;
-        }
-        clip.ranges.last().map(|&(_, to)| (index, to))
+        Some((
+            index,
+            source_at(&self.clips[index], time - self.starts[index])?,
+        ))
     }
 
-    /// The recording time of a source second, if clip `index` still plays it.
     pub(super) fn time(&self, index: usize, source: f64) -> Option<f64> {
-        let clip = &self.clips[index];
-        let mut elapsed = 0.0;
-        for &(from, to) in &clip.ranges {
-            if (from - EDGE..=to + EDGE).contains(&source) {
-                return Some(
-                    self.starts[index] + (elapsed + (source - from).max(0.0)) / clip.speed,
-                );
-            }
-            elapsed += to - from;
-        }
-        None
+        Some(self.starts[index] + elapsed_at(&self.clips[index], source)?)
     }
 
     /// The source ranges heard between two recording times, with the clip each belongs to.
@@ -105,18 +118,40 @@ const fn seconds(millis: u64) -> f64 {
 }
 
 impl Timeline<'_> {
-    /// Clips that play the same file as a scanned clip. The clip that kept its id comes first,
-    /// which tells two copies of one file apart.
-    fn matching(&self, index: usize) -> impl Iterator<Item = &MainClip> {
+    fn belongs(&self, clip: &MainClip, index: usize) -> bool {
         let scanned = &self.scanned.clips[index];
-        let same = move |clip: &&MainClip| clip.path == scanned.path;
-        let kept = move |clip: &&MainClip| clip.id == scanned.id;
-        self.track.iter().filter(same).filter(kept).chain(
-            self.track
-                .iter()
-                .filter(same)
-                .filter(move |clip| !kept(clip)),
-        )
+        clip.path == scanned.path
+            && (clip.id == scanned.id
+                || self.scanned.descendants.get(&clip.id) == Some(&scanned.id))
+    }
+
+    fn matching(&self, index: usize) -> impl Iterator<Item = &MainClip> {
+        self.track
+            .iter()
+            .filter(move |clip| self.belongs(clip, index))
+    }
+
+    /// A trim can extend the two sides of a split into one another. The scan cannot tell
+    /// which occurrence the editor means, or assign new footage to an old decision.
+    pub(super) fn needs_rescan(&self) -> bool {
+        const ROUNDING: f64 = 0.02;
+        self.scanned
+            .clips
+            .iter()
+            .enumerate()
+            .any(|(index, scanned)| {
+                let mut ranges: Vec<_> = self
+                    .matching(index)
+                    .flat_map(|clip| clip.ranges.iter().copied())
+                    .collect();
+                ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+                ranges
+                    .windows(2)
+                    .any(|pair| pair[0].1 - pair[1].0 > ROUNDING)
+                    || ranges.into_iter().any(|(a, b)| {
+                        b - a - super::model::covered(&scanned.ranges, a, b) > ROUNDING
+                    })
+            })
     }
 
     /// The parts of a source range that still play, each with its clip.
@@ -141,17 +176,8 @@ impl Timeline<'_> {
     /// The project second that plays a recording time, or the next one that still plays.
     pub(super) fn project(&self, time: f64) -> Option<f64> {
         let (index, source) = self.scanned.source(time)?;
-        let place = |clip: &MainClip, source: f64| {
-            let mut elapsed = 0.0;
-            for &(from, to) in &clip.ranges {
-                if (from - EDGE..=to + EDGE).contains(&source) {
-                    let offset = (elapsed + (source - from).max(0.0)) / clip.speed;
-                    return Some(seconds(clip.offset) + offset);
-                }
-                elapsed += to - from;
-            }
-            None
-        };
+        let place =
+            |clip: &MainClip, source: f64| Some(seconds(clip.offset) + elapsed_at(clip, source)?);
         self.matching(index)
             .find_map(|clip| place(clip, source))
             .or_else(|| {
@@ -169,27 +195,52 @@ impl Timeline<'_> {
             let start = seconds(clip.offset);
             (start - EDGE..start + seconds(clip.length) + 0.001).contains(&project)
         })?;
-        let mut left = (project - seconds(clip.offset)).max(0.0) * clip.speed;
-        let mut source = None;
-        for &(from, to) in &clip.ranges {
-            if left <= to - from + EDGE {
-                source = Some(from + left);
-                break;
-            }
-            left -= to - from;
-        }
-        let source = source.or_else(|| clip.ranges.last().map(|&(_, to)| to))?;
-        let covers = |index: &usize| {
-            let scanned = &self.scanned.clips[*index];
-            scanned.path == clip.path
-        };
-        let indices = 0..self.scanned.clips.len();
-        indices
-            .clone()
-            .filter(covers)
-            .filter(|&index| self.scanned.clips[index].id == clip.id)
-            .chain(indices.filter(covers))
+        let source = source_at(clip, project - seconds(clip.offset))?;
+        (0..self.scanned.clips.len())
+            .filter(|&index| self.belongs(clip, index))
             .find_map(|index| self.scanned.time(index, source))
+    }
+
+    /// The selected footage, without intervening gaps or unselected placements.
+    pub(super) fn playback(&self, start: f64, end: f64, skips: &[(f64, f64)]) -> Vec<(f64, f64)> {
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        for (a, b) in super::model::kept(skips, start, end) {
+            for (index, from, to) in self.scanned.sources(a, b) {
+                for (clip, left, right) in self.surviving(index, from, to) {
+                    let offset = seconds(clip.offset);
+                    let Some(begin) = elapsed_at(clip, left) else {
+                        continue;
+                    };
+                    let Some(finish) = elapsed_at(clip, right) else {
+                        continue;
+                    };
+                    let (begin, finish) = (offset + begin, offset + finish);
+                    if let Some(last) = spans.last_mut()
+                        && (last.1 - begin).abs() < 0.002
+                    {
+                        last.1 = finish;
+                    } else {
+                        spans.push((begin, finish));
+                    }
+                }
+            }
+        }
+        spans
+    }
+
+    /// Carry a kept passage across a new scan, even if its placement was split or trimmed.
+    pub(super) fn remap(&self, start: f64, end: f64, to: &Layout) -> Vec<(f64, f64)> {
+        let mut spans = Vec::new();
+        for (index, a, b) in self.scanned.sources(start, end) {
+            for (clip, from, until) in self.surviving(index, a, b) {
+                if let Some(i) = to.clips.iter().position(|c| c.id == clip.id)
+                    && let Some(span) = to.time(i, from).zip(to.time(i, until))
+                {
+                    spans.push(span);
+                }
+            }
+        }
+        super::model::union(spans)
     }
 
     /// Cuts on the current clips that remove a recording range.
@@ -236,26 +287,12 @@ impl Timeline<'_> {
 
     /// The clips that play scanned footage now.
     pub(super) fn clips(&self) -> HashSet<String> {
-        (0..self.scanned.clips.len())
-            .flat_map(|index| {
-                self.surviving(index, 0.0, f64::INFINITY)
-                    .into_iter()
-                    .map(|(clip, ..)| clip.id.clone())
-            })
-            .collect()
-    }
-
-    /// How much faster the footage plays than when it was scanned.
-    pub(super) fn speed(&self) -> f64 {
         self.scanned
-            .clips
-            .iter()
-            .enumerate()
-            .find_map(|(index, scanned)| {
-                let (clip, ..) = *self.surviving(index, 0.0, f64::INFINITY).first()?;
-                Some(clip.speed / scanned.speed)
-            })
-            .unwrap_or(1.0)
+            .sources(0.0, self.scanned.duration)
+            .into_iter()
+            .flat_map(|(index, from, to)| self.surviving(index, from, to))
+            .map(|(clip, ..)| clip.id.clone())
+            .collect()
     }
 
     /// The clip and source second that play a recording time, or the next one that still plays.
@@ -282,7 +319,9 @@ impl Timeline<'_> {
                 });
             }
         }
-        Layout::new(clips)
+        let mut layout = Layout::new(clips);
+        layout.descendants.clone_from(&self.scanned.descendants);
+        layout
     }
 }
 
@@ -343,7 +382,8 @@ mod tests {
 
     #[test]
     fn a_split_keeps_its_place_and_a_trim_marks_only_what_it_touched() {
-        let layout = Layout::new(vec![clip("a", "one", 0, &[(0.0, 100.0)])]);
+        let mut layout = Layout::new(vec![clip("a", "one", 0, &[(0.0, 100.0)])]);
+        layout.descendants.insert("new".into(), "a".into());
         let split = [
             clip("a", "one", 0, &[(0.0, 40.0)]),
             clip("new", "one", 40_000, &[(40.0, 100.0)]),
@@ -368,6 +408,30 @@ mod tests {
         assert_eq!(timeline.removed(), [(40.0, 60.0)]);
         assert!(close(timeline.project(50.0), 40.0));
         assert!((timeline.current().duration - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn overlapping_descendants_require_a_new_scan() {
+        let mut layout = Layout::new(vec![clip("a", "one", 0, &[(0.0, 100.0)])]);
+        let track = [
+            clip("a", "one", 0, &[(0.0, 60.0)]),
+            clip("b", "one", 60_000, &[(40.0, 100.0)]),
+        ];
+        assert!(
+            !Timeline {
+                scanned: &layout,
+                track: &track
+            }
+            .needs_rescan()
+        );
+        layout.descendants.insert("b".into(), "a".into());
+        assert!(
+            Timeline {
+                scanned: &layout,
+                track: &track
+            }
+            .needs_rescan()
+        );
     }
 
     #[test]

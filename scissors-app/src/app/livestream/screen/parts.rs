@@ -175,14 +175,10 @@ impl Ui<'_, '_> {
         selected: bool,
         act: impl Act,
     ) -> gpui::Stateful<gpui::Div> {
-        let scheme = self.scheme;
-        self.colored_row(
-            id,
-            label,
-            selected,
-            (scheme.transparent, scheme.surface_container),
-            act,
-        )
+        m3::ListRow::new(id, label)
+            .selected(selected)
+            .build(&self.scheme)
+            .on_click(self.listen(act))
     }
 
     /// A row that lies on a fill of its own.
@@ -192,41 +188,10 @@ impl Ui<'_, '_> {
         label: String,
         act: impl Act,
     ) -> gpui::Stateful<gpui::Div> {
-        let scheme = self.scheme;
-        let colors = (scheme.surface_container, scheme.surface_container_high);
-        self.colored_row(id, label, false, colors, act)
-    }
-
-    fn colored_row(
-        &self,
-        id: String,
-        label: String,
-        selected: bool,
-        (ground, hover): (theme::RgbaToken, theme::RgbaToken),
-        act: impl Act,
-    ) -> gpui::Stateful<gpui::Div> {
-        let scheme = self.scheme;
-        let selector = id.clone();
-        let row = div()
-            .id(SharedString::from(id))
-            .debug_selector(move || selector)
-            .w_full()
-            .flex()
-            .flex_none()
-            .items_center()
-            .rounded(rem(shape::CORNER_SMALL))
-            .cursor_pointer()
-            .map(|row| {
-                if selected {
-                    row.bg(color(scheme.primary))
-                        .text_color(color(scheme.on_primary))
-                } else {
-                    row.bg(color(ground)).hover(move |row| row.bg(color(hover)))
-                }
-            })
-            .on_click(self.listen(act));
-        m3::apply_accessible(row, gpui::Role::Button, label, true, None, &scheme)
-            .aria_selected(selected)
+        m3::ListRow::new(id, label)
+            .filled()
+            .build(&self.scheme)
+            .on_click(self.listen(act))
     }
 
     /// A still of the recording, filling its parent.
@@ -712,47 +677,10 @@ pub(super) fn step(
 
 /// Names on the left, values on the right.
 pub(super) fn facts(rows: Vec<(String, String)>, scheme: &ColorScheme) -> gpui::Div {
-    column()
-        .flex_none()
-        .gap(rem(8.0))
-        .children(rows.into_iter().map(|(name, value)| {
-            div()
-                .flex()
-                .gap(rem(24.0))
-                .justify_between()
-                .child(
-                    div()
-                        .flex_none()
-                        .text_color(color(scheme.on_surface_variant))
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_right()
-                        .m3_type(typography::LABEL_LARGE)
-                        .child(value),
-                )
-        }))
-}
-
-/// A thin bar filled to `part`.
-pub(super) fn bar(part: f64, height: f32, scheme: &ColorScheme) -> gpui::Div {
-    let corner = rem(height / 2.0);
-    div()
-        .w_full()
-        .flex_none()
-        .h(rem(height))
-        .rounded(corner)
-        .overflow_hidden()
-        .bg(color(scheme.surface_container))
-        .child(
-            div()
-                .h_full()
-                .rounded(corner)
-                .w(fraction(part.clamp(0.0, 1.0)))
-                .bg(color(scheme.primary)),
-        )
+    column().flex_none().gap(rem(8.0)).children(
+        rows.into_iter()
+            .map(|(name, value)| m3::ListItem::new(name).value(value).build(scheme)),
+    )
 }
 
 /// How a decision looks. Stripes go, dashes stay, dots wait and an empty box is undecided, so

@@ -13,7 +13,7 @@ use std::{
 struct SpeechModel {
     name: String,
     /// Its repository on Hugging Face, where the worker looks first.
-    repository: &'static str,
+    repository: String,
     bytes: u64,
 }
 
@@ -60,22 +60,15 @@ impl Machine {
     }
 
     fn speech_model(&self) -> SpeechModel {
-        let (name, repository, bytes) = if self.uses_graphics() {
-            (
-                "turbo",
-                "models--mobiuslabsgmbh--faster-whisper-large-v3-turbo",
-                1_620_000_000,
-            )
+        let (name, bytes) = if self.uses_graphics() {
+            ("turbo", 1_620_000_000)
         } else {
-            (
-                "small",
-                "models--Systran--faster-whisper-small",
-                485_000_000,
-            )
+            ("small", 485_000_000)
         };
+        let name = std::env::var("SCISSORS_WHISPER_MODEL").unwrap_or_else(|_| name.into());
         SpeechModel {
-            name: std::env::var("SCISSORS_WHISPER_MODEL").unwrap_or_else(|_| name.into()),
-            repository,
+            repository: SpeechModel::repository(&name),
+            name,
             bytes,
         }
     }
@@ -118,24 +111,45 @@ fn model_cache() -> Option<PathBuf> {
 }
 
 impl SpeechModel {
+    // Mirrors the aliases in the pinned faster-whisper package.
+    fn repository(name: &str) -> String {
+        let id = match name {
+            "turbo" | "large-v3-turbo" => "mobiuslabsgmbh/faster-whisper-large-v3-turbo".into(),
+            "large" => "Systran/faster-whisper-large-v3".into(),
+            "distil-large-v3.5" => "distil-whisper/distil-large-v3.5-ct2".into(),
+            _ if name.contains('/') => name.to_owned(),
+            _ if name.starts_with("distil-") => {
+                format!("Systran/faster-distil-whisper-{}", &name[7..])
+            }
+            _ => format!("Systran/faster-whisper-{name}"),
+        };
+        format!("models--{}", id.replace('/', "--"))
+    }
+
     fn installed(&self) -> bool {
-        // A custom model is either a folder or one the user manages.
-        if std::env::var_os("SCISSORS_WHISPER_MODEL").is_some() {
-            return !self.name.contains(['/', '\\']) || PathBuf::from(&self.name).exists();
+        let local = PathBuf::from(&self.name);
+        if local.is_dir() {
+            return Self::complete(&local);
         }
-        model_cache()
-            .and_then(|cache| std::fs::read_dir(cache.join(self.repository).join("snapshots")).ok())
-            .is_some_and(|snapshots| {
-                snapshots
-                    .flatten()
-                    .any(|snapshot| snapshot.path().join("model.bin").exists())
-            })
+        model_cache().is_some_and(|cache| self.cached(&cache))
+    }
+
+    fn complete(path: &std::path::Path) -> bool {
+        ["model.bin", "config.json", "tokenizer.json"]
+            .iter()
+            .all(|file| path.join(file).is_file())
+    }
+
+    fn cached(&self, cache: &std::path::Path) -> bool {
+        let repo = cache.join(&self.repository);
+        std::fs::read_to_string(repo.join("refs/main"))
+            .is_ok_and(|revision| Self::complete(&repo.join("snapshots").join(revision.trim())))
     }
 
     /// Bytes on disk so far, finished or not.
     fn downloaded(&self) -> u64 {
         model_cache()
-            .and_then(|cache| std::fs::read_dir(cache.join(self.repository).join("blobs")).ok())
+            .and_then(|cache| std::fs::read_dir(cache.join(&self.repository).join("blobs")).ok())
             .map_or(0, |blobs| {
                 blobs
                     .flatten()
@@ -285,6 +299,26 @@ fn download_speech(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_override_requires_its_own_complete_snapshot() {
+        let cache = tempfile::tempdir().unwrap();
+        let model = SpeechModel {
+            name: "medium".into(),
+            repository: SpeechModel::repository("medium"),
+            bytes: 1,
+        };
+        let base = cache.path().join("models--Systran--faster-whisper-medium");
+        let files = base.join("snapshots/abc");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::create_dir_all(base.join("refs")).unwrap();
+        std::fs::write(base.join("refs/main"), "abc").unwrap();
+        for file in ["model.bin", "config.json", "tokenizer.json"] {
+            assert!(!model.cached(cache.path()));
+            std::fs::write(files.join(file), b"data").unwrap();
+        }
+        assert!(model.cached(cache.path()));
+    }
 
     #[test]
     fn models_follow_the_memory_they_need() {

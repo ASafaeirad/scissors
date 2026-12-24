@@ -67,6 +67,10 @@ pub const LABEL_SMALL: TypeStyle = style(12.0, 16.0, 0.0, MEDIUM);
 pub const PROJECT_TITLE: TypeStyle = style(17.0, 23.0, 0.0, SEMIBOLD);
 /// The playhead position under the preview.
 pub const TIMECODE: TypeStyle = style(18.0, 24.0, 0.0, SEMIBOLD);
+/// The two readings of a word in the transcript comparison.
+pub const WORD_COMPARISON: TypeStyle = style(30.0, 57.0, 0.0, REGULAR);
+/// A single line of captions below the recording.
+pub const VIDEO_CAPTION: TypeStyle = style(18.0, 30.0, 0.0, REGULAR);
 /// A word in the speech transcript.
 pub const TRANSCRIPT: TypeStyle = style(20.0, 27.0, 0.0, REGULAR);
 
