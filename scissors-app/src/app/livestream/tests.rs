@@ -254,7 +254,6 @@ fn a_reviewed_section_plays_from_its_start_with_removals_skipped() {
 fn a_spelling_and_a_section_name_are_typed() {
     let mut app = TestAppContext::single();
     let (root, cx) = show(&mut app, LivestreamFixture::Words);
-    click(cx, "livestream-remember");
     click(cx, "livestream-edit");
     cx.simulate_keystrokes("end backspace enter");
     root.read_with(cx, |root, _| {
@@ -262,6 +261,7 @@ fn a_spelling_and_a_section_name_are_typed() {
         assert_eq!(edit.terms[0].answer, Some(Answer::Edit("useEffec".into())));
         assert!(root.technical_terms.contains(&"useEffec".to_owned()));
         assert_eq!(root.project.livestream.place.term, Some(2));
+        assert!(!root.project.livestream.skip_remember);
     });
     click(cx, "livestream-to-sections");
     click(cx, "livestream-section-1");

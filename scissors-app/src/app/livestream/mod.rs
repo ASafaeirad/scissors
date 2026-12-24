@@ -242,7 +242,7 @@ pub(super) struct Livestream {
     /// The section whose summary is shown instead of a cut.
     finished: bool,
     welcome: bool,
-    remember: bool,
+    skip_remember: bool,
     /// Index into the word check's text sizes.
     text_size: usize,
     playing: Option<Playing>,
@@ -640,7 +640,11 @@ impl ScissorsRoot {
                     .and_then(|id| edit.term(id))
                     .or_else(|| edit.terms.iter().find(|term| !term.settled()))
                     .or_else(|| edit.terms.first());
-                place.term = term.map(|term| term.id);
+                let id = term.map(|term| term.id);
+                if place.term != id {
+                    livestream.skip_remember = false;
+                }
+                place.term = id;
                 term.map(|term| screen::term_time(edit, term))
             }
             Screen::Sections => livestream
@@ -1087,7 +1091,7 @@ impl ScissorsRoot {
         let livestream = &mut self.project.livestream;
         livestream.place.term = Some(id);
         livestream.spelling = None;
-        livestream.remember = false;
+        livestream.skip_remember = false;
         self.show_livestream(cx);
     }
 
@@ -1147,8 +1151,7 @@ impl ScissorsRoot {
                 );
             }
         }
-        let remember = std::mem::take(&mut livestream.remember);
-        if remember
+        if !livestream.skip_remember
             && let Some(spelling) = spelling
             && !self.technical_terms.contains(&spelling)
         {

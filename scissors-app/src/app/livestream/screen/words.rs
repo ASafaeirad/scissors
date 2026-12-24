@@ -307,14 +307,14 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
     let remember = m3::Checkbox::new(
         "livestream-remember",
         "Remember this word for future recordings",
-        root.project.livestream.remember,
+        !root.project.livestream.skip_remember,
     )
     .build(&scheme, ui.window, ui.cx)
     .flex_none()
     .debug_selector(|| "livestream-remember".into())
     .on_click(ui.listen(|root, _, _| {
-        let remember = &mut root.project.livestream.remember;
-        *remember = !*remember;
+        let skip_remember = &mut root.project.livestream.skip_remember;
+        *skip_remember = !*skip_remember;
     }));
     pane(&scheme)
         .flex_1()
