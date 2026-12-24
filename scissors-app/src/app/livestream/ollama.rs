@@ -21,6 +21,8 @@ pub(super) enum Failure {
     Interrupted,
     /// Ollama does not answer.
     Offline,
+    /// Ollama stopped generation at the output or repetition limit.
+    OutputLimit,
     Failed(String),
 }
 
@@ -166,6 +168,9 @@ pub(super) fn ask<T>(
     schema: &Value,
     active: &Weak<T>,
 ) -> Result<String, Failure> {
+    if active.strong_count() == 0 {
+        return Err(Failure::Interrupted);
+    }
     let mut reader = send(
         "POST",
         "/api/chat",
@@ -207,7 +212,14 @@ fn receive<T>(reader: &mut BufReader<TcpStream>, active: &Weak<T>) -> Result<Str
         let part: Part =
             serde_json::from_str(line).map_err(|error| Failure::Failed(error.to_string()))?;
         if let Some(error) = part.error {
+            // Ollama reports runaway repetition as a stream error instead of a final frame.
+            if error.contains("token repeat limit reached") {
+                return Err(Failure::OutputLimit);
+            }
             return Err(Failure::Failed(error));
+        }
+        if !complete && part.done && part.done_reason.as_deref() == Some("length") {
+            return Err(Failure::OutputLimit);
         }
         if complete
             || part
@@ -329,9 +341,21 @@ mod tests {
         let active = Arc::new(());
         for body in [
             "HTTP/1.0 200 OK\r\n\r\n{\"message\":{\"content\":\"{}\"}}",
-            "HTTP/1.0 200 OK\r\n\r\n{\"done\":true,\"done_reason\":\"length\"}",
+            "HTTP/1.0 200 OK\r\n\r\n{\"done\":true,\"done_reason\":\"other\"}",
         ] {
-            assert!(receive(&mut serve(body), &Arc::downgrade(&active)).is_err());
+            assert!(matches!(
+                receive(&mut serve(body), &Arc::downgrade(&active)),
+                Err(Failure::Failed(_))
+            ));
+        }
+        for body in [
+            "HTTP/1.0 200 OK\r\n\r\n{\"message\":{\"content\":\"{}\"}}\n{\"done\":true,\"done_reason\":\"length\"}",
+            "HTTP/1.0 200 OK\r\n\r\n{\"error\":\"prediction aborted, token repeat limit reached\"}",
+        ] {
+            assert!(matches!(
+                receive(&mut serve(body), &Arc::downgrade(&active)),
+                Err(Failure::OutputLimit)
+            ));
         }
         let mut reader = serve(
             "HTTP/1.0 200 OK\r\n\r\n{\"message\":{\"content\":\"{}\"}}\n{\"done\":true,\"done_reason\":\"stop\"}",
