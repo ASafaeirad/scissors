@@ -243,7 +243,7 @@ fn status(root: &ScissorsRoot, ui: &mut Ui) -> gpui::Div {
                     div()
                         .flex_none()
                         .w(rem(190.0))
-                        .child(format!("Downloading, {:.0}%", (done * 100.0).floor())),
+                        .child(format!("Downloading, {}%", progress_percent(done))),
                 )
                 .child(div().flex_1().child(
                     m3::LinearProgress::new("livestream-download", "Download", done).build(&scheme),

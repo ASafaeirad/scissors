@@ -83,6 +83,14 @@ fn read<T>(
 }
 
 #[test]
+fn progress_labels_show_whole_unsigned_percentages() {
+    assert_eq!(format!("{}%", progress_percent(-0.0)), "0%");
+    assert_eq!(progress_percent(0.009), 0);
+    assert_eq!(progress_percent(0.529), 52);
+    assert_eq!(progress_percent(1.0), 100);
+}
+
+#[test]
 fn every_screen_draws() {
     for (name, stage) in LivestreamFixture::ALL {
         let mut app = TestAppContext::single();
@@ -176,6 +184,70 @@ fn the_edges_of_a_cut_move_by_seconds_and_reset() {
     assert_eq!(read(&root, cx, range), (3132.0, 3266.0));
     click(cx, "livestream-reset-edges");
     assert_eq!(read(&root, cx, range), (3131.0, 3267.0));
+}
+
+#[test]
+fn review_plays_from_the_scrubbed_time_inside_a_cut() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Review);
+    click(cx, "livestream-ruler");
+    let time = root.read_with(cx, |root, _| root.livestream_time());
+    assert!((3131.0..3267.0).contains(&time));
+    click(cx, "livestream-play-from-here");
+    root.read_with(cx, |root, _| {
+        assert!(root.project.livestream.is_playing(Play::FromPlayhead));
+        assert!((root.livestream_time() - time).abs() < 0.001);
+    });
+    click(cx, "livestream-play-from-here");
+    assert!(!read(&root, cx, |it| it.is_playing(Play::FromPlayhead)));
+    click(cx, "livestream-ruler");
+    cx.simulate_keystrokes("space");
+    assert!(read(&root, cx, |it| it.is_playing(Play::FromPlayhead)));
+}
+
+#[test]
+fn a_reviewed_section_plays_from_its_start_with_removals_skipped() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Finished);
+    click(cx, "livestream-play-all");
+    root.update(cx, |root, cx| {
+        assert!((root.livestream_time() - 2840.0).abs() < 0.001);
+        let advance = |root: &mut ScissorsRoot, cx: &Context<ScissorsRoot>| {
+            let playing = root.project.livestream.playing.as_ref().unwrap();
+            root.preview_ui.playback.sync_media(MediaSnapshot {
+                current_time: playing.stop,
+                duration: root.project_duration(),
+                paused: false,
+            });
+            root.check_livestream_preview(cx);
+        };
+        // The suggestion saved for later stays in the opening span.
+        let playing = root.project.livestream.playing.as_ref().unwrap();
+        assert_eq!(playing.play, Play::EditedSection);
+        assert!((playing.stop - 3131.0).abs() < 0.001);
+        advance(root, cx);
+        assert!((root.livestream_time() - 3267.0).abs() < 0.001);
+        let last_spans = root
+            .project
+            .livestream
+            .playing
+            .as_ref()
+            .unwrap()
+            .remaining
+            .len()
+            + 1;
+        for _ in 0..last_spans {
+            let playing = root.project.livestream.playing.as_ref().unwrap();
+            assert!(playing.stop <= 4760.001);
+            advance(root, cx);
+        }
+        assert!(root.project.livestream.playing.is_none());
+        assert!((root.livestream_time() - 4760.0).abs() < 0.001);
+        assert!(!root.preview_ui.playback.is_playing());
+    });
+    click(cx, "livestream-all-sections");
+    click(cx, "livestream-play-section");
+    assert!(read(&root, cx, |it| it.is_playing(Play::EditedSection)));
 }
 
 #[test]

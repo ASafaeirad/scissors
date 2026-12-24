@@ -100,6 +100,33 @@ impl Ui<'_, '_> {
             .aria_toggled(gpui::Toggled::from(playing))
     }
 
+    pub(super) fn play_section(
+        &mut self,
+        id: &'static str,
+        root: &ScissorsRoot,
+        shown: &Shown,
+    ) -> gpui::Stateful<gpui::Div> {
+        let view = shown.section();
+        let edited = root.project.livestream.previews_edited_section(view);
+        let (play, label) = if edited {
+            (Play::EditedSection, "Play edited section")
+        } else {
+            (Play::Section, "Play section")
+        };
+        let variant = ButtonVariant::Tonal;
+        if edited && view.draft <= 0.0 && !shown.is_playing(play) {
+            return self.press(
+                Button::new(id, label, variant).icon(Symbol::PlayArrow),
+                id,
+                false,
+                |_, _, _| {},
+            );
+        }
+        self.play(id, label, shown.is_playing(play), variant, |root, _, cx| {
+            root.play_livestream_section(cx);
+        })
+    }
+
     pub(super) fn segments<T: Copy + 'static>(
         &mut self,
         id: &'static str,

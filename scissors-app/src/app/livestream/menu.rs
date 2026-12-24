@@ -44,16 +44,16 @@ impl ScissorsRoot {
         let views = edit.views();
         let section = livestream.section(&views);
         let mut time = section.map_or(0.0, |view| view.start) + 1.0;
-        let percent = (livestream.fraction() * 100.0).floor();
+        let percent = progress_percent(livestream.fraction());
         let (heading, title, text, action);
         if livestream.scanning.is_some() {
             heading = "Edit livestream";
-            title = format!("Scanning, {percent:.0}%");
+            title = format!("Scanning, {percent}%");
             text = "You can keep editing. Finished parts are saved.".to_owned();
             action = "Show the scan";
         } else if livestream.unfinished() {
             heading = "Edit livestream";
-            title = format!("Scan paused at {percent:.0}%");
+            title = format!("Scan paused at {percent}%");
             text = "Finished parts are saved. It picks up where it stopped.".to_owned();
             action = "Resume scan";
         } else {
@@ -246,7 +246,7 @@ pub(in crate::app) fn assistant_button(
 ) -> gpui::Div {
     let label = assistant.scanning.or(cleanup).map_or_else(
         || "AI Assistant".to_string(),
-        |fraction| format!("Scanning {:.0}%", (fraction * 100.0).floor()),
+        |fraction| format!("Scanning {}%", progress_percent(fraction)),
     );
     let count = 2 + assistant
         .saved
