@@ -158,6 +158,7 @@ pub(super) enum TimelineEdit<'a> {
 )]
 pub(super) struct TimelineEditor<'a> {
     clips: &'a mut ProjectClips,
+    livestream: &'a mut super::livestream::Livestream,
     cleanup_selection: &'a mut Option<std::collections::HashSet<String>>,
     tracks: &'a mut Tracks,
     history: &'a mut TimelineHistory,
@@ -184,6 +185,7 @@ impl ScissorsRoot {
     pub(super) fn timeline_editor_for_settings(&mut self) -> TimelineEditor<'_> {
         TimelineEditor {
             clips: &mut self.project.clips,
+            livestream: &mut self.project.livestream,
             cleanup_selection: &mut self.project.cleanup.selection,
             tracks: &mut self.project.tracks,
             history: &mut self.project.history,
@@ -354,7 +356,7 @@ impl TimelineEditor<'_> {
             return 0;
         }
         let before = self.snapshot();
-        let applied = self.cut_main_track(items);
+        let applied = self.cut_main_track(items, false);
         if applied > 0 {
             self.history.push(before);
         }
@@ -390,6 +392,12 @@ impl TimelineEditor<'_> {
             return 0;
         }
         let before = self.snapshot();
+        if self.clips.iter().any(|clip| {
+            reviewed.contains(&clip.id) && !(0.5..=20.0).contains(&(clip.speed * speed))
+        }) {
+            return 0;
+        }
+        let selection = self.cleanup_selection.clone();
         if (speed - 1.0).abs() > f64::EPSILON {
             self.retime_main_track(speed, reviewed);
         }
@@ -412,8 +420,9 @@ impl TimelineEditor<'_> {
                 Some(at - removed)
             })
             .collect();
-        let applied = self.cut_main_track(items);
-        if applied == 0 {
+        let applied = self.cut_main_track(items, true);
+        if applied != items.len() {
+            *self.cleanup_selection = selection;
             self.restore_snapshot(before);
             return 0;
         }
@@ -436,7 +445,7 @@ impl TimelineEditor<'_> {
             let position = self.clips.iter().position(|p| p.id == clip.id).unwrap();
             let placement = self.clips.placement_mut(position);
             if reviewed.contains(&clip.id) {
-                placement.speed = (placement.speed * speed).min(20.0);
+                placement.speed *= speed;
             }
             placement.offset_millis = end + gap;
             let sources = self.project_timeline_clips();
@@ -488,7 +497,7 @@ impl TimelineEditor<'_> {
     }
 
     /// Cuts `items` from the main track without recording an undo step.
-    fn cut_main_track(&mut self, items: &[cleanup::model::Suggestion]) -> usize {
+    fn cut_main_track(&mut self, items: &[cleanup::model::Suggestion], draft: bool) -> usize {
         use cleanup::model::{Finding, gap_start, main_track};
 
         let primary = self.tracks.primary();
@@ -506,7 +515,7 @@ impl TimelineEditor<'_> {
             }
             // Reconcile would also close gaps the reviewer explicitly kept.
             self.clips.placement_mut(index).offset_millis = clip.offset.saturating_sub(shift);
-            if clip.stream.is_none() {
+            if !draft && clip.stream.is_none() {
                 continue;
             }
             let ranges = suggestions.filter_map(|item| match item.finding {
@@ -516,7 +525,28 @@ impl TimelineEditor<'_> {
                 _ => None,
             });
             let (_, source) = sources.iter().find(|(p, _)| p.id == clip.id).unwrap();
-            let (count, removed) = self.cut_speech_ranges(index, source, ranges);
+            let ranges: Vec<_> = ranges.collect();
+            if draft
+                && !ranges.is_empty()
+                && clip.ranges.iter().all(|&(left, right)| {
+                    let mut cursor = left;
+                    for &(start, end) in &ranges {
+                        if start <= cursor + 1e-6 {
+                            cursor = cursor.max(end);
+                        }
+                    }
+                    cursor >= right - 1e-6
+                })
+                && self.remove_instance(&clip.id)
+            {
+                applied += ranges.len();
+                shift += clip.length;
+                if let Some(selection) = self.cleanup_selection.as_mut() {
+                    selection.remove(&clip.id);
+                }
+                continue;
+            }
+            let (count, removed) = self.cut_speech_ranges(index, source, ranges.into_iter());
             applied += count;
             shift += removed;
         }
@@ -888,6 +918,7 @@ impl TimelineEditor<'_> {
         {
             selection.insert(file.id.clone());
         }
+        self.livestream.record_split(&left_id, &file.id);
         file.config.start_time = Some(right_start);
         right.offset_millis = offset;
         // The fades stay at the outer edges.
@@ -1216,6 +1247,7 @@ impl TimelineEditor<'_> {
 
     fn snapshot(&self) -> TimelineSnapshot {
         TimelineSnapshot {
+            draft_speed: (self.livestream.generation, self.livestream.applied_speed),
             workspace: self.clips.capture(self.file_queue, self.source_metadata),
             tracks: self.tracks.clone(),
             selected: self.file_queue.selected_file_id().map(str::to_string),
@@ -1251,6 +1283,9 @@ impl TimelineEditor<'_> {
     }
 
     fn restore_snapshot(&mut self, snapshot: TimelineSnapshot) {
+        if snapshot.draft_speed.0 == self.livestream.generation {
+            self.livestream.applied_speed = snapshot.draft_speed.1;
+        }
         self.clips
             .restore(snapshot.workspace, self.file_queue, self.source_metadata);
         self.file_queue.select_file(snapshot.selected);

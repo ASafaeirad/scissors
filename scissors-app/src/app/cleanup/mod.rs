@@ -494,7 +494,7 @@ impl ScissorsRoot {
                     let shown = session.shown(Show::All, &root.project.cleanup.rules);
                     let review = Review::new(
                         session,
-                        report.notice.map(str::to_owned),
+                        report.notice.map(|notice| notice.message().to_owned()),
                         shown.first().copied(),
                         Show::All,
                         true,

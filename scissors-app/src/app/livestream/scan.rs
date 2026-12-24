@@ -2,14 +2,14 @@
 //! cuts. It publishes after every finished part, so a pause or a crash loses little, and the
 //! editor can open a section while later ones are still being read.
 use super::super::cleanup::{
-    model::{MainClip, Word, normalize},
+    model::{MainClip, Word},
     scan as speech,
 };
 use super::{
     analysis::{self, Doubt, Point, Proposal, Question, Topic},
     layout::Layout,
     machine::Machine,
-    model::{Cut, Edit, Fix, Id, Kind, Need, Section, covered},
+    model::{Answer, Cut, Decision, Edit, Id, Kind, Need, Section, covered, same_word},
     ollama::{self, Failure},
 };
 use serde::{Deserialize, Serialize};
@@ -92,8 +92,80 @@ impl Job {
         }
     }
 
-    pub(super) const fn finished(&self) -> bool {
-        self.edit.pending.is_empty()
+    pub(super) fn preserve_kept(&mut self, old: &Self) {
+        let timeline = super::layout::Timeline {
+            scanned: &old.layout,
+            track: &self.layout.clips,
+        };
+        for cut in old
+            .edit
+            .cuts
+            .iter()
+            .filter(|cut| cut.decision == Some(Decision::Keep))
+        {
+            let (start, end) = cut.range();
+            for (start, end) in timeline.remap(start, end, &self.layout) {
+                self.edit.cuts.push(Cut {
+                    id: Id::try_from(self.edit.cuts.len() + 1).unwrap_or(Id::MAX),
+                    start,
+                    end,
+                    term: None,
+                    need: None,
+                    edges: None,
+                    checking: false,
+                    reason: "You kept this passage during an earlier review.".into(),
+                    ..cut.clone()
+                });
+            }
+        }
+        self.edit.cuts.sort_by(|a, b| a.start.total_cmp(&b.start));
+    }
+
+    /// Discard stale outline notes and queue only the cuts touched by these corrections.
+    pub(super) fn reconsider(&mut self, changed: &[Id], removed: &[(f64, f64)]) -> bool {
+        let edit = &mut self.edit;
+        let affected: Vec<_> = edit
+            .cuts
+            .iter()
+            .filter(|cut| {
+                let (a, b) = cut.range();
+                cut.decision != Some(Decision::Keep)
+                    && b - a - covered(removed, a, b) > 0.1
+                    && changed.iter().any(|id| {
+                        edit.term(*id)
+                            .is_some_and(|term| edit.depends_on(cut, term))
+                    })
+            })
+            .map(|cut| cut.id)
+            .collect();
+        for cut in edit
+            .cuts
+            .iter_mut()
+            .filter(|cut| affected.contains(&cut.id))
+        {
+            cut.checking = true;
+            if cut.decision == Some(Decision::Remove) {
+                cut.decision = None;
+            }
+        }
+        if edit.sections.is_empty() {
+            self.notes.topics.clear();
+            self.notes.outlined = 0;
+        }
+        self.notes.points.retain(|point| {
+            !changed.iter().any(|id| {
+                edit.term(*id).is_some_and(|term| {
+                    let (a, b) = term.spans[0];
+                    edit.words[a].start < point.end && edit.words[b - 1].end > point.start
+                })
+            })
+        });
+
+        !affected.is_empty()
+    }
+
+    pub(super) fn finished(&self) -> bool {
+        self.edit.pending.is_empty() && !self.edit.cuts.iter().any(|cut| cut.checking)
     }
 
     /// The step a run starts with, and how much of it is done.
@@ -114,7 +186,11 @@ impl Job {
             (3, part(self.notes.outlined))
         } else {
             let left = covered(&self.edit.pending, 0.0, self.edit.duration);
-            let done = 1.0 - left / self.edit.duration.max(1.0);
+            let done = if self.edit.cuts.iter().any(|cut| cut.checking) {
+                0.0
+            } else {
+                1.0 - left / self.edit.duration.max(1.0)
+            };
             (4, crate::numeric::f64_to_f32(done))
         }
     }
@@ -215,6 +291,14 @@ pub(super) type Progress = Mutex<Status>;
 pub(super) enum Stop {
     Interrupted,
     Failed(String),
+}
+
+impl From<serde_json::Error> for Stop {
+    fn from(_: serde_json::Error) -> Self {
+        Self::Failed(
+            "The language model returned an incomplete answer. Resume to retry this part.".into(),
+        )
+    }
 }
 
 impl From<Failure> for Stop {
@@ -336,7 +420,7 @@ impl Run<'_> {
                     report(status.overall(), status.checkpoint.as_deref());
                 }
             });
-            let result = speech::scan(checkpoint, gpu, &inner);
+            let result = speech::scan_local(checkpoint, gpu, &inner);
             drop(done);
             result
         });
@@ -345,21 +429,32 @@ impl Run<'_> {
         }
         let report = result
             .map_err(|_| Stop::Failed("Could not create temporary files for this scan.".into()))?;
-        if report.transcribed {
+        Self::completed_audio(checkpoint, report)
+    }
+
+    fn completed_audio(
+        checkpoint: &speech::Checkpoint,
+        report: speech::Report,
+    ) -> Result<speech::Report, Stop> {
+        if report.transcribed
+            && report.audio.len() == checkpoint.track.len()
+            && report.notice.is_none()
+            && checkpoint.clips.iter().all(|clip| clip.complete)
+        {
             return Ok(report);
         }
         Err(Stop::Failed(
             match report.notice {
-                Some(notice) if notice.starts_with("GPU") => {
+                Some(speech::Notice::Gpu) => {
                     "Speech recognition stopped. Close other apps that use the graphics card, then resume the scan."
                 }
-                Some(notice) if notice.starts_with("Persian scan unavailable") => {
+                Some(speech::Notice::Interpreter) => {
                     "Speech recognition needs uv. Install it, or set SCISSORS_WHISPER_PYTHON, then resume the scan."
                 }
-                Some(notice) if notice.starts_with("No unmuted") => {
+                Some(speech::Notice::Muted) => {
                     "These recordings have no sound to write down. Check that they are not muted."
                 }
-                Some(notice) if notice.starts_with("FFmpeg") => {
+                Some(speech::Notice::Decode) => {
                     "The sound of a recording could not be read. Check that its file is still there."
                 }
                 _ => "Speech recognition stopped before the end. Resume the scan to try again.",
@@ -378,27 +473,31 @@ impl Run<'_> {
         let mut latest = self.job.clone();
         let mut heard = usize::MAX;
         let active = self.active;
-        let report =
-            self.recognize(&mut checkpoint, machine.uses_graphics(), |_, checkpoint| {
-                let Some(checkpoint) = checkpoint else {
-                    return;
-                };
-                // Chunks only ever add words, so their count tells whether there is news.
-                let count = checkpoint
-                    .clips
-                    .iter()
-                    .map(|clip| clip.audio.words.len() + usize::from(clip.complete))
-                    .sum();
-                if count != heard
-                    && let Some(progress) = active.upgrade()
-                {
-                    heard = count;
-                    latest.notes.speech.clone_from(&checkpoint.clips);
-                    let mut status = progress.lock().unwrap();
-                    status.fraction = latest.heard();
-                    status.found = Some(Arc::new(latest.clone()));
-                }
-            })?;
+        let result = self.recognize(&mut checkpoint, machine.uses_graphics(), |_, checkpoint| {
+            let Some(checkpoint) = checkpoint else {
+                return;
+            };
+            // Chunks only ever add words, so their count tells whether there is news.
+            let count = checkpoint
+                .clips
+                .iter()
+                .map(|clip| clip.audio.words.len() + usize::from(clip.complete))
+                .sum();
+            if count != heard
+                && let Some(progress) = active.upgrade()
+            {
+                heard = count;
+                latest.notes.speech.clone_from(&checkpoint.clips);
+                let mut status = progress.lock().unwrap();
+                status.fraction = latest.heard();
+                status.found = Some(Arc::new(latest.clone()));
+            }
+        });
+        if result.is_err() {
+            self.job.notes.speech = checkpoint.clips;
+            self.publish()?;
+        }
+        let report = result?;
         let words = words(&self.job.layout, &report);
         if words.is_empty() {
             return Err(Stop::Failed(
@@ -430,9 +529,50 @@ impl Run<'_> {
             self.publish()?;
         }
         self.outline(reader)?;
+        while let Some(index) = self.job.edit.cuts.iter().position(|cut| cut.checking) {
+            self.check_changed(reader, index)?;
+            self.publish()?;
+        }
         while let Some(&(start, end)) = self.job.edit.pending.first() {
             self.look_for_cuts(reader, start, end)?;
             self.publish()?;
+        }
+        Ok(())
+    }
+
+    /// A correction may change either the proposed cut or its earlier explanation.
+    fn check_changed(&mut self, reader: &mut impl Reader, index: usize) -> Result<(), Stop> {
+        let edit = &self.job.edit;
+        let cut = &edit.cuts[index];
+        let (start, end) = cut.range();
+        let overlap = |start, end| {
+            let first = edit.lines.partition_point(|line| line.end <= start);
+            let last = edit.lines.partition_point(|line| line.start < end);
+            first..last.max(first)
+        };
+        let earlier = cut
+            .need
+            .as_ref()
+            .map_or(0..0, |need| overlap(need.start, need.end));
+        let proposal = Proposal {
+            lines: overlap(start, end),
+            kind: cut.kind,
+            title: cut.title.clone(),
+            reason: cut.reason.clone(),
+            covered_by: None,
+        };
+        let safe = !proposal.lines.is_empty()
+            && (cut.need.is_none() || !earlier.is_empty())
+            && analysis::read_check(&reader.ask(&analysis::ask_check(
+                &edit.lines,
+                &proposal,
+                &edit.lines[earlier],
+            ))?)?;
+        let cut = &mut self.job.edit.cuts[index];
+        cut.checking = false;
+        if !safe {
+            cut.decision = Some(Decision::Keep);
+            cut.reason="After the wording changed, this passage could contain useful information. Keep it unless you are sure.".into();
         }
         Ok(())
     }
@@ -452,14 +592,14 @@ impl Run<'_> {
                 &job.edit.lines,
                 range.clone(),
                 &job.vocabulary,
-            ));
+            )?);
             job.notes.refined = range.end;
             if range.end == count {
                 let doubts = std::mem::take(&mut job.notes.doubts);
-                let (fixes, terms) =
-                    analysis::sort_doubts(doubts, &job.edit.words, &job.vocabulary);
+                let (fixes, terms) = analysis::sort_doubts(doubts, &job.vocabulary);
                 job.edit.fixes = Arc::new(fixes);
                 job.edit.terms = terms;
+                job.edit.expose_corrections();
                 job.edit.rebuild_lines();
             }
             self.publish()?;
@@ -474,24 +614,31 @@ impl Run<'_> {
         const MOST: usize = 40;
         let edit = &self.job.edit;
         let layout = &self.job.layout;
-        let (terms, clips): (Vec<Id>, Vec<MainClip>) = edit
+        let (targets, clips): (Vec<_>, Vec<MainClip>) = edit
             .terms
             .iter()
             .filter(|term| term.answer.is_none())
             .take(MOST)
             .filter_map(|term| {
                 let (from, to) = term.spans[0];
-                let start = edit.words[from].start - AROUND;
-                let end = edit.words[to - 1].end + AROUND;
-                let (index, from, to) = layout
-                    .sources(start.max(0.0), end.min(layout.duration))
-                    .into_iter()
-                    .max_by(|a, b| (a.2 - a.1).total_cmp(&(b.2 - b.1)))?;
-                let clip = MainClip {
-                    ranges: vec![(from, to)],
-                    ..layout.clips[index].clone()
+                let sources = layout.sources(edit.words[from].start, edit.words[to - 1].end);
+                // Never use audio from another placement or across a removed interval.
+                let &[(index, start, end)] = sources.as_slice() else {
+                    return None;
                 };
-                clip.stream.is_some().then_some((term.id, clip))
+                let original = &layout.clips[index];
+                let &(low, high) = original
+                    .ranges
+                    .iter()
+                    .find(|&&(a, b)| a <= start && end <= b)?;
+                let begin = (start - AROUND).max(low);
+                let clip = MainClip {
+                    ranges: vec![(begin, (end + AROUND).min(high))],
+                    ..original.clone()
+                };
+                clip.stream
+                    .is_some()
+                    .then_some(((term.id, start - begin, end - begin), clip))
             })
             .unzip();
         if clips.is_empty() {
@@ -504,41 +651,28 @@ impl Run<'_> {
                 progress.lock().unwrap().fraction = fraction;
             }
         })?;
-        let heard: Vec<_> = report
-            .audio
+        let (ids, heard): (Vec<_>, Vec<_>) = targets
             .iter()
-            .map(|audio| {
-                audio
-                    .words
-                    .iter()
-                    .map(|word| normalize(&word.text).to_lowercase())
-                    .collect::<String>()
-            })
-            .collect();
-        self.settle_heard(&terms, &heard);
+            .zip(&report.audio)
+            .map(|(&(id, start, end), audio)| (id, heard_at(&audio.words, start, end)))
+            .unzip();
+        self.settle_heard(&ids, &heard);
         Ok(())
     }
 
-    /// Corrects the words whose second hearing holds the suggestion.
+    /// Keep confirmed spellings visible and reversible in the word list.
     fn settle_heard(&mut self, terms: &[Id], heard: &[String]) {
-        let edit = &mut self.job.edit;
-        let mut fixes = edit.fixes.to_vec();
-        edit.terms.retain(|term| {
-            let wanted = normalize(&term.suggestion).to_lowercase();
-            let confirmed = terms
-                .iter()
-                .zip(heard)
-                .any(|(id, text)| *id == term.id && !wanted.is_empty() && text.contains(&wanted));
-            if confirmed {
-                fixes.extend(term.spans.iter().map(|&span| Fix {
-                    span,
-                    text: term.suggestion.clone(),
-                }));
+        for term in &mut self.job.edit.terms {
+            if term.answer.is_none()
+                && terms
+                    .iter()
+                    .zip(heard)
+                    .any(|(id, text)| *id == term.id && same_word(text, &term.suggestion))
+            {
+                term.answer = Some(Answer::Use);
+                term.reason="Corrected automatically after a second listen. You can keep the original wording.".into();
             }
-            !confirmed
-        });
-        fixes.sort_by_key(|fix| fix.span.0);
-        edit.fixes = Arc::new(fixes);
+        }
     }
 
     fn outline(&mut self, reader: &mut impl Reader) -> Result<(), Stop> {
@@ -550,7 +684,7 @@ impl Run<'_> {
             let notes = &mut self.job.notes;
             let current = notes.topics.last().map(|topic| topic.title.as_str());
             let answer = reader.ask(&analysis::ask_topics(&lines, range.clone(), current))?;
-            let found = analysis::read_topics(&answer, &lines, range.clone());
+            let found = analysis::read_topics(&answer, &lines, range.clone())?;
             notes.topics.extend(found);
             notes.outlined = range.end;
             self.publish()?;
@@ -559,7 +693,7 @@ impl Run<'_> {
         let topics = self.job.notes.topics.clone();
         let topics = if topics.len() > 1 {
             let answer = reader.ask(&analysis::ask_grouping(&topics, duration))?;
-            analysis::read_grouping(&answer, &topics, duration)
+            analysis::read_grouping(&answer, &topics, duration)?
         } else {
             analysis::tidy_sections(topics, duration)
         };
@@ -609,33 +743,56 @@ impl Run<'_> {
         };
         let mut found = Vec::new();
         if !range.is_empty() {
-            let question =
-                analysis::ask_cuts(&lines, range.clone(), &title, &self.job.notes.points);
+            let earlier: Vec<_> = self
+                .job
+                .notes
+                .points
+                .iter()
+                .filter(|point| point.end <= start)
+                .cloned()
+                .collect();
+            let question = analysis::ask_cuts(&lines, range.clone(), &title, &earlier);
             let answer = reader.ask(&question)?;
-            let (points, proposals) =
-                analysis::read_cuts(&answer, &lines, range, &self.job.notes.points);
+            let (points, proposals) = analysis::read_cuts(&answer, &lines, range, &earlier)?;
             for proposal in proposals {
                 let covered = proposal
                     .covered_by
                     .as_ref()
                     .map_or(0..0, |point| self.job.edit.lines_in(point.start, point.end));
                 let check = analysis::ask_check(&lines, &proposal, &lines[covered]);
-                if analysis::read_check(&reader.ask(&check)?) {
+                if analysis::read_check(&reader.ask(&check)?)? {
                     found.push(self.cut(&proposal, start, until));
                 }
             }
+            self.job
+                .notes
+                .points
+                .retain(|point| point.start < start || point.start >= until);
             self.job.notes.points.extend(points);
+            self.job
+                .notes
+                .points
+                .sort_by(|a, b| a.start.total_cmp(&b.start));
         }
+        self.add_silences(&mut found, start, until);
+        let edit = &mut self.job.edit;
+        found.retain(|new| !edit.conflicts_with_decisions(new));
+        let next = edit.cuts.iter().map(|cut| cut.id).max().unwrap_or_default() + 1;
+        for (cut, id) in found.into_iter().zip(next..) {
+            edit.cuts.push(Cut { id, ..cut });
+        }
+        edit.cuts.sort_by(|a, b| a.start.total_cmp(&b.start));
+        if until < end - 0.05 {
+            edit.pending[0].0 = until.max(start + 0.05);
+        } else {
+            edit.pending.remove(0);
+        }
+        Ok(())
+    }
+
+    fn add_silences(&self, found: &mut Vec<Cut>, start: f64, until: f64) {
         for (from, to) in analysis::quiet(&self.job.edit.words, start, until) {
-            if covered(
-                &found
-                    .iter()
-                    .map(|cut: &Cut| (cut.start, cut.end))
-                    .collect::<Vec<_>>(),
-                from,
-                to,
-            ) > 0.0
-            {
+            if found.iter().any(|cut| cut.start < to && cut.end > from) {
                 continue;
             }
             found.push(Cut {
@@ -650,22 +807,11 @@ impl Run<'_> {
                 end: to,
                 need: None,
                 term: None,
+                checking: false,
                 decision: None,
                 edges: None,
             });
         }
-        let edit = &mut self.job.edit;
-        let next = edit.cuts.iter().map(|cut| cut.id).max().unwrap_or_default() + 1;
-        for (cut, id) in found.into_iter().zip(next..) {
-            edit.cuts.push(Cut { id, ..cut });
-        }
-        edit.cuts.sort_by(|a, b| a.start.total_cmp(&b.start));
-        if until < end - 0.05 {
-            edit.pending[0].0 = until.max(start + 0.05);
-        } else {
-            edit.pending.remove(0);
-        }
-        Ok(())
     }
 
     fn cut(&self, proposal: &Proposal, low: f64, high: f64) -> Cut {
@@ -704,10 +850,26 @@ impl Run<'_> {
             end: end.min(high),
             need,
             term,
+            checking: false,
             decision: None,
             edges: None,
         }
     }
+}
+
+/// Only words centered in the disputed span count as confirmation.
+fn heard_at(words: &[Word], start: f64, end: f64) -> String {
+    let mut heard = String::new();
+    for word in words
+        .iter()
+        .filter(|w| (start..end).contains(&f64::midpoint(w.start, w.end)))
+    {
+        if !analysis::confident(word) {
+            return String::new();
+        }
+        heard.push_str(&word.text);
+    }
+    heard
 }
 
 /// The recognizer's words in recording time. It hears each clip from its first range to its
@@ -734,7 +896,7 @@ fn words(layout: &Layout, report: &speech::Report) -> Vec<Word> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::model::tests::word;
     use super::*;
     use serde_json::json;
@@ -784,6 +946,23 @@ mod tests {
         }
     }
 
+    /// Complete a UI fixture's queued rechecks without using the local models.
+    pub(in crate::app::livestream) fn finish_checks(live: &mut super::super::Livestream) {
+        let job = live.job.clone().unwrap();
+        assert!(!job.finished() && job.edit.pending.is_empty());
+        let token = Arc::new(Progress::new(Status::new(&job)));
+        let active = Arc::downgrade(&token);
+        let mut run = Run {
+            job,
+            active: &active,
+        };
+        run.read(&mut Script, |_| Ok(())).unwrap();
+        live.scanning = Some(token);
+        live.absorb();
+        live.scanning = None;
+        assert!(live.job.as_ref().unwrap().finished());
+    }
+
     fn job() -> Job {
         let clip = MainClip {
             id: "a".into(),
@@ -829,9 +1008,10 @@ mod tests {
         };
         run.read(&mut Script, |_| Ok(())).unwrap();
         let edit = &run.job.edit;
-        assert_eq!(edit.fixes.len(), 1);
+        assert!(edit.fixes.is_empty());
+        assert_eq!(edit.terms[0].answer, Some(Answer::Use));
         assert!(edit.lines[0].text.ends_with("React"));
-        assert_eq!(edit.terms.len(), 1);
+        assert_eq!(edit.terms.len(), 3);
         assert_eq!(edit.sections.len(), 2);
         assert!((edit.sections[1].start - 300.0).abs() < 1e-9);
         let kinds: Vec<_> = edit.cuts.iter().map(|cut| cut.kind).collect();
@@ -842,7 +1022,7 @@ mod tests {
         assert!(kinds.contains(&Kind::NoSpeech));
         let repeat = edit.cuts.iter().find(|it| it.kind == Kind::Repeat).unwrap();
         assert_eq!(repeat.need.as_ref().map(|need| need.start), Some(10.0));
-        assert_eq!(repeat.term, Some(edit.terms[0].id));
+        assert_eq!(repeat.term, Some(edit.terms[2].id));
         assert!(run.job.finished());
         let mut ids: Vec<_> = edit.cuts.iter().map(|cut| cut.id).collect();
         ids.sort_unstable();
@@ -911,8 +1091,9 @@ mod tests {
         run.settle_heard(&[4], &["و".into()]);
         assert_eq!(run.job.edit.terms.len(), 1);
         run.settle_heard(&[4], &["بعدabortcontrollerمیاد".into()]);
-        assert!(run.job.edit.terms.is_empty());
-        assert_eq!(run.job.edit.fixes[0].text, "AbortController");
+        assert_eq!(run.job.edit.terms[0].answer, None);
+        run.settle_heard(&[4], &["AbortController".into()]);
+        assert_eq!(run.job.edit.terms[0].answer, Some(Answer::Use));
     }
 
     #[test]
@@ -958,5 +1139,130 @@ mod tests {
             .map(|word| word.start)
             .collect();
         assert_eq!(starts, [1.0, 11.0, 22.0]);
+    }
+
+    #[test]
+    fn one_successful_recording_does_not_mask_a_decode_failure() {
+        let mut clips = job().layout.clips.clone();
+        clips.push(clips[0].clone());
+        let mut checkpoint = speech::Checkpoint::new(clips, String::new(), true);
+        Arc::make_mut(&mut checkpoint.clips[0]).complete = true;
+        let report = |notice| speech::Report {
+            audio: vec![crate::app::cleanup::model::Audio::default(); 2],
+            transcribed: true,
+            notice,
+        };
+        assert!(Run::completed_audio(&checkpoint, report(Some(speech::Notice::Decode))).is_err());
+        assert!(Run::completed_audio(&checkpoint, report(None)).is_err());
+        Arc::make_mut(&mut checkpoint.clips[1]).complete = true;
+        assert!(Run::completed_audio(&checkpoint, report(None)).is_ok());
+    }
+
+    #[test]
+    fn rechecks_use_the_corrected_words_and_retry_a_failed_check() {
+        struct Recheck(&'static str);
+        impl Reader for Recheck {
+            fn ask(&mut self, question: &Question) -> Result<String, Stop> {
+                assert!(question.prompt.contains("CustomController"));
+                Ok(self.0.into())
+            }
+        }
+        let job = job();
+        let token = Arc::new(Progress::new(Status::new(&job)));
+        let weak = Arc::downgrade(&token);
+        let mut run = Run { job, active: &weak };
+        run.read(&mut Script, |_| Ok(())).unwrap();
+        let edit = &mut run.job.edit;
+        edit.terms[2].answer = Some(Answer::Edit("CustomController".into()));
+        edit.rebuild_lines();
+        let repeat = edit
+            .cuts
+            .iter_mut()
+            .find(|cut| cut.kind == Kind::Repeat)
+            .unwrap();
+        let id = repeat.id;
+        repeat.checking = true;
+        assert!(run.read(&mut Recheck("{}"), |_| Ok(())).is_err());
+        assert!(!run.job.finished());
+        run.read(&mut Recheck(r#"{"safe":false}"#), |_| Ok(()))
+            .unwrap();
+        assert!(run.job.finished());
+        assert_eq!(run.job.edit.cut(id).unwrap().decision, Some(Decision::Keep));
+    }
+
+    #[test]
+    fn review_probe_recheck_kept() {
+        let job = job();
+        let token = Arc::new(Progress::new(Status::new(&job)));
+        let active = Arc::downgrade(&token);
+        let mut run = Run {
+            job,
+            active: &active,
+        };
+        run.read(&mut Script, |_| Ok(())).unwrap();
+        let first = run
+            .job
+            .edit
+            .cuts
+            .iter_mut()
+            .find(|c| c.kind == Kind::NoSpeech)
+            .unwrap();
+        let wanted = first.range();
+        first.decision = Some(super::super::model::Decision::Keep);
+        let gone = [(280., 281.)];
+        run.job.edit = run.job.edit.without(&gone, &gone);
+        run.job.notes = run.job.notes.without(&gone);
+        run.read(&mut Script, |_| Ok(())).unwrap();
+        let copies: Vec<_> = run
+            .job
+            .edit
+            .cuts
+            .iter()
+            .filter(|c| c.range() == wanted)
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+    }
+
+    #[test]
+    fn review_probe_hearing_wrong_codec() {
+        let job = job();
+        let mut run = Run {
+            job,
+            active: &Weak::new(),
+        };
+        run.job.edit.terms = vec![super::super::model::Term {
+            id: 4,
+            spans: vec![(5, 7)],
+            suggestion: "h265".into(),
+            reason: String::new(),
+            answer: None,
+        }];
+        run.settle_heard(
+            &[4],
+            &[heard_at(&[word(0.0, "h265"), word(1.0, "h264")], 1.0, 1.4)],
+        );
+        assert_eq!(run.job.edit.terms.len(), 1, "{:?}", run.job.edit.fixes);
+    }
+
+    #[test]
+    fn review_probe_truncated_response() {
+        struct Truncated;
+        impl Reader for Truncated {
+            fn ask(&mut self, _: &Question) -> Result<String, Stop> {
+                Ok(r#"{"cuts":[{"#.to_string())
+            }
+        }
+        let job = job();
+        let token = Arc::new(Progress::new(Status::new(&job)));
+        let active = Arc::downgrade(&token);
+        let mut run = Run {
+            job,
+            active: &active,
+        };
+        let result = run.read(&mut Truncated, |_| Ok(()));
+        assert!(
+            result.is_err() || !run.job.finished(),
+            "scan marked complete with malformed responses"
+        );
     }
 }

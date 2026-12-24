@@ -3,10 +3,10 @@
 
 use super::{
     Button, ButtonSize, ButtonVariant, Checkbox, Chip, ColorScheme, ColorSwatch, IconButton,
-    IconButtonSize, IconButtonVariant, LinearProgress, ListItem, M3Text, Menu, MenuItem, Notice,
-    PresetItem, SegmentedButton, Select, Slider, Switch, SwitchRow, Symbol, TextField, Toast,
-    Toggle, caption, color, div, key_hint, list_subheader, media_tag, panel, section_heading,
-    theme, tooltip_bubble,
+    IconButtonSize, IconButtonVariant, LinearProgress, ListItem, ListRow, M3Text, Menu, MenuItem,
+    Notice, PresetItem, SegmentedButton, Select, Slider, Switch, SwitchRow, Symbol, TextField,
+    Toast, Toggle, caption, color, div, key_hint, list_subheader, media_tag, panel,
+    section_heading, theme, tooltip_bubble,
 };
 use crate::app::{Context, ScissorsRoot, Window};
 use crate::material::{spacing, typography};
@@ -119,20 +119,36 @@ impl ScissorsRoot {
                     .child(section_heading("Presets", scheme))
                     .child(Self::preset_list(state, scheme, window, cx))
                     .child(section_heading("Menu", scheme))
-                    .child(
-                        Menu::new(
-                            "gallery-menu",
-                            vec![
-                                MenuItem::new("New project").shortcut("Ctrl N"),
-                                MenuItem::new("Open project").shortcut("Ctrl O"),
-                                MenuItem::new("Save").shortcut("Ctrl S").enabled(false),
-                            ],
-                        )
-                        .build(scheme, window, cx),
-                    )
+                    .child(Self::gallery_menu(scheme, window, cx))
                     .child(list_subheader("Details", scheme))
+                    .child(
+                        ListRow::new("gallery-list-row", "Selected recording")
+                            .selected(true)
+                            .build(scheme)
+                            .h(theme::ui_rem(40.0))
+                            .px(theme::ui_rem(spacing::SPACE_3))
+                            .child("Selected recording"),
+                    )
                     .child(ListItem::new("Length").value("0:31").build(scheme)),
             )
+    }
+
+    fn gallery_menu(
+        scheme: &ColorScheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        Menu::new(
+            "gallery-menu",
+            vec![
+                MenuItem::new("New project").shortcut("Ctrl N"),
+                MenuItem::new("Open project")
+                    .description("Choose a saved file")
+                    .shortcut("Ctrl O"),
+                MenuItem::new("Save").shortcut("Ctrl S").enabled(false),
+            ],
+        )
+        .build(scheme, window, cx)
     }
 
     fn update_m3_gallery(

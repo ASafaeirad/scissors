@@ -518,6 +518,11 @@ impl ScissorsRoot {
 
     pub(super) fn project_snapshot(&self) -> ProjectFile {
         let mut file = ProjectFile::capture(&self.project, &self.file_queue);
+        if self.project.livestream.open
+            && let Some(live) = file.livestream.as_mut()
+        {
+            live.set_review_time(self.livestream_time());
+        }
         file.playhead_millis =
             crate::numeric::rounded_f64_to_u64(self.project_playhead_seconds() * 1000.0);
         file.timeline_controls = SavedTimelineControls {

@@ -11,7 +11,7 @@ pub(super) use element::{ScissorsTextInputColors, ScissorsTextInputSpec, m3_text
 #[cfg(test)]
 pub(super) use element::{should_capture_text_input_drag, should_handle_text_input};
 pub(super) use runtime::{
-    ScissorsTextInputKind, ScissorsTextInputMetrics, ScissorsTextInputRuntime,
+    LivestreamField, ScissorsTextInputKind, ScissorsTextInputMetrics, ScissorsTextInputRuntime,
     ScissorsTextInputUiState, ScissorsTimecodeInputDraft, clamp_text_input_scroll_x,
     text_input_scroll_x_for_cursor,
 };

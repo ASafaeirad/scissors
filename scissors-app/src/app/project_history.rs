@@ -12,6 +12,7 @@ pub(super) struct TimelineSnapshot {
     pub(super) workspace: Vec<WorkspaceEntry>,
     pub(super) tracks: Tracks,
     pub(super) selected: Option<String>,
+    pub(super) draft_speed: (u64, Option<f64>),
 }
 
 #[derive(Clone, Default)]

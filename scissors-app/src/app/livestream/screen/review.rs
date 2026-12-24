@@ -141,7 +141,6 @@ fn queue(root: &ScissorsRoot, shown: &Shown, current: Option<&Cut>, ui: &mut Ui)
                     div()
                         .m3_type(typography::TIMECODE)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .line_height(rem(22.5))
                         .child(view.title.clone()),
                 )
                 .child(
@@ -164,7 +163,15 @@ fn queue(root: &ScissorsRoot, shown: &Shown, current: Option<&Cut>, ui: &mut Ui)
                             &scheme,
                         )),
                 )
-                .child(bar(view.draft / view.length().max(1.0), 6.0, &scheme).mt(rem(6.0))),
+                .child(
+                    m3::LinearProgress::new(
+                        "livestream-section-length",
+                        "Section duration kept",
+                        crate::numeric::f64_to_f32(view.draft / view.length().max(1.0)),
+                    )
+                    .build(&scheme)
+                    .mt(rem(6.0)),
+                ),
         )
         .child(tabs.flex_none())
         .child(
@@ -326,7 +333,7 @@ fn comparison(
 }
 
 fn decisions(shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div {
-    let held = shown.edit.waits_for(cut).is_some();
+    let held = cut.checking || shown.edit.waits_for(cut).is_some();
     let options = [
         ("keep", "Keep", "K", State::Keep, Decision::Keep, 1.0),
         (
@@ -369,7 +376,6 @@ fn decisions(shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div {
                 })
                 .flex_basis(rem(0.0))
                 .min_w_0()
-                .h(rem(52.0))
                 .gap(rem(10.0))
                 .m3_type(typography::TITLE_SMALL)
                 .children(hint);
@@ -466,17 +472,15 @@ fn why(root: &ScissorsRoot, shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div 
     });
     let word = edit.waits_for(cut).map(|term| {
         let id = term.id;
-        let check = ui
-            .button(
-                "livestream-check-word",
-                "Check the word",
-                ButtonVariant::Tonal,
-                move |root, _, cx| {
-                    root.livestream_go(Screen::Words, cx);
-                    root.select_livestream_term(id, cx);
-                },
-            )
-            .bg(color(scheme.surface_container_highest));
+        let check = ui.button(
+            "livestream-check-word",
+            "Check the word",
+            ButtonVariant::Tonal,
+            move |root, _, cx| {
+                root.livestream_go(Screen::Words, cx);
+                root.select_livestream_term(id, cx);
+            },
+        );
         m3::Notice::new(
             "livestream-held",
             format!(
@@ -499,7 +503,7 @@ fn why(root: &ScissorsRoot, shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div 
     });
     let compare = cut.need.is_some().then(|| {
         let id = cut.id;
-        ui.button(
+        let button = Button::new(
             "livestream-compare",
             if comparing {
                 "Close comparison"
@@ -507,15 +511,10 @@ fn why(root: &ScissorsRoot, shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div 
                 "Compare with the first version"
             },
             ButtonVariant::Tonal,
-            move |root, _, cx| {
-                let comparing = root.project.livestream.comparing;
-                root.open_livestream_cut(id, !comparing, cx);
-            },
         )
-        .when(comparing, |button| {
-            button
-                .bg(color(scheme.primary))
-                .text_color(color(scheme.on_primary))
+        .selected(comparing);
+        ui.press(button, "livestream-compare", true, move |root, _, cx| {
+            root.open_livestream_cut(id, !comparing, cx);
         })
     });
     let transcript = transcript(shown, cut, ui);
@@ -553,6 +552,12 @@ fn why(root: &ScissorsRoot, shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div 
         )
         .child(div().flex_none().child(cut.reason.clone()))
         .children(word)
+        .when(cut.checking, |pane| {
+            pane.child(m3::caption(
+                "The wording changed. Finish the scan to recheck this suggestion.",
+                &scheme,
+            ))
+        })
         .children(loose)
         .children(compare)
         .child(transcript)
@@ -732,7 +737,7 @@ fn line(
                 div()
                     .m3_type(typography::LABEL_SMALL)
                     .font_weight(gpui::FontWeight::NORMAL)
-                    .line_height(rem(27.0))
+                    .line_height(rem(typography::TRANSCRIPT.line_height))
                     .text_color(color(scheme.on_surface_variant))
                     .when(gone, |time| {
                         time.ml(rem(-inset + 6.0))
@@ -866,9 +871,7 @@ fn summary(shown: &Shown, ui: &mut Ui) -> gpui::Div {
                         .gap(rem(14.0))
                         .child(
                             div()
-                                .m3_type(typography::DISPLAY_LARGE)
-                                .text_size(rem(56.0))
-                                .line_height(rem(56.0))
+                                .m3_type(typography::DISPLAY_MEDIUM)
                                 .child(length(view.draft)),
                         )
                         .child(

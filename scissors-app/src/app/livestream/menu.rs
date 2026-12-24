@@ -101,48 +101,67 @@ pub(in crate::app) fn assistant_menu(
     cx: &mut Context<ScissorsRoot>,
 ) -> Option<gpui::Div> {
     let open = open.filter(|menu| menu.target == MenuTarget::Assistant)?;
-    let colors = m3::menu_colors(true, scheme);
-    let saved = assistant
-        .saved
-        .as_ref()
-        .map(|saved| card(saved, scheme, window, cx));
-    let edit = if saved.is_some() {
+    let mut actions = Vec::new();
+    let mut items = Vec::new();
+    let mut push = |id: &'static str,
+                    label: &'static str,
+                    description: Option<&'static str>,
+                    action: fn(&mut ScissorsRoot, &Context<ScissorsRoot>)| {
+        let mut item = m3::MenuItem::new(label).selector(id);
+        if let Some(text) = description {
+            item = item.description(text);
+        }
+        if let Some(focus) = open.focus(items.len()) {
+            item = item.focus(focus);
+        }
+        items.push(item);
+        actions.push(action);
+    };
+    if let Some(saved) = &assistant.saved {
+        push(
+            "timeline-assistant-resume",
+            saved.action,
+            None,
+            ScissorsRoot::resume_livestream,
+        );
+        if saved.sections {
+            push(
+                "timeline-assistant-sections",
+                "All sections",
+                None,
+                ScissorsRoot::open_livestream_sections,
+            );
+        }
+    }
+    let edit = if assistant.saved.is_some() {
         "Edit another livestream"
     } else {
         "Edit a livestream"
     };
-    let menu = div()
-        .id("timeline-assistant")
-        .flex()
-        .flex_col()
+    push(
+        "timeline-assistant-livestream",
+        edit,
+        Some("Turn a long recording into a tutorial, one section at a time"),
+        ScissorsRoot::open_livestream_setup,
+    );
+    push(
+        "timeline-assistant-cleanup",
+        "Clean up speech",
+        Some("Remove pauses and filler words"),
+        ScissorsRoot::open_cleanup,
+    );
+    let mut menu = m3::Menu::new("timeline-assistant", items);
+    if let Some(saved) = &assistant.saved {
+        menu = menu.header(card(saved, scheme, cx));
+    }
+    let menu = menu
+        .on_select(cx.listener(move |root, index: &usize, window, cx| {
+            root.close_menu(true, window, cx);
+            actions[*index](root, cx);
+            cx.notify();
+        }))
+        .build(scheme, window, cx)
         .w(theme::ui_rem(WIDTH))
-        .p(theme::ui_rem(10.0))
-        .gap(theme::ui_rem(4.0))
-        .rounded(theme::ui_rem(shape::CORNER_LARGE))
-        .shadow(m3::menu_shadows(scheme))
-        .occlude()
-        .bg(color(colors.container))
-        .text_color(color(colors.content))
-        .role(gpui::Role::Menu)
-        .children(saved)
-        .child(item(
-            "timeline-assistant-livestream",
-            edit,
-            "Turn a long recording into a tutorial, one section at a time",
-            open.focus(0),
-            scheme,
-            cx,
-            |root, cx| root.open_livestream_setup(cx),
-        ))
-        .child(item(
-            "timeline-assistant-cleanup",
-            "Clean up speech",
-            "Remove pauses and filler words",
-            open.focus(1),
-            scheme,
-            cx,
-            |root, cx| root.open_cleanup(cx),
-        ))
         .child(
             m3::caption(
                 "Runs on this computer. Nothing is cut until you apply it.",
@@ -159,76 +178,12 @@ pub(in crate::app) fn assistant_menu(
     ))
 }
 
-/// A two-line choice.
-fn item(
-    id: &'static str,
-    title: &'static str,
-    text: &'static str,
-    focus: Option<&FocusHandle>,
-    scheme: &ColorScheme,
-    cx: &Context<ScissorsRoot>,
-    act: impl Fn(&mut ScissorsRoot, &mut Context<ScissorsRoot>) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let hover = scheme.surface_container;
-    let row = div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .p(theme::ui_rem(10.0))
-        .rounded(theme::ui_rem(shape::CORNER_SMALL))
-        .cursor_pointer()
-        .hover(move |row| row.bg(color(hover)))
-        .child(div().m3_type(typography::TITLE_SMALL).child(title))
-        .child(m3::caption(text, scheme))
-        .on_click(cx.listener(move |root, _, window, cx| {
-            root.close_menu(true, window, cx);
-            act(root, cx);
-            cx.notify();
-        }));
-    m3::apply_accessible(row, gpui::Role::MenuItem, title, true, focus, scheme)
-}
-
 /// The livestream to go on with, above the other choices.
-fn card(
-    saved: &Saved,
-    scheme: &ColorScheme,
-    window: &mut Window,
-    cx: &mut Context<ScissorsRoot>,
-) -> gpui::Div {
+fn card(saved: &Saved, scheme: &ColorScheme, cx: &mut Context<ScissorsRoot>) -> gpui::Div {
     let picture = saved
         .picture
         .as_ref()
         .and_then(|(path, source)| filmstrip::picture(path, *source, cx));
-    let mut button = |id: &'static str,
-                      label: &'static str,
-                      variant: ButtonVariant,
-                      act: fn(&mut ScissorsRoot, &Context<ScissorsRoot>)| {
-        Button::new(id, label, variant)
-            .build(scheme, window, cx)
-            .debug_selector(move || id.into())
-            .flex_1()
-            .when(variant == ButtonVariant::Tonal, |button| {
-                button.bg(color(scheme.surface_container_highest))
-            })
-            .on_click(cx.listener(move |root, _, window, cx| {
-                root.close_menu(true, window, cx);
-                act(root, cx);
-                cx.notify();
-            }))
-    };
-    let resume = button(
-        "timeline-assistant-resume",
-        saved.action,
-        ButtonVariant::Filled,
-        ScissorsRoot::resume_livestream,
-    );
-    let sections = saved.sections.then(|| {
-        button(
-            "timeline-assistant-sections",
-            "All sections",
-            ButtonVariant::Tonal,
-            ScissorsRoot::open_livestream_sections,
-        )
-    });
     div()
         .flex()
         .flex_col()
@@ -277,13 +232,6 @@ fn card(
                 ),
         )
         .child(m3::caption(saved.text.clone(), scheme))
-        .child(
-            div()
-                .flex()
-                .gap(theme::ui_rem(6.0))
-                .child(resume)
-                .children(sections),
-        )
 }
 
 /// The button that opens the menu, which shows how far a running scan is.
@@ -300,6 +248,10 @@ pub(in crate::app) fn assistant_button(
         || "AI Assistant".to_string(),
         |fraction| format!("Scanning {:.0}%", (fraction * 100.0).floor()),
     );
+    let count = 2 + assistant
+        .saved
+        .as_ref()
+        .map_or(0, |saved| 1 + usize::from(saved.sections));
     let menu = assistant_menu(assistant, open, scheme, window, cx);
     div()
         .relative()
@@ -312,8 +264,8 @@ pub(in crate::app) fn assistant_button(
                 .debug_selector(|| "timeline-cleanup".to_string())
                 .aria_expanded(menu.is_some())
                 .when(enabled, |button| {
-                    button.on_click(cx.listener(|root, event: &ClickEvent, window, cx| {
-                        root.toggle_menu(MenuTarget::Assistant, 2, event, window, cx);
+                    button.on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
+                        root.toggle_menu(MenuTarget::Assistant, count, event, window, cx);
                     }))
                 }),
         )

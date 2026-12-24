@@ -15,6 +15,11 @@ use std::{collections::HashMap, sync::Arc};
 pub(in crate::app) struct SavedLivestream {
     /// The scanned clips. Ids index the project's saved clips, where those still exist.
     clips: Vec<MainClip<Option<usize>>>,
+    /// (current project clip index, original scanned placement index)
+    #[serde(default)]
+    descendants: Vec<(usize, usize)>,
+    #[serde(default)]
+    applied_speed: Option<f64>,
     vocabulary: Vec<String>,
     notes: Notes,
     words: Arc<Vec<Word>>,
@@ -45,6 +50,10 @@ pub(in crate::app) struct SavedLivestream {
 #[serde(rename_all = "camelCase", default)]
 struct SavedPlace {
     screen: SavedScreen,
+    zoom: super::Zoom,
+    filter: super::Filter,
+    list: super::Filter,
+    time: Option<f64>,
     section: Id,
     cut: Option<Id>,
     term: Option<Id>,
@@ -82,7 +91,24 @@ impl Livestream {
             term,
             join,
         } = self.place;
+        let mut descendants: Vec<_> = job
+            .layout
+            .descendants
+            .iter()
+            .filter_map(|(child, parent)| {
+                Some((
+                    *indices.get(child.as_str())?,
+                    job.layout
+                        .clips
+                        .iter()
+                        .position(|clip| &clip.id == parent)?,
+                ))
+            })
+            .collect();
+        descendants.sort_unstable();
         Some(SavedLivestream {
+            descendants,
+            applied_speed: self.applied_speed,
             clips: job
                 .layout
                 .clips
@@ -103,6 +129,10 @@ impl Livestream {
             speed: self.speed,
             fade: self.fade,
             place: SavedPlace {
+                zoom: self.zoom,
+                filter: self.filter,
+                list: self.list,
+                time: self.resume_at,
                 screen: match screen {
                     Screen::Setup | Screen::Scan => SavedScreen::Scan,
                     Screen::Words => SavedScreen::Words,
@@ -121,6 +151,11 @@ impl Livestream {
 }
 
 impl SavedLivestream {
+    pub(in crate::app) fn set_review_time(&mut self, time: f64) {
+        if self.place.screen == SavedScreen::Review {
+            self.place.time = Some(time);
+        }
+    }
     /// Whether every reference points at something that exists. The file can be edited by hand.
     fn valid(&self) -> bool {
         let words = self.words.len();
@@ -156,7 +191,7 @@ impl SavedLivestream {
         if !self.valid() {
             return None;
         }
-        let layout = Layout::new(
+        let mut layout = Layout::new(
             self.clips
                 .iter()
                 .enumerate()
@@ -170,6 +205,11 @@ impl SavedLivestream {
                 })
                 .collect(),
         );
+        for (child, source) in self.descendants {
+            let child = &clips.get(child)?.placement.id;
+            let source = &layout.clips.get(source)?.id;
+            layout.descendants.insert(child.clone(), source.clone());
+        }
         let mut edit = Edit {
             words: self.words,
             fixes: self.fixes,
@@ -180,6 +220,8 @@ impl SavedLivestream {
             duration: layout.duration,
             ..Edit::default()
         };
+        edit.expose_corrections();
+        edit.reopen_disputed();
         edit.rebuild_lines();
         let place = self.place;
         Some(Livestream {
@@ -200,6 +242,13 @@ impl SavedLivestream {
                 .speed
                 .filter(|speed| (1.0..=super::FASTEST).contains(speed)),
             fade: self.fade,
+            applied_speed: self
+                .applied_speed
+                .filter(|v| (1.0..=super::FASTEST).contains(v)),
+            zoom: place.zoom,
+            filter: place.filter,
+            list: place.list,
+            resume_at: place.time,
             finished: place.finished,
             place: Place {
                 screen: match place.screen {

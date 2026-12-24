@@ -113,11 +113,19 @@ fn found(shown: &Shown, ui: &mut Ui) -> gpui::Div {
     } else {
         "Nothing has been cut. Go through the sections one by one, and stop whenever you like."
     };
-    let review = (words > 0).then(|| {
+    let review = (!shown.edit.terms.is_empty()).then(|| {
         ui.button(
             "livestream-review-words",
-            format!("Review {}", many(words, "word", "words")),
-            ButtonVariant::Filled,
+            if words > 0 {
+                format!("Review {}", many(words, "word", "words"))
+            } else {
+                "Review corrections".to_owned()
+            },
+            if words > 0 {
+                ButtonVariant::Filled
+            } else {
+                ButtonVariant::Tonal
+            },
             |root, _, cx| root.livestream_go(Screen::Words, cx),
         )
         .px(rem(20.0))

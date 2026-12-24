@@ -166,18 +166,6 @@ pub(super) fn ask<T>(
     schema: &Value,
     active: &Weak<T>,
 ) -> Result<String, Failure> {
-    #[derive(Deserialize)]
-    struct Part {
-        #[serde(default)]
-        message: Option<Message>,
-        #[serde(default)]
-        error: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct Message {
-        #[serde(default)]
-        content: String,
-    }
     let mut reader = send(
         "POST",
         "/api/chat",
@@ -194,16 +182,52 @@ pub(super) fn ask<T>(
             "options": {"temperature": 0, "num_ctx": CONTEXT, "num_predict": ANSWER},
         })),
     )?;
+    receive(&mut reader, active)
+}
+
+fn receive<T>(reader: &mut BufReader<TcpStream>, active: &Weak<T>) -> Result<String, Failure> {
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(default)]
+        done: bool,
+        done_reason: Option<String>,
+        #[serde(default)]
+        message: Option<Message>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        #[serde(default)]
+        content: String,
+    }
+    let mut complete = false;
     let mut answer = String::new();
-    each_line(&mut reader, active, |line| {
+    each_line(reader, active, |line| {
         let part: Part =
             serde_json::from_str(line).map_err(|error| Failure::Failed(error.to_string()))?;
         if let Some(error) = part.error {
             return Err(Failure::Failed(error));
         }
+        if complete
+            || part
+                .done_reason
+                .as_deref()
+                .is_some_and(|reason| reason != "stop")
+        {
+            return Err(Failure::Failed(
+                "The answer ended early. Resume to retry this part.".into(),
+            ));
+        }
+        complete = part.done;
         answer.push_str(&part.message.map(|it| it.content).unwrap_or_default());
         Ok(())
     })?;
+    if !complete {
+        return Err(Failure::Failed(
+            "The answer was interrupted. Resume to retry this part.".into(),
+        ));
+    }
     Ok(answer)
 }
 
@@ -298,6 +322,24 @@ mod tests {
         let mut reader = serve("HTTP/1.0 404 Not Found\r\n\r\n{\"error\":\"missing\"}");
         let result = each_line(&mut reader, &Arc::downgrade(&active), |_| Ok(()));
         assert!(matches!(result, Err(Failure::Failed(text)) if text.contains("missing")));
+    }
+
+    #[test]
+    fn streaming_requires_a_successful_final_message() {
+        let active = Arc::new(());
+        for body in [
+            "HTTP/1.0 200 OK\r\n\r\n{\"message\":{\"content\":\"{}\"}}",
+            "HTTP/1.0 200 OK\r\n\r\n{\"done\":true,\"done_reason\":\"length\"}",
+        ] {
+            assert!(receive(&mut serve(body), &Arc::downgrade(&active)).is_err());
+        }
+        let mut reader = serve(
+            "HTTP/1.0 200 OK\r\n\r\n{\"message\":{\"content\":\"{}\"}}\n{\"done\":true,\"done_reason\":\"stop\"}",
+        );
+        assert_eq!(
+            receive(&mut reader, &Arc::downgrade(&active)).unwrap(),
+            "{}"
+        );
     }
 
     #[test]
