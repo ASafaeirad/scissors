@@ -9,11 +9,12 @@ use super::{
     analysis::{self, Doubt, Point, Proposal, Question, Topic},
     layout::Layout,
     machine::Machine,
-    model::{Answer, Cut, Decision, Edit, Id, Kind, Need, Section, covered, same_word},
+    model::{Answer, Cut, Decision, Edit, Id, Kind, Line, Need, Section, covered, same_word},
     ollama::{self, Failure},
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    ops::Range,
     sync::{Arc, Mutex, Weak, mpsc},
     time::{Duration, Instant},
 };
@@ -305,6 +306,9 @@ impl From<Failure> for Stop {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Interrupted => Self::Interrupted,
+            Failure::OutputLimit => Self::Failed(
+                "The language model reached its output limit. This part is still unchecked.".into(),
+            ),
             Failure::Offline => {
                 Self::Failed("Ollama stopped answering. Start it, then resume the scan.".into())
             }
@@ -319,7 +323,27 @@ impl From<Failure> for Stop {
 
 /// Where the scan's questions go. Tests answer them without a model.
 trait Reader {
-    fn ask(&mut self, question: &Question) -> Result<String, Stop>;
+    fn ask(&mut self, question: &Question) -> Result<String, Failure>;
+
+    /// Discard truncated output and retry a shorter prefix. The caller checkpoints only the
+    /// accepted lines, so the next request still sees everything left out by a retry.
+    fn ask_chunk(
+        &mut self,
+        lines: &[Line],
+        remaining: Range<usize>,
+        question: impl Fn(Range<usize>) -> Question,
+    ) -> Result<(Range<usize>, String), Failure> {
+        let mut range = analysis::first_chunk(lines, remaining);
+        loop {
+            match self.ask(&question(range.clone())) {
+                Err(Failure::OutputLimit) if range.len() > 1 => {
+                    range.end = range.start + range.len() / 2;
+                }
+                Ok(answer) => return Ok((range, answer)),
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 struct Local<'a> {
@@ -328,14 +352,14 @@ struct Local<'a> {
 }
 
 impl Reader for Local<'_> {
-    fn ask(&mut self, question: &Question) -> Result<String, Stop> {
-        Ok(ollama::ask(
+    fn ask(&mut self, question: &Question) -> Result<String, Failure> {
+        ollama::ask(
             &self.model,
             question.system,
             &question.prompt,
             &question.schema,
             self.active,
-        )?)
+        )
     }
 }
 
@@ -579,13 +603,12 @@ impl Run<'_> {
 
     fn refine(&mut self, reader: &mut impl Reader) -> Result<(), Stop> {
         let count = self.job.edit.lines.len();
-        if self.job.notes.refined >= count {
-            return Ok(());
-        }
-        for range in analysis::chunks(&self.job.edit.lines, self.job.notes.refined..count) {
+        while self.job.notes.refined < count {
             let job = &mut self.job;
-            let question = analysis::ask_wording(&job.edit.lines, range.clone(), &job.vocabulary);
-            let answer = reader.ask(&question)?;
+            let (range, answer) =
+                reader.ask_chunk(&job.edit.lines, job.notes.refined..count, |range| {
+                    analysis::ask_wording(&job.edit.lines, range, &job.vocabulary)
+                })?;
             job.notes.doubts.extend(analysis::read_wording(
                 &answer,
                 &job.edit.words,
@@ -680,10 +703,13 @@ impl Run<'_> {
             return Ok(());
         }
         let lines = self.job.edit.lines.clone();
-        for range in analysis::chunks(&lines, self.job.notes.outlined..lines.len()) {
+        while self.job.notes.outlined < lines.len() {
             let notes = &mut self.job.notes;
             let current = notes.topics.last().map(|topic| topic.title.as_str());
-            let answer = reader.ask(&analysis::ask_topics(&lines, range.clone(), current))?;
+            let (range, answer) =
+                reader.ask_chunk(&lines, notes.outlined..lines.len(), |range| {
+                    analysis::ask_topics(&lines, range, current)
+                })?;
             let found = analysis::read_topics(&answer, &lines, range.clone())?;
             notes.topics.extend(found);
             notes.outlined = range.end;
@@ -726,23 +752,13 @@ impl Run<'_> {
             .views()
             .into_iter()
             .find(|view| view.contains(start));
-        let (title, until) = section.map_or_else(
+        let (title, mut until) = section.map_or_else(
             || (String::new(), end),
             |view| (view.title.clone(), view.end.min(end)),
         );
         let whole = self.job.edit.lines_in(start, until);
-        let range = analysis::chunks(&lines, whole.clone())
-            .into_iter()
-            .next()
-            .unwrap_or(whole.start..whole.start);
-        // The next request starts with the first line this one leaves out.
-        let until = if range.end < whole.end {
-            lines[range.end].start
-        } else {
-            until
-        };
         let mut found = Vec::new();
-        if !range.is_empty() {
+        if !whole.is_empty() {
             let earlier: Vec<_> = self
                 .job
                 .notes
@@ -751,8 +767,12 @@ impl Run<'_> {
                 .filter(|point| point.end <= start)
                 .cloned()
                 .collect();
-            let question = analysis::ask_cuts(&lines, range.clone(), &title, &earlier);
-            let answer = reader.ask(&question)?;
+            let (range, answer) = reader.ask_chunk(&lines, whole.clone(), |range| {
+                analysis::ask_cuts(&lines, range, &title, &earlier)
+            })?;
+            if range.end < whole.end {
+                until = lines[range.end].start;
+            }
             let (points, proposals) = analysis::read_cuts(&answer, &lines, range, &earlier)?;
             for proposal in proposals {
                 let covered = proposal
@@ -905,7 +925,7 @@ pub(super) mod tests {
     struct Script;
 
     impl Reader for Script {
-        fn ask(&mut self, question: &Question) -> Result<String, Stop> {
+        fn ask(&mut self, question: &Question) -> Result<String, Failure> {
             let has = |name: &str| question.schema["properties"].get(name).is_some();
             let number = |text: &str| {
                 question
@@ -1033,11 +1053,84 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_limited_cut_answer_only_advances_past_the_lines_read_on_retry() {
+        #[derive(Default)]
+        struct LimitThenPause(Vec<Vec<usize>>);
+        impl Reader for LimitThenPause {
+            fn ask(&mut self, question: &Question) -> Result<String, Failure> {
+                if question.schema["properties"].get("cuts").is_none() {
+                    return Script.ask(question);
+                }
+                let (_, lines) = question.prompt.split_once("Transcript lines:\n").unwrap();
+                self.0.push(
+                    lines
+                        .lines()
+                        .map(|line| line.split_once(':').unwrap().0.parse().unwrap())
+                        .collect(),
+                );
+                match self.0.len() {
+                    1 => Err(Failure::OutputLimit),
+                    2 => Script.ask(question),
+                    _ => Err(Failure::Interrupted),
+                }
+            }
+        }
+        let job = job();
+        let token = Arc::new(Progress::new(Status::new(&job)));
+        let active = Arc::downgrade(&token);
+        let mut run = Run {
+            job,
+            active: &active,
+        };
+        let mut reader = LimitThenPause::default();
+        assert!(matches!(
+            run.read(&mut reader, |_| Ok(())),
+            Err(Stop::Interrupted)
+        ));
+        assert_eq!(reader.0, [vec![0, 1, 2], vec![0], vec![1, 2]]);
+        let saved = token.lock().unwrap().found.clone().unwrap();
+        assert_eq!(saved.edit.pending, [(40.0, 600.0)]);
+        assert_eq!(saved.notes.points.len(), 1);
+        run.job = (*saved).clone();
+        run.read(&mut Script, |_| Ok(())).unwrap();
+        assert!(run.job.finished());
+        assert_eq!(run.job.notes.points.len(), 1);
+        assert!(run.job.edit.cuts.iter().any(|cut| cut.kind == Kind::Repeat));
+    }
+
+    #[test]
+    fn a_limit_on_one_line_stops_without_advancing_the_checkpoint() {
+        struct AlwaysLimited(usize);
+        impl Reader for AlwaysLimited {
+            fn ask(&mut self, _: &Question) -> Result<String, Failure> {
+                self.0 += 1;
+                assert!(self.0 <= 3);
+                Err(Failure::OutputLimit)
+            }
+        }
+        let job = job();
+        let token = Arc::new(Progress::new(Status::new(&job)));
+        let active = Arc::downgrade(&token);
+        let mut run = Run {
+            job: job.clone(),
+            active: &active,
+        };
+        let mut reader = AlwaysLimited(0);
+        assert!(matches!(
+            run.read(&mut reader, |_| Ok(())),
+            Err(Stop::Failed(_))
+        ));
+        assert_eq!(reader.0, 3); // Seven lines, then three, then one.
+        assert_eq!(run.job, job);
+        assert!(token.lock().unwrap().found.is_none());
+    }
+
+    #[test]
     fn a_paused_scan_stops_and_resumes_where_it_was() {
         struct Limited(Script, usize);
         impl Reader for Limited {
-            fn ask(&mut self, question: &Question) -> Result<String, Stop> {
-                self.1 = self.1.checked_sub(1).ok_or(Stop::Interrupted)?;
+            fn ask(&mut self, question: &Question) -> Result<String, Failure> {
+                self.1 = self.1.checked_sub(1).ok_or(Failure::Interrupted)?;
                 self.0.ask(question)
             }
         }
@@ -1162,7 +1255,7 @@ pub(super) mod tests {
     fn rechecks_use_the_corrected_words_and_retry_a_failed_check() {
         struct Recheck(&'static str);
         impl Reader for Recheck {
-            fn ask(&mut self, question: &Question) -> Result<String, Stop> {
+            fn ask(&mut self, question: &Question) -> Result<String, Failure> {
                 assert!(question.prompt.contains("CustomController"));
                 Ok(self.0.into())
             }
@@ -1248,7 +1341,7 @@ pub(super) mod tests {
     fn review_probe_truncated_response() {
         struct Truncated;
         impl Reader for Truncated {
-            fn ask(&mut self, _: &Question) -> Result<String, Stop> {
+            fn ask(&mut self, _: &Question) -> Result<String, Failure> {
                 Ok(r#"{"cuts":[{"#.to_string())
             }
         }
