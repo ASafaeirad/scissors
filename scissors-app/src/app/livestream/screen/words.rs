@@ -304,6 +304,18 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
                     .m3_type(typography::LABEL_LARGE)
             }))
     };
+    let remember = m3::Checkbox::new(
+        "livestream-remember",
+        "Remember this word for future recordings",
+        root.project.livestream.remember,
+    )
+    .build(&scheme, ui.window, ui.cx)
+    .flex_none()
+    .debug_selector(|| "livestream-remember".into())
+    .on_click(ui.listen(|root, _, _| {
+        let remember = &mut root.project.livestream.remember;
+        *remember = !*remember;
+    }));
     pane(&scheme)
         .flex_1()
         .min_w_0()
@@ -344,6 +356,7 @@ fn word(root: &mut ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gp
             fixed,
             None,
         ))
+        .child(remember)
         .child(controls)
 }
 
@@ -417,17 +430,6 @@ fn reason(root: &ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gpui
             |root, _, cx| root.answer_livestream_terms(&Answer::Use, true, cx),
         )
     });
-    let remember = m3::Checkbox::new(
-        "livestream-remember",
-        "Remember this word for future recordings",
-        root.project.livestream.remember,
-    )
-    .build(&scheme, ui.window, ui.cx)
-    .debug_selector(|| "livestream-remember".into())
-    .on_click(ui.listen(|root, _, _| {
-        let remember = &mut root.project.livestream.remember;
-        *remember = !*remember;
-    }));
     pane(&scheme)
         .flex_none()
         .w(rem(380.0))
@@ -448,6 +450,4 @@ fn reason(root: &ScissorsRoot, shown: &Shown, index: usize, ui: &mut Ui) -> gpui
         )
         .children(places)
         .children(notice)
-        .child(grow())
-        .child(remember)
 }
