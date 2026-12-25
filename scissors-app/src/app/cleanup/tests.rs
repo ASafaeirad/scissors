@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::project::tests::project;
 use model::{Audio, AudioKind, Finding, Word, phrases, suggestions};
-use review::{Kind, Rules, Token};
+use review::{Kind, Rules, State, Token};
 
 fn word(start: f64, end: f64, text: &str) -> Word {
     Word {
@@ -124,16 +124,25 @@ fn session(root: &ScissorsRoot, audio: Vec<Audio>, words: &str) -> review::Sessi
     review::Session::new(main(root), audio, true, words)
 }
 
+/// Opens the one by one review of everything the scan found.
 fn reviewing(root: &mut ScissorsRoot, session: review::Session) {
-    let shown = session.shown(Show::All, &root.project.cleanup.rules);
+    let shown = session.shown(Show::All, None, &root.project.cleanup.rules);
+    let mut review = Review::new(session, None, shown.first().copied(), Show::All);
+    review.screen = Screen::Review;
     root.project.cleanup.open = true;
-    root.project.cleanup.stage = Stage::Reviewing(Box::new(Review::new(
-        session,
-        None,
-        shown.first().copied(),
-        Show::All,
-        true,
-    )));
+    root.project.cleanup.stage = Stage::Reviewing(Box::new(review));
+}
+
+fn mark(session: &mut review::Session, index: usize, fate: Fate) {
+    let key = session.entries[index].key;
+    session.decide(key, Some(fate));
+}
+
+/// Marks everything that is certain and still open.
+fn mark_clear(session: &mut review::Session, rules: &Rules) {
+    for index in session.clear(rules) {
+        mark(session, index, Fate::Remove);
+    }
 }
 
 #[test]
@@ -180,6 +189,10 @@ fn decisions_stay_staged_until_apply_and_locked_or_stale_tracks_are_safe() {
         // Material the scan never heard makes it stale.
         root.set_project_clip_speed(&id, 2.0);
         root.sync_cleanup_layout();
+        assert_eq!(root.review().unwrap().session.changed.len(), 1);
+        let first = root.project.clips[0].id.clone();
+        root.set_project_clip_speed(&first, 2.0);
+        root.sync_cleanup_layout();
         assert!(matches!(
             root.cleanup_view(&root.project_timeline_clips()),
             View::Changed
@@ -203,8 +216,13 @@ fn apply_cuts_every_staged_removal_as_one_undo_step() {
         let session = session(root, vec![audio], "مثلا");
         assert_eq!(session.entries.len(), 4);
         reviewing(root, session);
-        // Keep the leading gap, then let the rest stand.
+        // Keep the leading gap and mark the rest, the filler word after the pauses.
         root.decide_entry(Fate::Keep, cx);
+        root.decide_entry(Fate::Remove, cx);
+        root.decide_entry(Fate::Remove, cx);
+        root.go_to_step(Step::Words, cx);
+        root.decide_entry(Fate::Remove, cx);
+        assert!(root.review().unwrap().finished);
         let library = root.project.library.clone();
         let before = main(root);
         root.apply_cleanup(cx);
@@ -308,8 +326,9 @@ fn dragged_edges_stay_between_neighbours_survive_saving_and_cut_exactly() {
         assert_range(reopened.cut_range(1, &rules), (2.1, 2.9));
 
         // Apply cuts the dragged range, merging with the filler word it now touches.
+        mark(&mut session, 0, Fate::Keep);
+        mark_clear(&mut session, &rules);
         reviewing(root, session);
-        root.decide_entry(Fate::Keep, cx);
         root.apply_cleanup(cx);
         assert_eq!(root.project.error, None);
         let after = main(root);
@@ -361,8 +380,9 @@ fn removing_on_the_timeline_cuts_now_and_the_review_refits_through_undo() {
         assert_eq!(refit.len(), 3);
         assert_eq!(refit[2].0, Kind::Pause);
         assert_range(refit[2].1, (5.7, 6.5));
-        assert_eq!(root.review().unwrap().current, Some(2));
-        assert!((root.preview_ui.playback.current_time() - 5.68).abs() < 1e-6);
+        // No filler word is left, so the review goes on with the first pause.
+        assert_eq!(root.review().unwrap().current, Some(0));
+        assert!(root.preview_ui.playback.current_time().abs() < 1e-6);
         assert!(!root.project.cleanup.open);
 
         // The leading gap closes too, moving everything after it.
@@ -416,7 +436,8 @@ fn the_timeline_shows_bands_for_shown_suggestions_and_hides_them_on_request() {
             };
         let ready = suggestions(root);
         assert!(ready.visible);
-        assert_eq!((ready.bands.len(), ready.shown, ready.cuts), (4, 4, 4));
+        assert_eq!((ready.bands.len(), ready.shown, ready.cuts), (3, 3, 3));
+        assert_eq!(ready.steps, [Step::Pauses, Step::Words]);
         let current = ready.current.unwrap();
         assert_eq!(current.position, Some(1));
         assert_eq!(current.limits, None);
@@ -424,11 +445,18 @@ fn the_timeline_shows_bands_for_shown_suggestions_and_hides_them_on_request() {
         root.step_entry(true, cx);
         root.decide_entry(Fate::Keep, cx);
         let ready = suggestions(root);
-        assert_eq!(ready.cuts, 3);
-        assert_eq!(ready.bands[1].fate, Fate::Keep);
+        assert_eq!(ready.cuts, 2);
+        assert_eq!(ready.bands[1].state, State::Keep);
+        // The next pause comes before the filler word between them.
         let current = ready.current.unwrap();
-        assert_eq!(current.position, Some(3));
-        assert_eq!(current.kind, Kind::Filler);
+        assert_eq!((current.position, current.kind), (Some(3), Kind::Pause));
+        root.decide_entry(Fate::Remove, cx);
+        root.decide_entry(Fate::Remove, cx);
+        let ready = suggestions(root);
+        assert_eq!((ready.step, ready.shown), (Step::Words, 1));
+        // What goes from the other steps still shows.
+        assert_eq!(ready.bands.len(), 3);
+        assert_eq!(ready.current.unwrap().kind, Kind::Filler);
         assert!((root.preview_ui.playback.current_time() - 4.0).abs() < 1e-6);
 
         root.toggle_timeline_suggestions(cx);
@@ -489,35 +517,35 @@ fn rules_select_suggestions_and_decisions_override_them() {
             Kind::Pause
         ]
     );
-    let found = |rules: &Rules, pauses: bool| {
+    let found = |session: &review::Session, rules: &Rules, pauses: bool| {
         (0..session.entries.len())
             .filter(|&index| session.fate(index, rules) != Fate::Off)
             .filter(|&index| (session.entries[index].kind == Kind::Pause) == pauses)
             .count()
     };
     let mut rules = Rules::default();
-    assert_eq!(session.count(&rules, Fate::Remove), 7);
-    assert_eq!(found(&rules, true), 4);
+    // Nothing goes until it is marked.
+    assert_eq!(session.count(&rules, Fate::Open), 7);
+    assert!(session.removed(&rules).is_empty());
+    assert_eq!(found(&session, &rules, true), 4);
     rules.threshold = 1;
-    assert_eq!(found(&rules, true), 1);
+    assert_eq!(found(&session, &rules, true), 1);
     assert_eq!(session.fate(0, &rules), Fate::Off);
-    rules.off_words.insert("مثلا".into());
-    assert_eq!(session.fate(1, &rules), Fate::Off);
-    assert_eq!(found(&rules, false), 2);
-    assert_eq!(session.word_count("مثلا"), 1);
     rules.fillers = false;
-    assert_eq!(session.shown(Show::All, &rules), [3]);
-    assert_eq!(session.unsure_count(&rules), 0);
-    session.decide(5, Fate::Remove);
-    session.decide(3, Fate::Keep);
-    assert_eq!(session.shown(Show::Unsure, &rules), [5]);
-    assert_eq!(session.shown(Show::Kept, &rules), [3]);
-    assert_eq!(session.cuts(&rules).len(), 1);
-    assert_eq!(session.undo(), Some(3));
-    assert_eq!(session.undo(), Some(5));
-    assert_eq!(session.undo(), None);
-    assert_eq!(session.cuts(&rules).len(), 1);
-    let shown = session.shown(Show::All, &Rules::default());
+    assert_eq!(session.shown(Show::All, None, &rules), [3]);
+    // A decision stands even where the rules no longer look.
+    mark(&mut session, 5, Fate::Remove);
+    mark(&mut session, 3, Fate::Keep);
+    mark(&mut session, 1, Fate::Later);
+    assert_eq!(session.shown(Show::All, None, &rules), [1, 3, 5]);
+    assert_eq!(session.shown(Show::Later, None, &rules), [1]);
+    assert!(session.shown(Show::Open, None, &rules).is_empty());
+    assert_eq!(session.removed(&rules).len(), 1);
+    let key = session.entries[5].key;
+    assert_eq!(session.decide(key, None), Some(Fate::Remove));
+    assert_eq!(session.fate(5, &rules), Fate::Off);
+    assert!(session.removed(&rules).is_empty());
+    let shown = session.shown(Show::All, None, &Rules::default());
     assert_eq!(session.step(&shown, Some(2), true), Some(3));
     assert_eq!(session.step(&shown, Some(2), false), Some(1));
     assert_eq!(session.step(&[0, 6], Some(2), true), Some(6));
@@ -534,7 +562,7 @@ fn shortened_pauses_leave_a_fifth_of_a_second_at_any_speed() {
         pauses: vec![(2.0, 4.0)],
         words: Vec::new(),
     };
-    let session = session(&root, vec![audio], "");
+    let mut session = session(&root, vec![audio], "");
     let index = session
         .entries
         .iter()
@@ -551,6 +579,9 @@ fn shortened_pauses_leave_a_fifth_of_a_second_at_any_speed() {
     rules.shorten = false;
     let (start, end) = session.cut_range(index, &rules);
     assert!((start - silence.0 - 0.04).abs() < 1e-9 && (silence.1 - end - 0.04).abs() < 1e-9);
+    assert!((session.could_save(&rules) - 0.92 - 1.0).abs() < 1e-9);
+    assert!(session.saved(&rules).abs() < 1e-9);
+    mark_clear(&mut session, &rules);
     assert!((session.saved(&rules) - 0.92 - 1.0).abs() < 1e-9);
 }
 
@@ -607,11 +638,11 @@ fn a_changed_word_list_rematches_without_losing_decisions() {
     };
     let mut session = session(&root, vec![audio], "مثلا");
     assert_eq!(session.entries.len(), 1);
-    session.decide(0, Fate::Keep);
+    mark(&mut session, 0, Fate::Keep);
     session.rematch("خب، مثلا");
     assert_eq!(session.entries.len(), 2);
     let rules = Rules::default();
-    assert_eq!(session.fate(0, &rules), Fate::Remove);
+    assert_eq!(session.fate(0, &rules), Fate::Open);
     assert_eq!(session.fate(1, &rules), Fate::Keep);
     assert!(matches!(
         &session.entries[0].item.finding,
@@ -638,16 +669,23 @@ fn review_keys_step_decide_and_undo() {
         };
         let current = |root: &ScissorsRoot| root.review().unwrap().current;
         assert_eq!(current(root), Some(0));
-        assert!(root.handle_cleanup_key(&key("right"), cx));
+        assert!(root.handle_cleanup_key(&key("down"), cx));
         assert_eq!(current(root), Some(1));
+        assert!(root.handle_cleanup_key(&key("up"), cx));
+        assert!(root.handle_cleanup_key(&key("down"), cx));
         assert!(root.handle_cleanup_key(&key("k"), cx));
         assert_eq!(current(root), Some(2));
-        assert!(root.handle_cleanup_key(&key("x"), cx));
+        assert!(root.handle_cleanup_key(&key("r"), cx));
+        // Only the gap at the start is left to decide.
+        assert_eq!(current(root), Some(0));
         assert!(root.handle_cleanup_key(&key("ctrl-z"), cx));
         assert_eq!(current(root), Some(2));
         assert!(root.handle_cleanup_key(&key("ctrl-z"), cx));
         assert_eq!(current(root), Some(1));
-        assert!(!root.review().unwrap().session.can_undo());
+        assert!(!root.handle_cleanup_key(&key("ctrl-z"), cx));
+        assert!(root.handle_cleanup_key(&key("l"), cx));
+        let rules = root.project.cleanup.rules.clone();
+        assert_eq!(root.review().unwrap().session.fate(1, &rules), Fate::Later);
         assert!(!root.handle_cleanup_key(&key("q"), cx));
     });
 }
@@ -866,22 +904,25 @@ fn clip_picker_uses_timeline_order_and_scans_only_checked_instances() {
     });
     click(cx, "cleanup-clip-1");
     root.read_with(cx, |root, _| assert_eq!(main(root).len(), 1));
-    click(cx, "cleanup-strip-1");
+    click(cx, "cleanup-clip-1");
     root.read_with(cx, |root, _| {
         assert!(root.cleanup_track(&root.project_timeline_clips()).is_none());
     });
-    click(cx, "cleanup-strip-1");
-    click(cx, "cleanup-strip-2");
+    click(cx, "cleanup-clip-1");
+    click(cx, "cleanup-clip-2");
     root.read_with(cx, |root, _| assert_eq!(main(root).len(), 2));
     click(cx, "cleanup-start");
     cx.update(|window, cx| window.draw(cx).clear());
-    assert!(cx.debug_bounds("cleanup-strip-1").is_none());
+    assert!(cx.debug_bounds("cleanup-clip-1").is_none());
     root.update(cx, |root, cx| {
         let session = &root.review().unwrap().session;
         assert_eq!(session.scanned.len(), 2);
         assert_eq!(session.scanned[0].offset, 12_000);
         assert_eq!(session.entries.len(), 1);
         assert_eq!(session.entries[0].range, (22.0, 25.0));
+        assert_eq!(root.review().unwrap().screen, Screen::Found);
+        root.mark_clear(cx);
+        assert_eq!(root.review().unwrap().screen, Screen::Draft);
         root.apply_cleanup(cx);
         let clips = main(root);
         assert_eq!(clips.len(), 3);
@@ -939,6 +980,7 @@ fn partial_cleanup_keeps_splits_and_skips_repeated_sources_after_reload() {
         let session = &root.review().unwrap().session;
         assert_eq!(session.entries.len(), 1);
         assert_range(session.entries[0].range, (4.28, 5.12));
+        root.mark_clear(cx);
         root.apply_cleanup(cx);
         let clips = main(root);
         assert_eq!(clips.len(), 5);
@@ -956,7 +998,7 @@ fn the_word_field_fills_the_side_panel_beside_its_button() {
     let (_, cx) = app.add_window_view(|_, cx| {
         CleanupScreen(cx.new(|_| {
             let mut root = ScissorsRoot::new();
-            root.apply_cleanup_fixture(0);
+            root.apply_cleanup_fixture(crate::CleanupFixture::Setup);
             root.persian_fillers.clear();
             root.project.cleanup.rules.fillers = true;
             root
@@ -980,7 +1022,7 @@ fn transcript_paragraphs_start_at_the_reading_edge() {
     let (_, cx) = app.add_window_view(|_, cx| {
         CleanupScreen(cx.new(|_| {
             let mut root = ScissorsRoot::new();
-            root.apply_cleanup_fixture(2);
+            root.apply_cleanup_fixture(crate::CleanupFixture::Persian);
             root
         }))
     });
@@ -994,7 +1036,7 @@ fn transcript_paragraphs_start_at_the_reading_edge() {
 }
 
 #[test]
-fn a_stopped_scan_resumes_only_while_it_covers_the_same_clips_and_words() {
+fn a_paused_scan_waits_until_v1_or_the_next_scan_replaces_it() {
     let mut app = gpui::TestAppContext::single();
     let root = app.new(|_| project());
     root.update(&mut app, |root, cx| {
@@ -1003,38 +1045,34 @@ fn a_stopped_scan_resumes_only_while_it_covers_the_same_clips_and_words() {
         root.persian_fillers = "مثلا".to_owned();
         root.project.cleanup.open = true;
         let mut scan = scan::Checkpoint::new(main(root), root.persian_fillers.clone(), true);
-        let scanning = |scan: &scan::Checkpoint| {
-            let mut status = scan::Status::new(true);
-            status.checkpoint = Some(Arc::new(scan.clone()));
-            Stage::Scanning(Arc::new(scan::Progress::new(status)))
-        };
-
-        // Nothing finished yet, so there is nothing to resume.
-        root.project.cleanup.stage = scanning(&scan);
-        root.stop_scan();
-        assert!(matches!(root.project.cleanup.stage, Stage::Setup));
-
         Arc::make_mut(&mut scan.clips[0]).complete = true;
-        root.project.cleanup.stage = scanning(&scan);
-        root.stop_scan();
-        assert!(root.resumable_scan().is_some());
+        let mut status = scan::Status::new(true);
+        status.checkpoint = Some(Arc::new(scan));
+        root.project.cleanup.stage = Stage::Scanning(Arc::new(scan::Progress::new(status)));
+        root.pause_cleanup_scan();
+        assert!(!root.project.cleanup.interrupted);
+        root.close_cleanup(false, cx);
+        let paused = |root: &ScissorsRoot| {
+            matches!(
+                root.cleanup_view(&root.project_timeline_clips()),
+                View::Paused
+            )
+        };
+        assert!(paused(root));
+        assert_eq!(root.saved_cleanup().unwrap().actions[0].1, "Resume scan");
 
+        // Setting up another scan and leaving it brings the paused one back.
+        root.new_cleanup(cx);
+        assert!(matches!(root.project.cleanup.stage, Stage::Setup));
         let second = root.project.clips[1].id.clone();
         root.toggle_cleanup_clip(&second);
-        assert!(root.resumable_scan().is_none());
-        root.toggle_cleanup_clip(&second);
-        assert!(root.resumable_scan().is_some());
-        root.project.cleanup.rules.fillers = false;
-        assert!(root.resumable_scan().is_none());
-        root.project.cleanup.rules.fillers = true;
-
-        // Clips picked but never scanned don't replace the stopped scan in the editor.
-        root.toggle_cleanup_clip(&second);
         root.close_cleanup(false, cx);
-        assert!(matches!(
-            root.cleanup_view(&root.project_timeline_clips()),
-            View::Paused
-        ));
+        assert!(paused(root));
+
+        // Finished parts no longer fit once a clip plays something else.
+        root.set_project_clip_speed(&second, 2.0);
+        assert!(!paused(root));
+        assert!(root.saved_cleanup().is_none());
     });
 }
 
@@ -1048,7 +1086,8 @@ fn applied_cuts_offer_undo_until_the_timeline_changes_again() {
             pauses: vec![(1.0, 2.0)],
             words: vec![],
         };
-        let session = session(root, vec![audio], "");
+        let mut session = session(root, vec![audio], "");
+        mark_clear(&mut session, &Rules::default());
         reviewing(root, session);
         root.apply_cleanup(cx);
         let scheme = *crate::material::scheme(crate::appearance::ColorTheme::Dark);
@@ -1057,7 +1096,6 @@ fn applied_cuts_offer_undo_until_the_timeline_changes_again() {
         assert!(root.undo_timeline_edit());
         assert!(root.applied_cuts_toast(&scheme, cx).is_none());
         assert!(root.redo_timeline_edit());
-        root.apply_cleanup(cx);
     });
     app.executor().advance_clock(APPLIED_WINDOW);
     app.run_until_parked();
@@ -1086,29 +1124,27 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
         };
         let mut session = session(root, vec![audio(), audio()], "مثلا");
         assert_eq!(session.entries.len(), 5);
-        session.decide(0, Fate::Keep);
-        session.decide(1, Fate::Remove);
-        session.decide(2, Fate::Keep);
-        session.decide(4, Fate::Remove);
-        session.decide(4, Fate::Keep);
+        for (index, fate) in [
+            (0, Fate::Remove),
+            (1, Fate::Keep),
+            (2, Fate::Remove),
+            (3, Fate::Remove),
+            (4, Fate::Later),
+        ] {
+            mark(&mut session, index, fate);
+        }
         let paragraphs = session.paragraphs.clone();
         let rules = Rules {
             threshold: 1,
             shorten: false,
-            off_words: ["مثلا".to_owned()].into(),
             ..Rules::default()
         };
         root.project.cleanup.rules = rules.clone();
         reviewing(root, session);
         let review = root.review_mut().unwrap();
         review.current = Some(4);
-        review.show = Show::Kept;
-        review.auto = false;
-        review.preview = Some(Preview {
-            stop_at: 4.0,
-            skip: None,
-            cut: false,
-        });
+        review.show = Show::Later;
+        review.zoom = Zoom::Clip;
         let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
         let before = root.project_snapshot();
         before.write(&path).unwrap();
@@ -1131,24 +1167,34 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
         root.sync_cleanup_layout();
         assert!(matches!(
             root.cleanup_view(&root.project_timeline_clips()),
-            View::Ready(suggestions) if suggestions.cuts == 2
+            View::Ready(suggestions) if (suggestions.step, suggestions.cuts) == (Step::Words, 0)
         ));
         root.open_cleanup(cx);
         let review = root.review().unwrap();
         assert_eq!(root.project.cleanup.rules, rules);
-        assert_eq!(root.cleanup_vocabulary(), "مثلا");
+        assert_eq!(review.session.vocabulary, "مثلا");
         assert_eq!(review.session.paragraphs, paragraphs);
         assert_eq!(review.current, Some(4));
-        assert_eq!(review.show, Show::Kept);
-        assert!(!review.auto);
-        assert_eq!(review.preview, None);
+        assert_eq!(review.screen, Screen::Review);
+        assert_eq!((review.show, review.zoom), (Show::Later, Zoom::Clip));
+        assert_eq!(review.playing, None);
         assert_eq!(review.list.logical_scroll_top().item_ix, 1);
-        assert_eq!(review.session.fate(4, &rules), Fate::Keep);
-        assert_eq!(review.session.fate(2, &rules), Fate::Keep);
-        assert_eq!(review.session.fate(1, &rules), Fate::Remove);
-        assert_eq!(review.session.fate(0, &rules), Fate::Keep);
-        root.undo_decision(cx);
-        assert_eq!(root.review().unwrap().session.fate(4, &rules), Fate::Remove);
+        let fates: Vec<_> = (0..5)
+            .map(|index| review.session.fate(index, &rules))
+            .collect();
+        assert_eq!(
+            fates,
+            [
+                Fate::Remove,
+                Fate::Keep,
+                Fate::Remove,
+                Fate::Remove,
+                Fate::Later
+            ]
+        );
+        root.decide_entry(Fate::Remove, cx);
+        assert!(root.undo_cleanup(cx));
+        assert_eq!(root.review().unwrap().session.fate(4, &rules), Fate::Later);
         root.apply_cleanup(cx);
         assert!(root.review().is_none());
         assert!(root.project.error.is_none());
@@ -1159,13 +1205,12 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
                 .is_none()
         );
         let clips = main(root);
-        assert_eq!(clips.len(), 5);
-        assert_eq!(clips[0].ranges, [(0.0, 3.0)]);
-        assert_eq!(clips[1].ranges, [(3.4, 10.0)]);
-        assert_eq!(clips[2].offset, 11_600);
+        assert_eq!(clips.len(), 4);
+        assert_eq!(clips[0].ranges, [(0.0, 1.04)]);
+        assert_eq!(clips[1].ranges, [(1.96, 10.0)]);
+        assert_eq!(clips[2].offset, 9_080);
         assert_eq!(clips[2].ranges, [(0.0, 1.04)]);
-        assert_eq!(clips[3].ranges, [(1.96, 3.0)]);
-        assert_eq!(clips[4].ranges, [(3.4, 10.0)]);
+        assert_eq!(clips[3].ranges, [(1.96, 10.0)]);
         assert!(root.undo_timeline_edit());
         assert_eq!(main(root).len(), 2);
         assert!(
@@ -1203,7 +1248,7 @@ fn autosave_tracks_review_only_changes_and_discard() {
     let scanned = save(&mut app);
     root.update(&mut app, |root, cx| {
         assert!(!root.project_has_unsaved_changes());
-        root.review_mut().unwrap().session.decide(0, Fate::Keep);
+        mark(&mut root.review_mut().unwrap().session, 0, Fate::Keep);
         assert!(root.project_has_unsaved_changes());
         cx.notify();
     });
@@ -1399,30 +1444,475 @@ fn the_word_field_holds_one_phrase_and_each_word_is_added_on_its_own() {
 }
 
 #[test]
-fn turning_a_word_off_keeps_it_while_removing_it_drops_its_suggestions() {
+fn removing_a_word_drops_its_suggestions_and_undo_brings_them_back() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.persian_fillers = "مثلا، اوکی".to_owned();
+        root.add_library_clip("source");
+        let audio = Audio {
+            pauses: vec![(1.0, 2.0)],
+            words: vec![word(3.0, 3.4, "مثلا"), word(4.0, 4.4, "اوکی")],
+        };
+        let session = session(root, vec![audio], &root.persian_fillers);
+        reviewing(root, session);
+        let groups = |root: &ScissorsRoot| {
+            let rules = &root.project.cleanup.rules;
+            let groups = root.review().unwrap().session.groups(rules);
+            groups
+                .iter()
+                .map(|view| view.group.short_name())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(groups(root), ["Pauses", "مثلا", "اوکی"]);
+        root.stop_looking("مثلا", cx);
+        assert_eq!(root.persian_fillers, "اوکی");
+        assert_eq!(groups(root), ["Pauses", "اوکی"]);
+        assert!(root.undo_cleanup(cx));
+        assert_eq!(root.persian_fillers, "مثلا، اوکی");
+        assert_eq!(groups(root), ["Pauses", "مثلا", "اوکی"]);
+
+        // A new word is looked for in what was already heard.
+        root.project.cleanup.word_draft = "خب".to_owned();
+        assert!(root.add_filler_word(cx));
+        assert!(
+            root.project
+                .cleanup
+                .said
+                .as_ref()
+                .unwrap()
+                .text
+                .ends_with("is not in these clips")
+        );
+    });
+}
+
+#[test]
+fn english_words_match_in_any_case() {
     let mut root = project();
-    root.persian_fillers = "مثلا، اوکی".to_owned();
+    root.add_library_clip("source");
+    let audio = Audio {
+        pauses: Vec::new(),
+        words: vec![
+            word(1.0, 1.4, " So,"),
+            word(2.0, 2.5, " YOU"),
+            word(2.5, 2.9, " know"),
+        ],
+    };
+    let items = suggestions(&main(&root), &[audio], &phrases("so, You know"));
+    assert_eq!(items.len(), 2);
+}
+
+/// The film of the design: three pauses, five filler words and one short sound.
+fn film() -> ScissorsRoot {
+    let mut root = ScissorsRoot::new();
+    root.add_scanned_film();
+    root
+}
+
+fn group(root: &ScissorsRoot, name: &str) -> groups::GroupView {
+    let rules = &root.project.cleanup.rules;
+    let groups = root.review().unwrap().session.groups(rules);
+    groups
+        .into_iter()
+        .find(|view| view.group.short_name() == name)
+        .unwrap()
+}
+
+#[test]
+fn a_group_is_decided_at_once_and_taken_back_at_once() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| film());
+    root.update(&mut app, |root, cx| {
+        let so = group(root, "So");
+        assert_eq!((so.entries.len(), so.open), (2, 2));
+        assert_eq!(so.status(), "Not decided");
+        root.decide_group(&so, Fate::Remove, cx);
+        let marked = group(root, "So");
+        assert_eq!((marked.remove, marked.open), (2, 0));
+        assert_eq!(marked.status(), "Marked");
+        assert!((root.cleanup_length() - root.cleanup_draft_length() - marked.saves).abs() < 1e-6);
+
+        // The same button again opens the group.
+        root.decide_group(&marked, Fate::Remove, cx);
+        assert_eq!(group(root, "So"), so);
+        assert!(root.undo_cleanup(cx));
+        assert_eq!(group(root, "So"), marked);
+        assert!(root.undo_cleanup(cx));
+        assert_eq!(group(root, "So"), so);
+        assert!(!root.undo_cleanup(cx));
+    });
+}
+
+#[test]
+fn short_sounds_can_only_be_marked_after_listening() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| film());
+    root.update(&mut app, |root, cx| {
+        let sounds = group(root, "Sounds");
+        assert!(sounds.held);
+        root.decide_group(&sounds, Fate::Remove, cx);
+        assert_eq!(group(root, "Sounds").open, 1);
+        root.open_entry(sounds.entries[0], Some(Show::All), cx);
+        root.decide_entry(Fate::Remove, cx);
+        assert_eq!(group(root, "Sounds").open, 1);
+
+        // Marking the clear ones leaves it out.
+        root.mark_clear(cx);
+        let review = root.review().unwrap();
+        assert_eq!(review.screen, Screen::Draft);
+        assert_eq!(review.session.joins(&root.project.cleanup.rules).len(), 8);
+        assert_eq!(group(root, "Sounds").open, 1);
+
+        root.open_entry(sounds.entries[0], Some(Show::All), cx);
+        root.play_entry(false, cx);
+        assert!(!group(root, "Sounds").held);
+        root.decide_entry(Fate::Remove, cx);
+        assert_eq!(group(root, "Sounds").remove, 1);
+        assert!(root.review().unwrap().finished);
+    });
+}
+
+#[test]
+fn the_review_takes_pauses_then_short_sounds_then_filler_words() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| film());
+    root.update(&mut app, |root, cx| {
+        let rules = root.project.cleanup.rules.clone();
+        let step = |root: &ScissorsRoot| root.review().unwrap().step();
+        let queue = |root: &ScissorsRoot| {
+            let review = root.review().unwrap();
+            let queue = review.queued(&rules);
+            assert!(
+                queue
+                    .iter()
+                    .all(|&index| review.session.entries[index].step() == review.step())
+            );
+            queue.len()
+        };
+        root.review_group(Group::Pauses, cx);
+        assert_eq!((step(root), queue(root)), (Step::Pauses, 3));
+        root.set_cleanup_show(Show::Open, cx);
+        assert_eq!(queue(root), 3);
+        for _ in 0..3 {
+            assert!(!root.review().unwrap().finished);
+            root.decide_entry(Fate::Keep, cx);
+        }
+        assert!(root.review().unwrap().finished);
+
+        // Undecided marks of the other types stay out of the way until their turn.
+        let marks = |root: &ScissorsRoot| {
+            let review = root.review().unwrap();
+            (0..review.session.entries.len())
+                .filter(|&index| review.marks(index, &rules))
+                .count()
+        };
+        assert_eq!(marks(root), 3);
+        root.go_to_step(Step::Sounds, cx);
+        assert_eq!((step(root), marks(root)), (Step::Sounds, 1));
+
+        // One word follows another, and the summary waits until all of them are decided.
+        root.review_group(Group::Word("so".to_owned()), cx);
+        assert_eq!((step(root), queue(root)), (Step::Words, 2));
+        for left in (0..5).rev() {
+            root.decide_entry(Fate::Remove, cx);
+            assert_eq!(step(root), Step::Words);
+            assert_eq!(root.review().unwrap().finished, left == 0);
+        }
+        // Taking the last decision back returns to its word.
+        assert!(root.undo_cleanup(cx));
+        assert_eq!(queue(root), 1);
+        assert!(!root.review().unwrap().finished);
+    });
+}
+
+#[test]
+fn removing_all_on_the_timeline_takes_one_type_and_goes_on() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| film());
+    root.update(&mut app, |root, cx| {
+        root.close_cleanup(false, cx);
+        let before = main(root);
+        root.remove_all_suggestions(cx);
+        assert_eq!(root.project.error, None);
+        let cut = main(root);
+        assert_ne!(cut, before);
+        // The review stays, with the short sound next and every filler word still open.
+        assert_eq!(root.review().unwrap().step(), Step::Sounds);
+        assert_eq!(group(root, "So").open, 2);
+        assert!(root.undo_timeline_edit());
+        root.sync_cleanup_layout();
+        assert_eq!(main(root), before);
+        assert_eq!(group(root, "Pauses").remove, 3);
+        assert!(root.redo_timeline_edit());
+        root.sync_cleanup_layout();
+
+        // Once nothing else is left, the review ends with the cuts.
+        root.decide_entry(Fate::Keep, cx);
+        assert_eq!(root.review().unwrap().step(), Step::Words);
+        root.remove_all_suggestions(cx);
+        assert_eq!(root.project.error, None);
+        assert!(root.review().is_none());
+    });
+}
+
+#[test]
+fn putting_a_join_back_keeps_its_suggestions() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| film());
+    root.update(&mut app, |root, cx| {
+        root.mark_clear(cx);
+        let rules = root.project.cleanup.rules.clone();
+        let joins = |root: &ScissorsRoot| root.review().unwrap().session.joins(&rules);
+        root.select_join(7, cx);
+        let last = joins(root)[7].clone();
+        root.put_back(&last.entries, cx);
+        assert_eq!(joins(root).len(), 7);
+        let review = root.review().unwrap();
+        assert_eq!(review.join, 6);
+        assert_eq!(review.session.fate(last.entries[0], &rules), Fate::Keep);
+        assert!(root.undo_cleanup(cx));
+        assert_eq!(joins(root).len(), 8);
+        assert_eq!(root.review().unwrap().join, 7);
+    });
+}
+
+#[test]
+fn touching_cuts_share_a_join_and_the_draft_reads_across_it() {
+    let mut root = project();
     root.add_library_clip("source");
     let audio = Audio {
         pauses: vec![(1.0, 2.0)],
-        words: vec![word(3.0, 3.4, "مثلا"), word(4.0, 4.4, "اوکی")],
+        words: vec![
+            word(0.5, 1.0, "پس"),
+            word(2.0, 2.4, "خب"),
+            word(2.4, 2.8, "مثلا"),
+            word(2.8, 3.2, "این"),
+        ],
     };
-    let session = session(&root, vec![audio], &root.persian_fillers);
+    let mut session = session(&root, vec![audio], "خب، مثلا");
+    let rules = Rules::default();
+    mark(&mut session, 1, Fate::Remove);
+    mark(&mut session, 2, Fate::Remove);
+    let joins = session.joins(&rules);
+    assert_eq!(joins.len(), 1);
+    assert_eq!(joins[0].entries, [1, 2]);
+    assert_range((joins[0].start, joins[0].end), (2.0, 2.8));
+    let around = session.around(1, 2);
+    assert_eq!(around.before, ["پس"]);
+    assert_eq!(around.inside, "خب");
+    assert_eq!(around.after, ["مثلا", "این"]);
+    let skips = session.removed(&rules);
+    let (line, now) = session.line_at(3.0, &skips).unwrap();
+    assert_eq!(line, ["پس", "این"]);
+    assert_eq!(now, Some(1));
+}
+
+#[test]
+fn a_new_scan_keeps_what_was_kept_and_an_edited_clip_waits_to_be_checked() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| film());
+    root.update(&mut app, |root, cx| {
+        let rules = root.project.cleanup.rules.clone();
+        let so = group(root, "So");
+        root.decide_group(&so, Fate::Keep, cx);
+        let review = root.review().unwrap();
+        let kept = review.session.kept();
+        assert_eq!(kept.len(), 2);
+        let mut again = Session::new(
+            review.session.scanned.to_vec(),
+            review.session.scanned_audio.clone(),
+            true,
+            &review.session.vocabulary,
+        );
+        again.keep_again(&kept);
+        assert_eq!(again.count(&rules, Fate::Keep), 2);
+
+        // Playing Open water slower hides what was found in it, and nothing else.
+        let id = root.project.clips[3].id.clone();
+        root.set_project_clip_speed(&id, 0.5);
+        root.sync_cleanup_layout();
+        let session = &root.review().unwrap().session;
+        assert_eq!(session.changed.len(), 1);
+        assert_eq!(session.changed[0].id, id);
+        assert_eq!(session.shown(Show::All, None, &rules).len(), 6);
+        assert_eq!(session.count(&rules, Fate::Keep), 1);
+
+        // Checked again, the clip's own suggestions return beside the old decisions.
+        let mut checked = Session::new(
+            session.layout.clone(),
+            session
+                .layout
+                .iter()
+                .map(|clip| {
+                    let at = session.track.iter().position(|it| it.id == clip.id);
+                    at.map_or_else(Audio::default, |at| session.audio[at].clone())
+                })
+                .collect::<Vec<_>>(),
+            true,
+            &session.vocabulary,
+        );
+        session.carry_into(&mut checked);
+        assert_eq!(checked.count(&rules, Fate::Keep), 1);
+        assert!(checked.changed.is_empty());
+
+        root.set_project_clip_speed(&id, 1.0);
+        root.sync_cleanup_layout();
+        let session = &root.review().unwrap().session;
+        assert!(session.changed.is_empty());
+        assert_eq!(session.count(&rules, Fate::Keep), 2);
+    });
+}
+
+#[test]
+fn setup_says_what_a_scan_still_needs() {
+    let mut root = project();
+    root.add_library_clip("source");
+    root.persian_fillers = "مثلا".to_owned();
+    root.project.cleanup.models = run::Models::Known(false);
+    assert_eq!(
+        root.cleanup_blocked(),
+        Some("Filler words need the speech model")
+    );
+    // Pauses alone work without it, and so do filler words with an empty list.
+    root.project.cleanup.rules.fillers = false;
+    assert_eq!(root.cleanup_blocked(), None);
+    root.project.cleanup.rules.pauses = false;
+    assert_eq!(
+        root.cleanup_blocked(),
+        Some("Choose pauses, filler words or both")
+    );
+    root.project.cleanup.rules.fillers = true;
+    root.project.cleanup.models = run::Models::Known(true);
+    assert_eq!(root.cleanup_blocked(), None);
+    root.persian_fillers.clear();
+    assert_eq!(root.cleanup_blocked(), Some("Add a word to look for"));
+    root.project.cleanup.word_draft = "خب".to_owned();
+    assert_eq!(root.cleanup_blocked(), None);
+    root.project.cleanup.selection = Some(HashSet::new());
+    assert_eq!(root.cleanup_blocked(), Some("Choose at least one clip"));
+}
+
+#[test]
+fn the_menu_card_goes_on_where_the_review_stopped() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| film());
+    root.update(&mut app, |root, cx| {
+        root.close_cleanup(false, cx);
+        let card = root.saved_cleanup().unwrap();
+        assert_eq!(card.heading, "Scan finished");
+        assert_eq!(card.title, "9 suggestions");
+        let so = group(root, "So");
+        root.decide_group(&so, Fate::Remove, cx);
+        assert_eq!(root.saved_cleanup().unwrap().heading, "Resume review");
+        root.resume_cleanup(cx);
+        let review = root.review().unwrap();
+        assert!(root.project.cleanup.open && review.welcome);
+        assert_eq!(review.screen, Screen::Review);
+        let rules = &root.project.cleanup.rules;
+        assert_eq!(
+            review.session.fate(review.current.unwrap(), rules),
+            Fate::Open
+        );
+        for name in ["Pauses", "Um", "Basically", "Like", "Sounds"] {
+            let view = group(root, name);
+            root.decide_group(&view, Fate::Keep, cx);
+        }
+        root.close_cleanup(false, cx);
+        root.resume_cleanup(cx);
+        assert_eq!(root.review().unwrap().screen, Screen::Draft);
+    });
+}
+
+#[test]
+fn projects_from_before_groups_open_with_their_decisions() {
+    let mut root = project();
+    root.add_library_clip_at("source", 1_000);
+    let audio = Audio {
+        pauses: vec![(1.0, 2.0)],
+        words: vec![word(3.0, 3.4, "مثلا")],
+    };
+    let mut session = session(&root, vec![audio], "مثلا");
+    mark(&mut session, 1, Fate::Keep);
     reviewing(&mut root, session);
-    let words = |root: &ScissorsRoot| phrases(root.cleanup_vocabulary());
-    assert_eq!(words(&root), ["مثلا", "اوکی"]);
-    assert_eq!(root.review().unwrap().session.word_count("مثلا"), 1);
+    let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+    let mut file = serde_json::to_value(root.project_snapshot()).unwrap();
+    let rules = file["cleanup"]["rules"].as_object_mut().unwrap();
+    rules.insert("offWords".into(), serde_json::json!(["مثلا"]));
+    let review = file["cleanup"]["stage"]["review"].as_object_mut().unwrap();
+    assert!(review.remove("place").is_some());
+    review.insert("show".into(), "kept".into());
+    review.insert("auto".into(), true.into());
+    root.replace_project(
+        "lesson.scissors".into(),
+        serde_json::from_value(file).unwrap(),
+    )
+    .unwrap();
+    root.source_metadata
+        .mark_ready(&root.project.clips[0].id, metadata);
+    root.sync_cleanup_layout();
+    let review = root.review().unwrap();
+    let rules = &root.project.cleanup.rules;
+    assert_eq!((review.screen, review.show), (Screen::Groups, Show::All));
+    assert_eq!(review.session.fate(1, rules), Fate::Keep);
+    // What the old version removed by default now waits for a decision.
+    assert_eq!(review.session.fate(2, rules), Fate::Open);
+}
 
-    // Off keeps the word in the list, so it can come back.
-    root.toggle_word("مثلا");
-    assert!(root.project.cleanup.rules.off_words.contains("مثلا"));
-    assert_eq!(words(&root), ["مثلا", "اوکی"]);
-
-    // Remove deletes it, forgets that it was off and rematches the transcript without it.
-    root.remove_filler_word("مثلا");
-    assert_eq!(root.persian_fillers, "اوکی");
-    assert_eq!(words(&root), ["اوکی"]);
-    assert!(root.project.cleanup.rules.off_words.is_empty());
-    assert_eq!(root.review().unwrap().session.word_count("مثلا"), 0);
-    assert_eq!(root.review().unwrap().session.word_count("اوکی"), 1);
+#[test]
+fn the_screens_lead_from_the_scan_to_the_cuts_and_back() {
+    let mut app = gpui::TestAppContext::single();
+    let (screen, cx) = app.add_window_view(|_, cx| CleanupScreen(cx.new(|_| film())));
+    let root = screen.read_with(cx, |screen, _| screen.0.clone());
+    cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+    let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+        cx.update(|window, cx| window.draw(cx).clear());
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    let at = |cx: &gpui::VisualTestContext, wanted: Screen| {
+        root.read_with(cx, |root, _| {
+            assert_eq!(root.review().unwrap().screen, wanted);
+        });
+    };
+    click(cx, "cleanup-choose");
+    at(cx, Screen::Groups);
+    click(cx, "cleanup-next-group");
+    at(cx, Screen::Review);
+    click(cx, "cleanup-remove");
+    click(cx, "cleanup-keep");
+    click(cx, "cleanup-keep");
+    root.read_with(cx, |root, _| {
+        let pauses = group(root, "Pauses");
+        assert_eq!((pauses.remove, pauses.keep), (1, 2));
+        assert!(root.review().unwrap().finished);
+    });
+    click(cx, "cleanup-next-group");
+    root.read_with(cx, |root, _| {
+        let review = root.review().unwrap();
+        assert_eq!(review.queue, Some(Group::Sounds));
+        assert!(!review.finished);
+    });
+    click(cx, "cleanup-tabs-segment-1");
+    at(cx, Screen::Transcript);
+    click(cx, "cleanup-to-draft");
+    at(cx, Screen::Draft);
+    let clips = root.read_with(cx, |root, _| root.project.clips.len());
+    click(cx, "cleanup-apply");
+    root.read_with(cx, |root, _| {
+        assert!(root.review().unwrap().confirming);
+        assert_eq!(root.project.clips.len(), clips);
+    });
+    click(cx, "cleanup-go-back");
+    root.read_with(cx, |root, _| assert!(!root.review().unwrap().confirming));
+    click(cx, "cleanup-apply");
+    click(cx, "cleanup-apply-now");
+    root.read_with(cx, |root, _| {
+        assert!(root.review().is_none() && !root.project.cleanup.open);
+        assert_eq!(root.project.clips.len(), clips + 1);
+        assert_eq!(root.project.cleanup.applied.as_ref().unwrap().cuts, 1);
+    });
 }

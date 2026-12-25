@@ -84,10 +84,7 @@ pub enum VisualFixture {
     AppSettings,
     AppSettingsThemeOpen,
     AppSettingsUiOpen,
-    CleanupReview,
-    CleanupScanning,
-    CleanupSetup,
-    CleanupTimeline,
+    Cleanup(CleanupFixture),
     ExportDialog,
     ExportProgress,
     Livestream(LivestreamFixture),
@@ -104,6 +101,63 @@ pub enum VisualFixture {
     WorkspaceAudio,
     WorkspaceEmpty,
     WorkspaceImage,
+}
+
+/// The states of Clean up speech, each a `cleanup-<name>` fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CleanupFixture {
+    Menu,
+    Setup,
+    Missing,
+    Scanning,
+    Stopped,
+    Scanned,
+    Groups,
+    Transcript,
+    Review,
+    Unsure,
+    Decided,
+    Return,
+    Resumed,
+    Nothing,
+    Changed,
+    Draft,
+    Confirm,
+    Locked,
+    Timeline,
+    Persian,
+}
+
+impl CleanupFixture {
+    pub const ALL: [(&'static str, Self); 20] = [
+        ("menu", Self::Menu),
+        ("setup", Self::Setup),
+        ("missing", Self::Missing),
+        ("scanning", Self::Scanning),
+        ("stopped", Self::Stopped),
+        ("scanned", Self::Scanned),
+        ("groups", Self::Groups),
+        ("transcript", Self::Transcript),
+        ("review", Self::Review),
+        ("unsure", Self::Unsure),
+        ("decided", Self::Decided),
+        ("return", Self::Return),
+        ("resumed", Self::Resumed),
+        ("nothing", Self::Nothing),
+        ("changed", Self::Changed),
+        ("draft", Self::Draft),
+        ("confirm", Self::Confirm),
+        ("locked", Self::Locked),
+        ("timeline", Self::Timeline),
+        ("persian", Self::Persian),
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, fixture)| *fixture)
+    }
 }
 
 /// The states of Edit livestream, each a `livestream-<name>` fixture.
@@ -168,14 +222,16 @@ pub fn visual_fixture_from_env_value(value: Option<&str>) -> Option<VisualFixtur
     {
         return LivestreamFixture::from_name(name).map(VisualFixture::Livestream);
     }
+    if let Some(name) = value
+        .as_deref()
+        .and_then(|value| value.strip_prefix("cleanup-"))
+    {
+        return CleanupFixture::from_name(name).map(VisualFixture::Cleanup);
+    }
     match value.as_deref() {
         Some("app-settings") => Some(VisualFixture::AppSettings),
         Some("app-settings-theme-open") => Some(VisualFixture::AppSettingsThemeOpen),
         Some("app-settings-ui-open") => Some(VisualFixture::AppSettingsUiOpen),
-        Some("cleanup-review") => Some(VisualFixture::CleanupReview),
-        Some("cleanup-scanning") => Some(VisualFixture::CleanupScanning),
-        Some("cleanup-setup") => Some(VisualFixture::CleanupSetup),
-        Some("cleanup-timeline") => Some(VisualFixture::CleanupTimeline),
         Some("export-dialog") => Some(VisualFixture::ExportDialog),
         Some("export-progress") => Some(VisualFixture::ExportProgress),
         Some("m3-gallery") => Some(VisualFixture::M3Gallery),
@@ -463,10 +519,10 @@ mod tests {
                     VisualFixture::AppSettingsThemeOpen,
                 ),
                 ("app-settings-ui-open", VisualFixture::AppSettingsUiOpen),
-                ("cleanup-review", VisualFixture::CleanupReview),
-                ("cleanup-scanning", VisualFixture::CleanupScanning),
-                ("cleanup-setup", VisualFixture::CleanupSetup),
-                ("cleanup-timeline", VisualFixture::CleanupTimeline),
+                (
+                    "cleanup-review",
+                    VisualFixture::Cleanup(CleanupFixture::Review),
+                ),
                 ("export-dialog", VisualFixture::ExportDialog),
                 ("export-progress", VisualFixture::ExportProgress),
                 (

@@ -1,4 +1,5 @@
-//! What the AI Assistant button offers: the saved livestream, a new one, or cleaning up speech.
+//! What the AI Assistant button offers: to go on with a livestream or a speech review, or to
+//! start a new one.
 use super::*;
 use crate::material::{ColorScheme, Symbol, shape, typography};
 use gpui::SharedString;
@@ -13,27 +14,124 @@ pub(in crate::app) struct Assistant {
     /// The fraction of a running scan.
     pub(in crate::app) scanning: Option<f32>,
     saved: Option<Saved>,
+    items: Vec<Item>,
 }
 
-/// An earlier livestream to go on with.
+/// Earlier work to go on with, on a card above the other choices.
 #[derive(Clone, Debug, PartialEq)]
-struct Saved {
-    heading: &'static str,
-    title: String,
-    text: String,
-    action: &'static str,
+pub(in crate::app) struct Saved {
+    pub heading: &'static str,
+    pub title: String,
+    pub text: String,
     /// The file and the second its picture comes from.
-    picture: Option<(String, f64)>,
-    /// Whether there are sections to list.
-    sections: bool,
+    pub picture: Option<(String, f64)>,
+    /// Buttons under the text, the main one first.
+    pub actions: Vec<(Choice, &'static str)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    choice: Choice,
+    label: &'static str,
+    description: Option<String>,
+}
+
+/// Everything the menu can do.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::app) enum Choice {
+    ResumeLivestream,
+    Sections,
+    NewLivestream,
+    /// Clean up speech where it was left, or its setup.
+    Cleanup,
+    CleanupGroups,
+    CleanupTranscript,
+    CleanupScan,
+    NewCleanup,
+}
+
+impl Choice {
+    const fn selector(self) -> &'static str {
+        match self {
+            Self::ResumeLivestream => "timeline-assistant-resume",
+            Self::Sections => "timeline-assistant-sections",
+            Self::NewLivestream => "timeline-assistant-livestream",
+            Self::Cleanup => "timeline-assistant-cleanup",
+            Self::CleanupGroups => "timeline-assistant-cleanup-groups",
+            Self::CleanupTranscript => "timeline-assistant-cleanup-transcript",
+            Self::CleanupScan => "timeline-assistant-cleanup-scan",
+            Self::NewCleanup => "timeline-assistant-new-cleanup",
+        }
+    }
+
+    fn run(self, root: &mut ScissorsRoot, cx: &Context<ScissorsRoot>) {
+        match self {
+            Self::ResumeLivestream => root.resume_livestream(cx),
+            Self::Sections => root.open_livestream_sections(cx),
+            Self::NewLivestream => root.open_livestream_setup(cx),
+            Self::Cleanup => root.resume_cleanup(cx),
+            Self::CleanupGroups => root.open_cleanup_groups(cx),
+            Self::CleanupTranscript => root.open_cleanup_transcript(cx),
+            Self::CleanupScan => root.open_cleanup(cx),
+            Self::NewCleanup => root.new_cleanup(cx),
+        }
+    }
 }
 
 impl ScissorsRoot {
     pub(in crate::app) fn assistant(&self) -> Assistant {
         let livestream = &self.project.livestream;
+        let stream = self.saved_livestream();
+        let cleanup = self.saved_cleanup();
+        let item = |choice, label, description: &str| Item {
+            choice,
+            label,
+            description: Some(description.to_owned()),
+        };
+        let mut items = vec![item(
+            Choice::NewLivestream,
+            if stream.is_some() {
+                "Edit another livestream"
+            } else {
+                "Edit a livestream"
+            },
+            "Turn a long recording into a tutorial, one section at a time",
+        )];
+        // The livestream has the card, so a speech review becomes an item.
+        if let (Some(_), Some(cleanup)) = (&stream, &cleanup) {
+            items.push(item(
+                Choice::Cleanup,
+                "Resume speech cleanup",
+                &cleanup.text,
+            ));
+        }
+        items.push(if cleanup.is_some() {
+            item(
+                Choice::NewCleanup,
+                "Start a new scan",
+                "Remove pauses and filler words",
+            )
+        } else {
+            item(
+                Choice::Cleanup,
+                "Clean up speech",
+                "Remove pauses and filler words",
+            )
+        });
+        let saved = stream.or(cleanup);
+        let actions = saved.iter().flat_map(|saved| &saved.actions);
+        let items = actions
+            .map(|&(choice, label)| Item {
+                choice,
+                label,
+                description: None,
+            })
+            .chain(items)
+            .collect();
         Assistant {
             scanning: livestream.scanning.is_some().then(|| livestream.fraction()),
-            saved: self.saved_livestream(),
+            saved,
+            items,
         }
     }
 
@@ -81,13 +179,16 @@ impl ScissorsRoot {
             .layout
             .source(time)
             .map(|(index, source)| (job.layout.clips[index].path.clone(), source));
+        let mut actions = vec![(Choice::ResumeLivestream, action)];
+        if !edit.sections.is_empty() {
+            actions.push((Choice::Sections, "All sections"));
+        }
         Some(Saved {
             heading,
             title,
             text,
-            action,
             picture,
-            sections: !edit.sections.is_empty(),
+            actions,
         })
     }
 }
@@ -101,55 +202,29 @@ pub(in crate::app) fn assistant_menu(
     cx: &mut Context<ScissorsRoot>,
 ) -> Option<gpui::Div> {
     let open = open.filter(|menu| menu.target == MenuTarget::Assistant)?;
-    let mut actions = Vec::new();
-    let mut items = Vec::new();
-    let mut push = |id: &'static str,
-                    label: &'static str,
-                    description: Option<&'static str>,
-                    action: fn(&mut ScissorsRoot, &Context<ScissorsRoot>)| {
-        let mut item = m3::MenuItem::new(label).selector(id);
-        if let Some(text) = description {
-            item = item.description(text);
-        }
-        if let Some(focus) = open.focus(items.len()) {
-            item = item.focus(focus);
-        }
-        items.push(item);
-        actions.push(action);
-    };
-    if let Some(saved) = &assistant.saved {
-        push(
-            "timeline-assistant-resume",
-            saved.action,
-            None,
-            ScissorsRoot::resume_livestream,
-        );
-        if saved.sections {
-            push(
-                "timeline-assistant-sections",
-                "All sections",
-                None,
-                ScissorsRoot::open_livestream_sections,
-            );
-        }
-    }
-    let edit = if assistant.saved.is_some() {
-        "Edit another livestream"
-    } else {
-        "Edit a livestream"
-    };
-    push(
-        "timeline-assistant-livestream",
-        edit,
-        Some("Turn a long recording into a tutorial, one section at a time"),
-        ScissorsRoot::open_livestream_setup,
-    );
-    push(
-        "timeline-assistant-cleanup",
-        "Clean up speech",
-        Some("Remove pauses and filler words"),
-        ScissorsRoot::open_cleanup,
-    );
+    let buttons = assistant
+        .saved
+        .as_ref()
+        .map_or(0, |saved| saved.actions.len());
+    let choices: Vec<_> = assistant.items.iter().map(|item| item.choice).collect();
+    let items = assistant
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, choice)| {
+            let mut item = m3::MenuItem::new(choice.label).selector(choice.choice.selector());
+            if let Some(text) = &choice.description {
+                item = item.description(text.clone());
+            }
+            if index < buttons {
+                item = item.button();
+            }
+            match open.focus(index) {
+                Some(focus) => item.focus(focus),
+                None => item,
+            }
+        })
+        .collect();
     let mut menu = m3::Menu::new("timeline-assistant", items);
     if let Some(saved) = &assistant.saved {
         menu = menu.header(card(saved, scheme, cx));
@@ -157,7 +232,7 @@ pub(in crate::app) fn assistant_menu(
     let menu = menu
         .on_select(cx.listener(move |root, index: &usize, window, cx| {
             root.close_menu(true, window, cx);
-            actions[*index](root, cx);
+            choices[*index].run(root, cx);
             cx.notify();
         }))
         .build(scheme, window, cx)
@@ -178,7 +253,7 @@ pub(in crate::app) fn assistant_menu(
     ))
 }
 
-/// The livestream to go on with, above the other choices.
+/// The work to go on with, above the other choices. The menu adds its buttons.
 fn card(saved: &Saved, scheme: &ColorScheme, cx: &mut Context<ScissorsRoot>) -> gpui::Div {
     let picture = saved
         .picture
@@ -248,10 +323,7 @@ pub(in crate::app) fn assistant_button(
         || "AI Assistant".to_string(),
         |fraction| format!("Scanning {}%", progress_percent(fraction)),
     );
-    let count = 2 + assistant
-        .saved
-        .as_ref()
-        .map_or(0, |saved| 1 + usize::from(saved.sections));
+    let count = assistant.items.len();
     let menu = assistant_menu(assistant, open, scheme, window, cx);
     div()
         .relative()

@@ -31,11 +31,20 @@ A review that turns one or more long clips on V1 into a shorter video. It stays 
 A stretch of a livestream edit about one topic, reviewed on its own. Sections follow each other without gaps.
 _Avoid_: Chapter, segment
 
+**Speech cleanup**:
+A review of the pauses and filler words on V1. Like a livestream edit it stays off the timeline until its draft is applied, and is saved with the project.
+
 **Suggestion**:
 A passage that could be removed, with a reason. Nothing is removed until the user decides so.
 
+**Group**:
+The suggestions of a speech cleanup that are alike, such as all pauses or every use of one filler word. They can be decided together.
+
+**Step**:
+One type of suggestion in a speech cleanup, reviewed on its own: first pauses, then short sounds, then filler words with false starts.
+
 **Draft**:
-What is left of a livestream edit after the cuts marked for removal.
+What is left of a livestream edit or speech cleanup after the cuts marked for removal.
 _Avoid_: Preview, export
 
 **Join**:

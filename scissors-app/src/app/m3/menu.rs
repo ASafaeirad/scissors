@@ -29,6 +29,7 @@ pub(in crate::app) struct MenuItem {
     shortcut: Option<SharedString>,
     checked: bool,
     enabled: bool,
+    button: bool,
     focus: Option<FocusHandle>,
 }
 impl MenuItem {
@@ -41,6 +42,7 @@ impl MenuItem {
             shortcut: None,
             checked: false,
             enabled: true,
+            button: false,
             focus: None,
         }
     }
@@ -50,6 +52,11 @@ impl MenuItem {
     }
     pub(in crate::app) fn description(mut self, description: impl Into<SharedString>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+    /// Draws the item as a button under the menu's header. The first one takes the accent.
+    pub(in crate::app) const fn button(mut self) -> Self {
+        self.button = true;
         self
     }
     pub(in crate::app) const fn icon(mut self, icon: Symbol) -> Self {
@@ -76,6 +83,15 @@ impl MenuItem {
     pub(in crate::app) fn focus(mut self, focus: &FocusHandle) -> Self {
         self.focus = Some(focus.clone());
         self
+    }
+}
+
+/// Colors of a button under a menu's header.
+const fn menu_button_colors(first: bool, scheme: &ColorScheme) -> M3Colors {
+    if first {
+        M3Colors::accent(scheme)
+    } else {
+        M3Colors::new(scheme.surface_container_high, scheme.on_surface)
     }
 }
 
@@ -122,7 +138,7 @@ impl Menu {
             .filter(|item| item.enabled)
             .filter_map(|item| item.focus.clone())
             .collect();
-        let mut menu = div()
+        let menu = div()
             .id(self.id.clone())
             .flex()
             .flex_col()
@@ -133,10 +149,16 @@ impl Menu {
             .occlude()
             .bg(color(colors.container))
             .text_color(color(colors.content))
-            .role(Role::Menu)
-            .children(self.header);
+            .role(Role::Menu);
+        let mut buttons = Vec::new();
+        let mut rows = Vec::new();
         for (index, item) in self.items.into_iter().enumerate() {
-            let colors = menu_colors(item.enabled, scheme);
+            let button = item.button;
+            let colors = if button {
+                menu_button_colors(buttons.is_empty(), scheme)
+            } else {
+                menu_colors(item.enabled, scheme)
+            };
             let select = self.on_select.clone();
             let key_select = select.clone();
             let item_focus = item.focus.clone();
@@ -162,6 +184,11 @@ impl Menu {
                 .gap(theme::ui_rem(10.0))
                 .m3_type(typography::LABEL_LARGE)
                 .text_color(color(colors.content))
+                .when(button, |row| {
+                    row.flex_1()
+                        .rounded(theme::ui_rem(shape::CORNER_SMALL))
+                        .bg(color(colors.container))
+                })
                 .when_some(item.icon, |row, icon| {
                     row.child(m3_icon(icon, false, 18.0, color(colors.content)))
                 })
@@ -169,6 +196,7 @@ impl Menu {
                     div()
                         .flex_1()
                         .min_w_0()
+                        .when(button, gpui::Styled::text_center)
                         .child(div().child(item.label))
                         .when_some(item.description, |col, text| {
                             col.child(super::caption(text, scheme))
@@ -231,9 +259,18 @@ impl Menu {
                     _ => {}
                 },
             );
-            menu = menu.child(row);
+            if button {
+                buttons.push(row);
+            } else {
+                rows.push(row);
+            }
         }
-        menu
+        let header = self.header.map(|header| {
+            header.when(!buttons.is_empty(), |header| {
+                header.child(div().flex().gap(theme::ui_rem(6.0)).children(buttons))
+            })
+        });
+        menu.children(header).children(rows)
     }
 }
 
@@ -253,6 +290,9 @@ mod tests {
             assert_eq!(enabled.content, scheme.on_surface);
             assert_eq!(disabled.container, enabled.container);
             assert_eq!(disabled.content, scheme.on_surface_variant);
+            assert_eq!(menu_button_colors(true, scheme).container, scheme.primary);
+            let second = menu_button_colors(false, scheme);
+            assert_eq!(second.container, scheme.surface_container_high);
         }
     }
 }

@@ -230,7 +230,7 @@ fn player(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) ->
             )
             .child(original(shown, ui)),
         (None, _) => div().justify_center().child(
-            ui.play_section("livestream-play-all", root, shown)
+            play_section("livestream-play-all", root, shown, ui)
                 .flex_1()
                 .max_w(rem(340.0)),
         ),
@@ -330,9 +330,16 @@ fn comparison(
 fn decisions(shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div {
     let held = cut.checking || shown.edit.waits_for(cut).is_some();
     let options = [
-        ("keep", "Keep", "K", State::Keep, Decision::Keep, 1.0),
         (
-            "remove",
+            "livestream-keep",
+            "Keep",
+            "K",
+            State::Keep,
+            Decision::Keep,
+            1.0,
+        ),
+        (
+            "livestream-remove",
             "Mark for removal",
             "R",
             State::Remove,
@@ -340,7 +347,7 @@ fn decisions(shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div {
             1.45,
         ),
         (
-            "later",
+            "livestream-later",
             "Review later",
             "L",
             State::Later,
@@ -352,28 +359,16 @@ fn decisions(shown: &Shown, cut: &Cut, ui: &mut Ui) -> gpui::Div {
         .flex()
         .flex_none()
         .gap(rem(CONTROL_GAP))
-        .children(options.map(|(id, name, key, state, decision, share)| {
-            let scheme = ui.scheme;
-            let on = cut.decision == Some(decision);
-            let enabled = decision != Decision::Remove || !held;
-            let id = match id {
-                "keep" => "livestream-keep",
-                "remove" => "livestream-remove",
-                _ => "livestream-later",
-            };
+        .children(options.map(|(id, name, key, state, choice, share)| {
+            let on = cut.decision == Some(choice);
+            let enabled = choice != Decision::Remove || !held;
             let hint = ui.key_hint(key, on);
-            let button = Button::new(id, name, ButtonVariant::Tonal)
-                .leading(mark(state, on, &scheme))
-                .selected(on);
-            let mut button = ui
-                .press(button, id, enabled, move |root, _, cx| {
-                    root.decide_livestream_cut(decision, cx);
-                })
-                .flex_basis(rem(0.0))
-                .min_w_0()
-                .gap(rem(10.0))
-                .m3_type(typography::TITLE_SMALL)
-                .children(hint);
+            let mut button = decision(id, name, state, (on, enabled), ui, move |root, _, cx| {
+                root.decide_livestream_cut(choice, cx);
+            })
+            .flex_basis(rem(0.0))
+            .min_w_0()
+            .children(hint);
             button.style().flex_grow = Some(share);
             button
         }))
@@ -944,7 +939,7 @@ fn timeline(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) 
         )
         .w_auto();
     let area = root.project.livestream.lanes.cut.clone();
-    let marks: Vec<_> = ticks(window.0, window.1, 9.0)
+    let marks: Vec<_> = ticks(window.0, window.1, 9.0, 1.0)
         .into_iter()
         .map(|time| tick(at(time), clock(time), &scheme))
         .collect();
@@ -979,11 +974,30 @@ fn timeline(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) 
         })
         .map(|(index, other)| cut_band(edit, index, other, window, ui).top_0().bottom_0())
         .collect();
-    let now = cut.map(|cut| current_band(edit, cut, window, &scheme));
+    let now = cut.map(|cut| current_band(edit.state(cut), cut.range(), window, &scheme));
     let grips: Vec<_> = cut
         .filter(|_| zoom == Zoom::Cut)
         .into_iter()
-        .flat_map(|cut| [grip(cut, true, window, ui), grip(cut, false, window, ui)])
+        .flat_map(|cut| {
+            let (from, to) = cut.range();
+            [
+                ("livestream-grip-start", true, from),
+                ("livestream-grip-end", false, to),
+            ]
+        })
+        .map(|(id, start, time)| {
+            grip(
+                id,
+                start,
+                (at(time), clock(time)),
+                NUDGE,
+                ui,
+                move |root, step, cx| {
+                    root.stop_livestream_playback(cx);
+                    root.move_livestream_edge(start, time + step, cx);
+                },
+            )
+        })
         .collect();
     let visible = shown.time >= window.0 && shown.time <= window.1;
     let lane_label = match zoom {
@@ -1074,53 +1088,25 @@ fn timeline(root: &ScissorsRoot, shown: &Shown, cut: Option<&Cut>, ui: &mut Ui) 
 
 /// Where the cut starts and ends, with buttons that move either by a second.
 fn edges(cut: &Cut, ui: &mut Ui) -> gpui::Div {
-    let scheme = ui.scheme;
     let (start, end) = cut.range();
-    let mut nudge = |name: &'static str, start: bool, time: f64| {
-        let button = |id: &'static str, symbol, label: String, step: f64, ui: &mut Ui| {
-            m3::IconButton::new(id, symbol, label)
-                .variant(m3::IconButtonVariant::Tonal)
-                .build(&ui.scheme, ui.window, ui.cx)
-                .debug_selector(move || id.into())
-                .w(rem(36.0))
-                .on_click(ui.listen(move |root, _, cx| {
-                    root.stop_livestream_playback(cx);
-                    root.move_livestream_edge(start, time + step, cx);
-                }))
-        };
-        let (earlier, later) = if start {
+    let mut nudge = |name, start, time| {
+        let ids = if start {
             ("livestream-start-earlier", "livestream-start-later")
         } else {
             ("livestream-end-earlier", "livestream-end-later")
         };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(rem(40.0))
-            .pl(rem(12.0))
-            .rounded(rem(shape::CORNER_SMALL))
-            .bg(color(scheme.surface_container))
-            .child(
-                div()
-                    .text_color(color(scheme.on_surface_variant))
-                    .child(name),
-            )
-            .child(button(
-                earlier,
-                Symbol::Remove,
-                format!("{name} one second earlier"),
-                -1.0,
-                ui,
-            ))
-            .child(div().m3_type(typography::TITLE_SMALL).child(clock(time)))
-            .child(button(
-                later,
-                Symbol::Add,
-                format!("{name} one second later"),
-                1.0,
-                ui,
-            ))
+        nudger(
+            ids,
+            name,
+            "one second",
+            clock(time),
+            ui,
+            move |root, forward, cx| {
+                let step = if forward { 1.0 } else { -1.0 };
+                root.stop_livestream_playback(cx);
+                root.move_livestream_edge(start, time + step, cx);
+            },
+        )
     };
     let starts = nudge("Starts", true, start);
     let ends = nudge("Ends", false, end);
@@ -1138,103 +1124,4 @@ fn edges(cut: &Cut, ui: &mut Ui) -> gpui::Div {
         .child(starts)
         .child(ends)
         .children(reset)
-}
-
-/// The cut being decided, with an edge along its top and bottom.
-fn current_band(edit: &Edit, cut: &Cut, window: (f64, f64), scheme: &ColorScheme) -> gpui::Div {
-    let state = edit.state(cut);
-    let ground = if state == State::Open {
-        div().bg(color(scheme.on_media_scrim.with_alpha(0.22)))
-    } else {
-        band(state, scheme)
-    };
-    let line = || {
-        div()
-            .absolute()
-            .left_0()
-            .right_0()
-            .h(rem(3.0))
-            .bg(color(scheme.primary))
-    };
-    placed(div(), cut.range(), window)
-        .top_0()
-        .bottom_0()
-        .child(ground.absolute().inset_0())
-        .child(line().top_0())
-        .child(line().bottom_0())
-}
-
-/// The handle on an edge of the cut.
-fn grip(cut: &Cut, start: bool, window: (f64, f64), ui: &Ui) -> gpui::Stateful<gpui::Div> {
-    let scheme = ui.scheme;
-    let (from, to) = cut.range();
-    let time = if start { from } else { to };
-    let (id, name) = if start {
-        ("livestream-grip-start", "Start")
-    } else {
-        ("livestream-grip-end", "End")
-    };
-    let grip = div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(fraction(
-            (time - window.0) / (window.1 - window.0).max(0.001),
-        ))
-        .ml(rem(-11.0))
-        .w(rem(22.0))
-        .flex()
-        .justify_center()
-        .occlude()
-        .cursor_ew_resize()
-        .child(
-            div()
-                .h_full()
-                .w(rem(13.0))
-                .p(rem(1.5))
-                .rounded(rem(shape::CORNER_EXTRA_SMALL))
-                .bg(color(scheme.media_scrim))
-                .child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(rem(shape::CORNER_EXTRA_SMALL))
-                        .bg(color(scheme.on_media_scrim))
-                        .child(
-                            div()
-                                .w(rem(2.0))
-                                .h(rem(20.0))
-                                .bg(color(scheme.media_scrim.with_alpha(1.0))),
-                        ),
-                ),
-        )
-        .on_drag(EdgeDrag { start }, |_, _, _, cx| {
-            cx.new(|_| project_timeline::MediaDragPreview)
-        })
-        .on_key_down(
-            ui.cx
-                .listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
-                    if let Some(step) = arrow_step(event, NUDGE) {
-                        cx.stop_propagation();
-                        root.stop_livestream_playback(cx);
-                        root.move_livestream_edge(start, time + step, cx);
-                        cx.notify();
-                    }
-                }),
-        );
-    m3::apply_accessible(
-        grip,
-        gpui::Role::Slider,
-        format!(
-            "{name} of the cut, {}. Move with the arrow keys",
-            clock(time)
-        ),
-        true,
-        None,
-        &scheme,
-    )
 }

@@ -1,40 +1,45 @@
-//! Pieces the livestream screens share: panes, marks, footage and right-to-left text.
-use super::*;
-use crate::app::cleanup::{
-    dots,
-    screen::{break_lines, word_order},
+//! Pieces the full-screen speech reviews share, Clean up speech and Edit livestream: panes, marks,
+//! footage, lanes that move the playhead and right-to-left text.
+use super::{
+    livestream::{
+        layout::Layout,
+        model::{self, State},
+    },
+    *,
 };
+use crate::material::{ColorScheme, Symbol, shape, typography};
 use gpui::{AnyElement, Bounds, Pixels, SharedString};
+use m3::{Button, ButtonVariant, M3Text, SegmentedButton};
 use std::{cell::Cell, rc::Rc};
 
-pub(super) const PANE_PADDING: f32 = 20.0;
-pub(super) const GAP: f32 = 14.0;
-pub(super) const CONTROL_GAP: f32 = 6.0;
+pub(in crate::app) const PANE_PADDING: f32 = 20.0;
+pub(in crate::app) const GAP: f32 = 14.0;
+pub(in crate::app) const CONTROL_GAP: f32 = 6.0;
 
-pub(super) const fn rem(value: f32) -> gpui::Rems {
+pub(in crate::app) const fn rem(value: f32) -> gpui::Rems {
     theme::ui_rem(value)
 }
 
-pub(super) const fn fraction(value: f64) -> gpui::DefiniteLength {
+pub(in crate::app) const fn fraction(value: f64) -> gpui::DefiniteLength {
     gpui::relative(crate::numeric::f64_to_f32(value))
 }
 
 /// What every piece of a screen needs to draw itself.
-pub(super) struct Ui<'a, 'b> {
+pub(in crate::app) struct Ui<'a, 'b> {
     pub scheme: ColorScheme,
     pub window: &'a mut Window,
     pub cx: &'a mut Context<'b, ScissorsRoot>,
 }
 
 /// What a button does.
-pub(super) trait Act:
+pub(in crate::app) trait Act:
     Fn(&mut ScissorsRoot, &mut Window, &mut Context<ScissorsRoot>) + 'static
 {
 }
 impl<T: Fn(&mut ScissorsRoot, &mut Window, &mut Context<ScissorsRoot>) + 'static> Act for T {}
 
 impl Ui<'_, '_> {
-    pub(super) fn listen(
+    pub(in crate::app) fn listen(
         &self,
         act: impl Act,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -45,18 +50,18 @@ impl Ui<'_, '_> {
     }
 
     /// The width left beside panes that take `taken`, in unscaled pixels.
-    pub(super) fn room(&self, taken: f32) -> f32 {
+    pub(in crate::app) fn room(&self, taken: f32) -> f32 {
         let scale = f32::from(self.window.rem_size()) / crate::appearance::BASE_REM_PX;
         (f32::from(self.window.viewport_size().width) / scale - 32.0 - taken).max(200.0)
     }
 
     /// The key beside a button's label. Small windows need the room for the label.
-    pub(super) fn key_hint(&self, key: &'static str, accent: bool) -> Option<gpui::Div> {
+    pub(in crate::app) fn key_hint(&self, key: &'static str, accent: bool) -> Option<gpui::Div> {
         const ROOM: f32 = 1300.0;
         (self.room(0.0) >= ROOM - 32.0).then(|| m3::key_hint(key, accent, &self.scheme))
     }
 
-    pub(super) fn button(
+    pub(in crate::app) fn button(
         &mut self,
         id: &'static str,
         label: impl Into<SharedString>,
@@ -67,7 +72,7 @@ impl Ui<'_, '_> {
     }
 
     /// Builds a configured button. A disabled one keeps its place but does nothing.
-    pub(super) fn press(
+    pub(in crate::app) fn press(
         &mut self,
         button: Button,
         id: &'static str,
@@ -82,7 +87,7 @@ impl Ui<'_, '_> {
     }
 
     /// A play button that offers to stop while its own playback runs.
-    pub(super) fn play(
+    pub(in crate::app) fn play(
         &mut self,
         id: &'static str,
         label: &'static str,
@@ -100,34 +105,7 @@ impl Ui<'_, '_> {
             .aria_toggled(gpui::Toggled::from(playing))
     }
 
-    pub(super) fn play_section(
-        &mut self,
-        id: &'static str,
-        root: &ScissorsRoot,
-        shown: &Shown,
-    ) -> gpui::Stateful<gpui::Div> {
-        let view = shown.section();
-        let edited = root.project.livestream.previews_edited_section(view);
-        let (play, label) = if edited {
-            (Play::EditedSection, "Play edited section")
-        } else {
-            (Play::Section, "Play section")
-        };
-        let variant = ButtonVariant::Tonal;
-        if edited && view.draft <= 0.0 && !shown.is_playing(play) {
-            return self.press(
-                Button::new(id, label, variant).icon(Symbol::PlayArrow),
-                id,
-                false,
-                |_, _, _| {},
-            );
-        }
-        self.play(id, label, shown.is_playing(play), variant, |root, _, cx| {
-            root.play_livestream_section(cx);
-        })
-    }
-
-    pub(super) fn segments<T: Copy + 'static>(
+    pub(in crate::app) fn segments<T: Copy + 'static>(
         &mut self,
         id: &'static str,
         label: &'static str,
@@ -146,7 +124,7 @@ impl Ui<'_, '_> {
     }
 
     /// Like [`Self::segments`], with every option as wide as the others.
-    pub(super) fn even_segments<T: Copy + 'static>(
+    pub(in crate::app) fn even_segments<T: Copy + 'static>(
         &mut self,
         id: &'static str,
         label: &'static str,
@@ -177,7 +155,7 @@ impl Ui<'_, '_> {
     }
 
     /// The preview speeds, as the segmented control beside the play buttons.
-    pub(super) fn speeds(&mut self, rate: f64) -> gpui::Div {
+    pub(in crate::app) fn speeds(&mut self, rate: f64) -> gpui::Div {
         const RATES: [f64; 3] = [1.0, 1.5, 2.0];
         let options = RATES
             .iter()
@@ -185,7 +163,7 @@ impl Ui<'_, '_> {
             .collect();
         let selected = RATES.iter().position(|it| (it - rate).abs() < 0.01);
         let control = self.even_segments(
-            "livestream-rate",
+            "listening-rate",
             "Listening speed",
             options,
             selected,
@@ -195,7 +173,7 @@ impl Ui<'_, '_> {
     }
 
     /// A list row that is a button. Selected rows sit on the accent.
-    pub(super) fn row(
+    pub(in crate::app) fn row(
         &self,
         id: String,
         label: String,
@@ -209,7 +187,7 @@ impl Ui<'_, '_> {
     }
 
     /// A row that lies on a fill of its own.
-    pub(super) fn card(
+    pub(in crate::app) fn card(
         &self,
         id: String,
         label: String,
@@ -222,7 +200,7 @@ impl Ui<'_, '_> {
     }
 
     /// A still of the recording, filling its parent.
-    pub(super) fn picture(&mut self, layout: &Layout, time: f64) -> Option<AnyElement> {
+    pub(in crate::app) fn picture(&mut self, layout: &Layout, time: f64) -> Option<AnyElement> {
         let (index, source) = layout.source(time.min(layout.duration - 0.5))?;
         let picture = filmstrip::picture(&layout.clips[index].path, source, self.cx)?;
         Some(
@@ -236,7 +214,7 @@ impl Ui<'_, '_> {
     }
 
     /// A small picture in a row. `tint` is what it lies on, to round its corners.
-    pub(super) fn thumbnail(
+    pub(in crate::app) fn thumbnail(
         &mut self,
         layout: &Layout,
         time: f64,
@@ -260,7 +238,7 @@ impl Ui<'_, '_> {
     }
 
     /// Pictures of a stretch of the recording, side by side. Fills its positioned parent.
-    pub(super) fn film(
+    pub(in crate::app) fn film(
         &mut self,
         layout: &Layout,
         (start, end): (f64, f64),
@@ -298,7 +276,11 @@ impl Ui<'_, '_> {
     }
 
     /// The sound of a stretch of the recording. Fills its positioned parent.
-    pub(super) fn wave(&mut self, layout: &Layout, (start, end): (f64, f64)) -> Vec<AnyElement> {
+    pub(in crate::app) fn wave(
+        &mut self,
+        layout: &Layout,
+        (start, end): (f64, f64),
+    ) -> Vec<AnyElement> {
         const BAR: f32 = 3.4;
         pieces(layout, start, end)
             .into_iter()
@@ -335,7 +317,7 @@ impl Ui<'_, '_> {
     }
 
     /// The live preview in a 16:9 frame, or a still while the preview has no picture yet.
-    pub(super) fn frame(
+    pub(in crate::app) fn frame(
         &mut self,
         root: &ScissorsRoot,
         layout: &Layout,
@@ -379,7 +361,7 @@ impl Ui<'_, '_> {
 
     /// Text that breaks into lines by itself. GPUI misplaces breaks in right-to-left lines, so
     /// every word is placed here. `width` is in unscaled pixels.
-    pub(super) fn speech(&self, words: &[Piece], look: Speech) -> Vec<gpui::Div> {
+    pub(in crate::app) fn speech(&self, words: &[Piece], look: Speech) -> Vec<gpui::Div> {
         let Speech {
             width,
             size,
@@ -453,7 +435,7 @@ impl Ui<'_, '_> {
 
 /// How a paragraph of speech is set, in unscaled pixels.
 #[derive(Clone, Copy)]
-pub(super) struct Speech {
+pub(in crate::app) struct Speech {
     pub width: f32,
     pub size: f32,
     pub line: f32,
@@ -461,7 +443,7 @@ pub(super) struct Speech {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Look {
+pub(in crate::app) enum Look {
     Plain,
     /// The word in question, as it was heard.
     Hot,
@@ -487,7 +469,7 @@ impl Look {
 
 /// A word, or words that stay together.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Piece {
+pub(in crate::app) struct Piece {
     pub text: String,
     pub look: Look,
     /// Being spoken right now.
@@ -495,7 +477,7 @@ pub(super) struct Piece {
 }
 
 impl Piece {
-    pub(super) fn words(text: &str) -> Vec<Self> {
+    pub(in crate::app) fn words(text: &str) -> Vec<Self> {
         text.split_whitespace()
             .map(|word| Self {
                 text: word.to_owned(),
@@ -534,7 +516,7 @@ impl Piece {
 }
 
 /// Whether a word is written right to left.
-fn is_rtl(text: &str) -> bool {
+pub(in crate::app) fn is_rtl(text: &str) -> bool {
     text.chars()
         .any(|c| matches!(c, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}'))
 }
@@ -561,25 +543,22 @@ struct Part {
 
 fn pieces(layout: &Layout, start: f64, end: f64) -> Vec<Part> {
     let total = (end - start).max(0.001);
-    let mut at = start.max(0.0);
     layout
         .sources(start, end)
         .into_iter()
-        .map(|(clip, from, to)| {
+        .filter_map(|(clip, from, to)| {
             let length = (to - from) / layout.clips[clip].speed;
-            let piece = Part {
+            Some(Part {
                 clip,
                 source: (from, to),
-                left: (at - start) / total,
+                left: (layout.time(clip, from)? - start) / total,
                 width: length / total,
-            };
-            at += length;
-            piece
+            })
         })
         .collect()
 }
 
-pub(super) fn pane(scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn pane(scheme: &ColorScheme) -> gpui::Div {
     m3::panel(scheme)
         .flex()
         .flex_col()
@@ -590,7 +569,7 @@ pub(super) fn pane(scheme: &ColorScheme) -> gpui::Div {
 }
 
 /// A 16:9 frame for a picture, with rounded corners.
-pub(super) fn frame(
+pub(in crate::app) fn frame(
     picture: Option<AnyElement>,
     ground: theme::RgbaToken,
     scheme: &ColorScheme,
@@ -611,7 +590,7 @@ pub(super) fn frame(
 }
 
 /// The time in the corner of a picture.
-pub(super) fn corner_tag(text: impl Into<SharedString>, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn corner_tag(text: impl Into<SharedString>, scheme: &ColorScheme) -> gpui::Div {
     m3::media_tag(text, scheme)
         .absolute()
         .left(rem(10.0))
@@ -619,7 +598,7 @@ pub(super) fn corner_tag(text: impl Into<SharedString>, scheme: &ColorScheme) ->
 }
 
 /// What a picture shows, larger, at its top.
-pub(super) fn title_tag(text: impl Into<SharedString>, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn title_tag(text: impl Into<SharedString>, scheme: &ColorScheme) -> gpui::Div {
     m3::media_tag(text, scheme)
         .absolute()
         .left(rem(10.0))
@@ -629,7 +608,7 @@ pub(super) fn title_tag(text: impl Into<SharedString>, scheme: &ColorScheme) -> 
         .m3_type(typography::TITLE_SMALL)
 }
 
-pub(super) fn heading(text: impl Into<SharedString>) -> gpui::Div {
+pub(in crate::app) fn heading(text: impl Into<SharedString>) -> gpui::Div {
     div()
         .min_w_0()
         .truncate()
@@ -638,7 +617,7 @@ pub(super) fn heading(text: impl Into<SharedString>) -> gpui::Div {
 }
 
 /// Muted small text that takes the row's color on an accent row.
-pub(super) fn sub(
+pub(in crate::app) fn sub(
     text: impl Into<SharedString>,
     selected: bool,
     scheme: &ColorScheme,
@@ -653,16 +632,16 @@ pub(super) fn sub(
         .child(text.into())
 }
 
-pub(super) fn column() -> gpui::Div {
+pub(in crate::app) fn column() -> gpui::Div {
     div().flex().flex_col().min_h_0()
 }
 
-pub(super) fn grow() -> gpui::Div {
+pub(in crate::app) fn grow() -> gpui::Div {
     div().flex_1()
 }
 
 /// A scrolling list that takes the room its pane has left.
-pub(super) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
+pub(in crate::app) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex_1()
@@ -673,7 +652,7 @@ pub(super) fn scroll(id: &'static str) -> gpui::Stateful<gpui::Div> {
 }
 
 /// A 44px row of a summary: a name and its value.
-pub(super) fn step(
+pub(in crate::app) fn step(
     name: impl gpui::IntoElement,
     value: impl Into<SharedString>,
     strong: bool,
@@ -703,7 +682,7 @@ pub(super) fn step(
 }
 
 /// Names on the left, values on the right.
-pub(super) fn facts(rows: Vec<(String, String)>, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn facts(rows: Vec<(String, String)>, scheme: &ColorScheme) -> gpui::Div {
     column().flex_none().gap(rem(8.0)).children(
         rows.into_iter()
             .map(|(name, value)| m3::ListItem::new(name).value(value).build(scheme)),
@@ -739,7 +718,7 @@ fn pattern(state: State, ink: gpui::Rgba) -> Option<AnyElement> {
 }
 
 /// A 12px sample of a decision's pattern, beside its text.
-pub(super) fn mark(state: State, selected: bool, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn mark(state: State, selected: bool, scheme: &ColorScheme) -> gpui::Div {
     let ink = color(if selected {
         scheme.on_primary
     } else {
@@ -772,7 +751,7 @@ pub(super) fn mark(state: State, selected: bool, scheme: &ColorScheme) -> gpui::
 }
 
 /// The mark of a word that was corrected.
-pub(super) fn solid_mark(selected: bool, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn solid_mark(selected: bool, scheme: &ColorScheme) -> gpui::Div {
     div()
         .flex_none()
         .w(rem(12.0))
@@ -786,7 +765,7 @@ pub(super) fn solid_mark(selected: bool, scheme: &ColorScheme) -> gpui::Div {
 }
 
 /// A suggestion over footage. The caller places and sizes it.
-pub(super) fn band(state: State, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn band(state: State, scheme: &ColorScheme) -> gpui::Div {
     let over = scheme.on_media_scrim;
     let ground = scheme.media_scrim;
     let edge = || {
@@ -814,7 +793,7 @@ pub(super) fn band(state: State, scheme: &ColorScheme) -> gpui::Div {
 }
 
 /// A 16px box that is empty, half or full.
-pub(super) fn progress_box(
+pub(in crate::app) fn progress_box(
     progress: model::Progress,
     selected: bool,
     scheme: &ColorScheme,
@@ -847,7 +826,7 @@ pub(super) fn progress_box(
 }
 
 /// The playhead over a lane, at a fraction of its width.
-pub(super) fn playhead(at: f64, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn playhead(at: f64, scheme: &ColorScheme) -> gpui::Div {
     div()
         .absolute()
         .top(rem(-6.0))
@@ -867,7 +846,7 @@ pub(super) fn playhead(at: f64, scheme: &ColorScheme) -> gpui::Div {
 }
 
 /// A labeled mark on a ruler.
-pub(super) fn tick(at: f64, text: String, scheme: &ColorScheme) -> gpui::Div {
+pub(in crate::app) fn tick(at: f64, text: String, scheme: &ColorScheme) -> gpui::Div {
     div()
         .absolute()
         .top_0()
@@ -883,15 +862,17 @@ pub(super) fn tick(at: f64, text: String, scheme: &ColorScheme) -> gpui::Div {
         .child(text)
 }
 
-/// Round times to label on a ruler, at most `most` of them, clear of its right end.
-pub(super) fn ticks(start: f64, end: f64, most: f64) -> Vec<f64> {
-    const STEPS: [f64; 13] = [
-        1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0,
+/// Round times to label on a ruler, at most `most` of them and at least `least` seconds apart,
+/// clear of its right end.
+pub(in crate::app) fn ticks(start: f64, end: f64, most: f64, least: f64) -> Vec<f64> {
+    const STEPS: [f64; 15] = [
+        0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0,
+        3600.0,
     ];
     let span = end - start;
     let step = STEPS
         .into_iter()
-        .find(|step| span / step <= most)
+        .find(|step| *step >= least && span / step <= most)
         .unwrap_or(7200.0);
     let limit = 0.06f64.mul_add(-span, end);
     let first = (start / step).ceil() * step;
@@ -901,9 +882,9 @@ pub(super) fn ticks(start: f64, end: f64, most: f64) -> Vec<f64> {
 }
 
 /// A lane's bounds from the last paint, to turn clicks into times.
-pub(super) type Area = Rc<Cell<Option<Bounds<Pixels>>>>;
+pub(in crate::app) type Area = Rc<Cell<Option<Bounds<Pixels>>>>;
 
-pub(super) fn measured(area: &Area) -> impl gpui::IntoElement {
+pub(in crate::app) fn measured(area: &Area) -> impl gpui::IntoElement {
     let area = area.clone();
     gpui::canvas(move |bounds, _, _| area.set(Some(bounds)), |_, (), _, _| {})
         .absolute()
@@ -911,25 +892,535 @@ pub(super) fn measured(area: &Area) -> impl gpui::IntoElement {
 }
 
 /// Where along a lane a pointer is, `0..=1`.
-pub(super) fn along(area: &Area, position: gpui::Point<Pixels>) -> Option<f64> {
+pub(in crate::app) fn along(area: &Area, position: gpui::Point<Pixels>) -> Option<f64> {
     area.get()
         .map(|bounds| timeline_slider_percent_from_bounds(position, bounds))
+}
+
+/// Moves the playhead along a lane.
+pub(in crate::app) struct ScrubDrag(&'static str);
+/// Moves an edge of the current cut.
+pub(in crate::app) struct EdgeDrag {
+    pub(in crate::app) start: bool,
+}
+
+/// Two or three panes side by side, taking the height that is left.
+pub(in crate::app) fn columns() -> gpui::Div {
+    div().flex().flex_1().min_w_0().min_h_0().gap(rem(GAP))
+}
+
+/// The name of the selected thing, over its details.
+pub(in crate::app) fn title(text: String) -> gpui::Div {
+    div()
+        .min_w_0()
+        .m3_type(typography::TRANSCRIPT)
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(text)
+}
+
+/// How far an arrow key moves something, a little or, with Shift, a lot.
+pub(in crate::app) fn arrow_step(
+    event: &gpui::KeyDownEvent,
+    (small, large): (f64, f64),
+) -> Option<f64> {
+    let step = if event.keystroke.modifiers.shift {
+        large
+    } else {
+        small
+    };
+    match event.keystroke.key.as_str() {
+        "left" => Some(-step),
+        "right" => Some(step),
+        _ => None,
+    }
+}
+
+/// Makes a lane move the playhead: by a click, a drag or the arrow keys. `at` and `step` are
+/// fractions of the lane.
+pub(in crate::app) fn scrubbed(
+    lane: gpui::Stateful<gpui::Div>,
+    label: &'static str,
+    value: String,
+    area: &Area,
+    (at, step): (f64, f64),
+    ui: &Ui,
+    seek: impl Fn(&mut ScissorsRoot, f64, &mut Context<ScissorsRoot>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let seek = std::rc::Rc::new(seek);
+    let (press, drag) = (seek.clone(), seek.clone());
+    let (pressed, dragged) = (area.clone(), area.clone());
+    let lane = lane
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            ui.cx.listener(move |root, event: &MouseDownEvent, _, cx| {
+                if let Some(at) = along(&pressed, event.position) {
+                    root.pause_preview(cx);
+                    press(root, at, cx);
+                    cx.notify();
+                }
+            }),
+        )
+        .on_drag(ScrubDrag(label), |_, _, _, cx| {
+            cx.new(|_| project_timeline::MediaDragPreview)
+        })
+        .on_drag_move(
+            ui.cx
+                .listener(move |root, event: &DragMoveEvent<ScrubDrag>, _, cx| {
+                    if event.drag(cx).0 == label
+                        && let Some(at) = along(&dragged, event.event.position)
+                    {
+                        drag(root, at, cx);
+                        cx.notify();
+                    }
+                }),
+        )
+        .on_key_down(
+            ui.cx
+                .listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
+                    if let Some(step) = arrow_step(event, (step, step * 10.0)) {
+                        cx.stop_propagation();
+                        root.pause_preview(cx);
+                        seek(root, (at + step).clamp(0.0, 1.0), cx);
+                        cx.notify();
+                    }
+                }),
+        );
+    // No focus ring: a click focuses the lane, and the playhead already shows where the keys act.
+    lane.role(gpui::Role::Slider)
+        .aria_label(label)
+        .aria_value(value)
+        .focusable()
+        .tab_stop(true)
+}
+
+/// Places a range on a lane that shows `window`, cut off at its ends.
+pub(in crate::app) fn placed(
+    element: gpui::Div,
+    (start, end): (f64, f64),
+    window: (f64, f64),
+) -> gpui::Div {
+    let span = (window.1 - window.0).max(0.001);
+    let at = |time: f64| ((time - window.0) / span).clamp(0.0, 1.0);
+    element
+        .absolute()
+        .left(fraction(at(start)))
+        .w(fraction(at(end) - at(start)))
+        .min_w(rem(5.0))
+}
+
+/// The preview as large as the room allows, in 16:9.
+pub(in crate::app) fn stage(frame: gpui::Div) -> gpui::Div {
+    div().relative().flex_1().min_h_0().child(
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(frame.max_h_full()),
+    )
+}
+
+/// The cut being decided, with an edge along its top and bottom.
+pub(in crate::app) fn current_band(
+    state: State,
+    range: (f64, f64),
+    window: (f64, f64),
+    scheme: &ColorScheme,
+) -> gpui::Div {
+    let ground = if state == State::Open {
+        div().bg(color(scheme.on_media_scrim.with_alpha(0.22)))
+    } else {
+        band(state, scheme)
+    };
+    let line = || {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .h(rem(3.0))
+            .bg(color(scheme.primary))
+    };
+    placed(div(), range, window)
+        .top_0()
+        .bottom_0()
+        .child(ground.absolute().inset_0())
+        .child(line().top_0())
+        .child(line().bottom_0())
+}
+
+/// The handle on an edge of the cut.
+/// `at` is a fraction of the lane, and `time` its label. `nudge` moves it by a number of
+/// seconds, for the arrow keys.
+pub(in crate::app) fn grip(
+    id: &'static str,
+    start: bool,
+    (at, time): (f64, String),
+    (small, large): (f64, f64),
+    ui: &Ui,
+    nudge: impl Fn(&mut ScissorsRoot, f64, &mut Context<ScissorsRoot>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let scheme = ui.scheme;
+    let name = if start { "Start" } else { "End" };
+    let grip = div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(fraction(at))
+        .ml(rem(-11.0))
+        .w(rem(22.0))
+        .flex()
+        .justify_center()
+        .occlude()
+        .cursor_ew_resize()
+        .child(
+            div()
+                .h_full()
+                .w(rem(13.0))
+                .p(rem(1.5))
+                .rounded(rem(shape::CORNER_EXTRA_SMALL))
+                .bg(color(scheme.media_scrim))
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(rem(shape::CORNER_EXTRA_SMALL))
+                        .bg(color(scheme.on_media_scrim))
+                        .child(
+                            div()
+                                .w(rem(2.0))
+                                .h(rem(20.0))
+                                .bg(color(scheme.media_scrim.with_alpha(1.0))),
+                        ),
+                ),
+        )
+        .on_drag(EdgeDrag { start }, |_, _, _, cx| {
+            cx.new(|_| project_timeline::MediaDragPreview)
+        })
+        .on_key_down(
+            ui.cx
+                .listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
+                    if let Some(step) = arrow_step(event, (small, large)) {
+                        cx.stop_propagation();
+                        nudge(root, step, cx);
+                        cx.notify();
+                    }
+                }),
+        );
+    m3::apply_accessible(
+        grip,
+        gpui::Role::Slider,
+        format!("{name} of the cut, {time}. Move with the arrow keys"),
+        true,
+        None,
+        &scheme,
+    )
+}
+
+/// A time with buttons that move it by one step either way.
+pub(in crate::app) fn nudger(
+    (earlier, later): (&'static str, &'static str),
+    name: &'static str,
+    step: &'static str,
+    time: String,
+    ui: &mut Ui,
+    act: impl Fn(&mut ScissorsRoot, bool, &mut Context<ScissorsRoot>) + 'static,
+) -> gpui::Div {
+    let scheme = ui.scheme;
+    let act = Rc::new(act);
+    let mut button = |id: &'static str, symbol, forward: bool| {
+        let act = act.clone();
+        let way = if forward { "later" } else { "earlier" };
+        m3::IconButton::new(id, symbol, format!("{name} {step} {way}"))
+            .variant(m3::IconButtonVariant::Tonal)
+            .build(&ui.scheme, ui.window, ui.cx)
+            .debug_selector(move || id.into())
+            .w(rem(36.0))
+            .on_click(ui.listen(move |root, _, cx| act(root, forward, cx)))
+    };
+    let back = button(earlier, Symbol::Remove, false);
+    let forward = button(later, Symbol::Add, true);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(rem(40.0))
+        .pl(rem(12.0))
+        .rounded(rem(shape::CORNER_SMALL))
+        .bg(color(scheme.surface_container))
+        .child(
+            div()
+                .text_color(color(scheme.on_surface_variant))
+                .child(name),
+        )
+        .child(back)
+        .child(div().m3_type(typography::TITLE_SMALL).child(time))
+        .child(forward)
+}
+
+/// A decision with its pattern. The one that was made is selected.
+pub(in crate::app) fn decision(
+    id: &'static str,
+    name: &'static str,
+    state: State,
+    (on, enabled): (bool, bool),
+    ui: &mut Ui,
+    act: impl Act,
+) -> gpui::Stateful<gpui::Div> {
+    let button = Button::new(id, name, ButtonVariant::Tonal)
+        .leading(mark(state, on, &ui.scheme))
+        .selected(on);
+    ui.press(button, id, enabled, act)
+        .aria_toggled(gpui::Toggled::from(on))
+        .gap(rem(10.0))
+        .m3_type(typography::TITLE_SMALL)
+}
+
+/// The bar above a review.
+pub(in crate::app) struct TopBar {
+    pub back: gpui::Stateful<gpui::Div>,
+    pub title: &'static str,
+    pub tabs: Option<gpui::Div>,
+    /// Muted text beside the actions, or an error.
+    pub note: Option<String>,
+    pub failed: bool,
+    pub toast: Option<gpui::Stateful<gpui::Div>>,
+    pub meter: Option<gpui::Stateful<gpui::Div>>,
+    pub action: Option<gpui::Stateful<gpui::Div>>,
+}
+
+pub(in crate::app) fn top_bar(bar: TopBar, ui: &Ui) -> gpui::Div {
+    let scheme = ui.scheme;
+    let title = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(rem(8.0))
+        .mx(rem(10.0))
+        .m3_type(typography::PROJECT_TITLE)
+        .child(m3::m3_icon(
+            Symbol::Sparkle,
+            false,
+            20.0,
+            color(scheme.on_surface),
+        ))
+        .child(bar.title);
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(rem(40.0))
+        .gap(rem(CONTROL_GAP))
+        .when(cfg!(target_os = "macos"), |header| {
+            // The window's own close, minimize, and zoom buttons sit here.
+            header.pl(rem(
+                crate::TITLEBAR_MACOS_NATIVE_TRAFFIC_LIGHT_PLACEHOLDER_WIDTH,
+            ))
+        })
+        .child(bar.back)
+        .child(title)
+        .children(bar.tabs)
+        .child(
+            chrome::titlebar_drag_surface(ui.cx)
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .px(rem(10.0))
+                .m3_type(typography::BODY_SMALL)
+                .text_color(color(if bar.failed {
+                    scheme.error
+                } else {
+                    scheme.on_surface_variant
+                }))
+                .children(bar.note.map(|note| div().truncate().child(note))),
+        )
+        .children(bar.toast)
+        .children(bar.meter)
+        .children(bar.action)
+}
+
+/// What just happened, in the bar. It goes away by itself after `left`, even when nothing else
+/// changes. `scheduled` remembers that across frames.
+pub(in crate::app) fn toast(
+    id: &'static str,
+    text: String,
+    (left, scheduled): (Duration, &Cell<bool>),
+    undo: Option<fn(&mut ScissorsRoot, &Context<ScissorsRoot>)>,
+    ui: &Ui,
+) -> gpui::Stateful<gpui::Div> {
+    let toast = m3::Toast::new(id, text);
+    let toast = match undo {
+        Some(undo) => toast.action("Undo", ui.listen(move |root, _, cx| undo(root, cx))),
+        None => toast,
+    };
+    if !scheduled.replace(true) {
+        ui.cx
+            .spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(left + Duration::from_millis(50))
+                    .await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+    }
+    toast
+        .build(&ui.scheme)
+        .min_h(rem(40.0))
+        .h(rem(40.0))
+        .max_w(rem(430.0))
+        .mr(rem(GAP))
+        .whitespace_nowrap()
+}
+
+impl ScissorsRoot {
+    /// Pauses whatever a review plays.
+    fn pause_preview(&mut self, cx: &Context<Self>) {
+        if self.preview_ui.playback.is_playing() {
+            self.apply_preview_media_command(PlaybackMediaCommand::pause(), true, Some(cx));
+        }
+    }
+}
+
+/// Breaks pieces into lines no wider than `width`, given each piece's width and a space's.
+/// A piece wider than the line gets a line of its own.
+pub(in crate::app) fn break_lines(widths: &[f32], space: f32, width: f32) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut used = 0.0;
+    for (index, piece) in widths.iter().enumerate() {
+        if index > start && used + space + piece > width {
+            lines.push(start..index);
+            start = index;
+            used = 0.0;
+        }
+        used = if index == start {
+            *piece
+        } else {
+            used + space + piece
+        };
+    }
+    if start < widths.len() {
+        lines.push(start..widths.len());
+    }
+    lines
+}
+
+/// The visual order of words that are shaped one by one, first the leftmost.
+pub(in crate::app) fn word_order<'a>(
+    words: impl IntoIterator<Item = &'a str>,
+    rtl: bool,
+) -> Vec<usize> {
+    use unicode_bidi::{Level, ParagraphBidiInfo};
+
+    let mut text = String::new();
+    let mut positions = Vec::new();
+    for word in words {
+        positions.push(text.len());
+        text.push_str(word);
+        text.push(' ');
+    }
+    let base = if rtl { Level::rtl() } else { Level::ltr() };
+    let bidi = ParagraphBidiInfo::new(&text, Some(base));
+    let levels: Vec<_> = positions.iter().map(|&i| bidi.levels[i]).collect();
+    ParagraphBidiInfo::reorder_visual(&levels)
+}
+
+/// Paints a grid of small dots over the visible part of `bounds`.
+pub(in crate::app) fn dots(bounds: Bounds<Pixels>, ink: gpui::Rgba, window: &mut Window) {
+    let scale = window.rem_size().as_f32() / crate::appearance::BASE_REM_PX;
+    let (step, dot) = (6.0 * scale, 2.4 * scale);
+    let visible = bounds.intersect(&window.content_mask().bounds);
+    let count = |start: Pixels, end: Pixels| {
+        crate::numeric::f64_to_u32(f64::from(((end - start).as_f32() / step).floor().max(0.0)))
+    };
+    let first_column = crate::numeric::f64_to_u32(f64::from(
+        ((visible.left() - bounds.left()).as_f32() / step)
+            .floor()
+            .max(0.0),
+    ));
+    for column in first_column..count(bounds.left(), visible.right()) {
+        for row in 0..count(bounds.top(), visible.bottom()) {
+            let offset = |index: u32| {
+                px((crate::numeric::u32_to_f32(index) + 0.5).mul_add(step, -dot / 2.0))
+            };
+            window.paint_quad(
+                gpui::fill(
+                    Bounds::new(
+                        point(bounds.left() + offset(column), bounds.top() + offset(row)),
+                        gpui::size(px(dot), px(dot)),
+                    ),
+                    ink,
+                )
+                .corner_radii(px(dot / 2.0)),
+            );
+        }
+    }
+}
+
+pub(in crate::app) fn time_left(seconds: Option<f64>) -> String {
+    match seconds {
+        None => "Working out the time left".to_owned(),
+        Some(seconds) if seconds >= 60.0 => {
+            format!("About {:.0} min left", (seconds / 60.0).ceil())
+        }
+        Some(seconds) => format!("About {:.0} s left", seconds.max(1.0).ceil()),
+    }
+}
+
+pub(in crate::app) fn clip_name(path: &str) -> String {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map_or_else(|| path.into(), std::ffi::OsStr::to_string_lossy);
+    labels::display_name(&name).to_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cleanup::model::MainClip;
 
     #[test]
     fn rulers_use_round_times_and_stay_readable() {
         assert_eq!(
-            ticks(0.0, 10_800.0, 6.0),
+            ticks(0.0, 10_800.0, 6.0, 1.0),
             [0.0, 1800.0, 3600.0, 5400.0, 7200.0, 9000.0]
         );
-        let close = ticks(3076.0, 3322.0, 9.0);
+        let close = ticks(3076.0, 3322.0, 9.0, 1.0);
         assert_eq!(close.first(), Some(&3090.0));
         assert!(close.len() <= 9);
-        assert!(ticks(0.0, 0.5, 9.0).len() <= 1);
+        assert!(ticks(0.0, 0.5, 9.0, 1.0).len() <= 1);
+        assert_eq!(
+            ticks(4.0, 5.5, 9.0, 0.25),
+            [4.0, 4.25, 4.5, 4.75, 5.0, 5.25]
+        );
+    }
+
+    #[test]
+    fn lines_fill_to_the_width_and_an_overlong_piece_stands_alone() {
+        assert_eq!(
+            break_lines(&[30.0, 30.0, 30.0], 5.0, 70.0),
+            vec![0..2, 2..3]
+        );
+        assert_eq!(break_lines(&[100.0, 10.0], 5.0, 50.0), vec![0..1, 1..2]);
+        assert_eq!(
+            break_lines(&[], 5.0, 50.0),
+            Vec::<std::ops::Range<usize>>::new()
+        );
+    }
+
+    #[test]
+    fn time_left_rounds_up_to_whole_units() {
+        assert_eq!(time_left(None), "Working out the time left");
+        assert_eq!(time_left(Some(26.2)), "About 27 s left");
+        assert_eq!(time_left(Some(61.0)), "About 2 min left");
     }
 
     #[test]

@@ -19,7 +19,24 @@ pub(in crate::app) struct SavedCleanup {
     selection: Option<Vec<usize>>,
     vocabulary: String,
     rules: Rules,
+    /// What the user kept before this scan. Clips index the project's saved clips, where those
+    /// still exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    kept: Vec<Kept<Option<usize>>>,
     stage: SavedStage,
+}
+
+/// Where the user was in the review.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SavedPlace {
+    screen: Screen,
+    group: Option<Group>,
+    /// The group the one by one review was opened from.
+    queue: Option<Group>,
+    zoom: Zoom,
+    finished: bool,
+    join: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -28,19 +45,28 @@ enum SavedStage {
     Scan {
         transcribes: bool,
         clips: Vec<Arc<ClipScan>>,
+        /// The user stopped it, rather than Scissors closing while it ran.
+        #[serde(default)]
+        paused: bool,
     },
     Review {
         /// Shared with the session so autosave doesn't copy a long transcript.
         audio: Arc<[Audio]>,
         transcribed: bool,
         notice: Option<String>,
-        history: Vec<(DecisionKey, Fate)>,
+        /// The user's decisions. Older projects saved every one ever made, in order.
+        #[serde(rename = "history")]
+        decisions: Vec<(DecisionKey, Fate)>,
+        /// Unsure suggestions the user has listened to.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        heard: Vec<DecisionKey>,
         /// Source ranges the user dragged suggestions' edges to.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         edges: Vec<(DecisionKey, (f64, f64))>,
         current: Option<DecisionKey>,
         show: Show,
-        auto: bool,
+        #[serde(default)]
+        place: SavedPlace,
     },
 }
 
@@ -49,15 +75,20 @@ impl Cleanup {
         &self,
         clips: impl Iterator<Item = &'a ClipPlacement>,
     ) -> Option<SavedCleanup> {
-        if matches!(self.stage, Stage::Setup) {
-            return None;
-        }
+        // While the next scan is only being set up, what it would replace is still there.
+        let (stage, selection, rules) = match (&self.stage, &self.previous) {
+            (Stage::Setup, None) => return None,
+            (Stage::Setup, Some(previous)) => {
+                (&previous.stage, &previous.selection, &previous.rules)
+            }
+            (stage, _) => (stage, &self.selection, &self.rules),
+        };
         let indices: HashMap<_, _> = clips
             .enumerate()
             .map(|(index, clip)| (clip.id.as_str(), index))
             .collect();
         let selection = || {
-            self.selection.as_ref().map(|selected| {
+            selection.as_ref().map(|selected| {
                 let mut indices: Vec<_> = selected
                     .iter()
                     .filter_map(|id| indices.get(id.as_str()).copied())
@@ -72,22 +103,32 @@ impl Cleanup {
                 .map(|clip| Some(clip.with_id(*indices.get(clip.id.as_str())?)))
                 .collect::<Option<Vec<_>>>()
         };
-        let scan = |checkpoint: &Checkpoint| {
+        let scan = |checkpoint: &Checkpoint, paused: bool| {
             Some(SavedCleanup {
                 track: layout(&checkpoint.track)?,
                 selection: selection(),
                 vocabulary: checkpoint.vocabulary.clone(),
-                rules: self.rules.clone(),
+                rules: rules.clone(),
+                kept: self
+                    .kept
+                    .iter()
+                    .map(|kept| Kept {
+                        clip: indices.get(kept.clip.as_str()).copied(),
+                        path: kept.path.clone(),
+                        range: kept.range,
+                    })
+                    .collect(),
                 stage: SavedStage::Scan {
                     transcribes: checkpoint.transcribes,
                     clips: checkpoint.clips.clone(),
+                    paused,
                 },
             })
         };
-        match &self.stage {
+        match stage {
             Stage::Setup => None,
-            Stage::Scanning(progress) => scan(progress.lock().ok()?.checkpoint.as_deref()?),
-            Stage::Paused(checkpoint) => scan(checkpoint),
+            Stage::Scanning(progress) => scan(progress.lock().ok()?.checkpoint.as_deref()?, false),
+            Stage::Paused(checkpoint) => scan(checkpoint, !self.interrupted),
             Stage::Reviewing(review) => {
                 let session = &review.session;
                 Some(SavedCleanup {
@@ -99,16 +140,25 @@ impl Cleanup {
                         .map(|(index, clip)| clip.with_id(index))
                         .collect(),
                     vocabulary: session.vocabulary.clone(),
-                    rules: self.rules.clone(),
+                    rules: rules.clone(),
+                    kept: Vec::new(),
                     stage: SavedStage::Review {
                         audio: session.scanned_audio.clone(),
                         transcribed: session.transcribed,
                         notice: review.notice.clone(),
-                        history: session.history.clone(),
+                        decisions: session.decisions(),
+                        heard: session.heard(),
                         edges: session.edges(),
-                        current: review.current.map(|index| session.entries[index].key),
+                        current: review.current_key(),
                         show: review.show,
-                        auto: review.auto,
+                        place: SavedPlace {
+                            screen: review.screen,
+                            group: review.group.clone(),
+                            queue: review.queue.clone(),
+                            zoom: review.zoom,
+                            finished: review.finished,
+                            join: review.join,
+                        },
                     },
                 })
             }
@@ -136,16 +186,31 @@ impl SavedCleanup {
             ),
             None => None,
         };
+        let kept = self
+            .kept
+            .into_iter()
+            .map(|kept| Kept {
+                clip: kept
+                    .clip
+                    .and_then(|index| clips.get(index))
+                    .map_or_else(String::new, |clip| clip.placement.id.clone()),
+                path: kept.path,
+                range: kept.range,
+            })
+            .collect();
+        let mut interrupted = false;
         let stage = match self.stage {
             SavedStage::Scan {
                 transcribes,
                 clips: scans,
+                paused,
             } if scans.len() == self.track.len() => {
                 let track = self
                     .track
                     .iter()
                     .map(|clip| Some(clip.with_id(clips.get(clip.id)?.placement.id.clone())))
                     .collect::<Option<Vec<_>>>()?;
+                interrupted = !paused;
                 // Opening a project must not launch FFmpeg or Whisper on its own.
                 Stage::Paused(Arc::new(Checkpoint {
                     track: track.into(),
@@ -158,11 +223,12 @@ impl SavedCleanup {
                 audio,
                 transcribed,
                 notice,
-                history,
+                decisions,
+                heard,
                 edges,
                 current,
                 show,
-                auto,
+                place,
             } if audio.len() == self.track.len() => {
                 // The editor refits the review onto V1 once its clips have loaded.
                 let track = self
@@ -172,17 +238,27 @@ impl SavedCleanup {
                     .map(|(index, clip)| clip.with_id(format!("scanned-{index}")))
                     .collect();
                 let mut session = Session::new(track, audio, transcribed, &self.vocabulary);
-                for (key, fate) in history {
-                    if key.clip < session.scanned.len() && fate != Fate::Off {
-                        session.record(key, fate);
+                for (key, fate) in decisions {
+                    if key.clip < session.scanned.len() {
+                        session.decide(key, Some(fate));
                     }
+                }
+                for key in heard {
+                    session.hear(key);
                 }
                 for (key, range) in edges {
                     session.restore_edges(key, range);
                 }
                 let current = current
                     .and_then(|key| session.entries.iter().position(|entry| entry.key == key));
-                Stage::Reviewing(Box::new(Review::new(session, notice, current, show, auto)))
+                let mut review = Review::new(session, notice, current, show);
+                review.screen = place.screen;
+                review.group = place.group.or(review.group);
+                review.queue = place.queue;
+                review.zoom = place.zoom;
+                review.finished = place.finished;
+                review.join = place.join;
+                Stage::Reviewing(Box::new(review))
             }
             _ => return None,
         };
@@ -190,6 +266,8 @@ impl SavedCleanup {
             stage,
             selection,
             rules: self.rules,
+            kept,
+            interrupted,
             ..Cleanup::default()
         })
     }

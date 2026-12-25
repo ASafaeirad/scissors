@@ -27,6 +27,8 @@ pub(in crate::app) struct Status {
     /// Whether this scan transcribes speech.
     pub transcribes: bool,
     pub started: Instant,
+    /// Completed fraction of the whole scan when this run of it began.
+    pub(super) from: f32,
     pub(in crate::app) checkpoint: Option<Arc<Checkpoint>>,
 }
 
@@ -37,6 +39,7 @@ impl Status {
             fraction: 0.0,
             transcribes,
             started: Instant::now(),
+            from: 0.0,
             checkpoint: None,
         }
     }
@@ -54,6 +57,8 @@ impl Status {
             .copied()
             .unwrap_or(0.0)
             .mul_add(self.fraction.clamp(0.0, 1.0), done)
+            // A resumed scan reads the clips again before it goes on where it stopped.
+            .max(self.checkpoint.as_ref().map_or(0.0, |scan| scan.overall()))
             .clamp(0.0, 1.0)
     }
 
@@ -61,7 +66,8 @@ impl Status {
     pub(super) fn remaining(&self) -> Option<f64> {
         let done = f64::from(self.overall());
         let elapsed = self.started.elapsed().as_secs_f64();
-        (done >= 0.03 && elapsed >= 3.0).then(|| elapsed * (1.0 - done) / done)
+        let new = done - f64::from(self.from);
+        (new >= 0.03 && elapsed >= 3.0).then(|| elapsed * (1.0 - done) / new)
     }
 }
 
@@ -100,6 +106,37 @@ impl Checkpoint {
             track: track.into(),
             vocabulary,
             transcribes,
+        }
+    }
+
+    /// How much of the clips' sound is done, by length.
+    pub(super) fn done(&self) -> f32 {
+        const RATE: f64 = 16_000.0;
+        let (mut done, mut all) = (0.0, 0.0);
+        for (clip, scan) in self.track.iter().zip(&self.clips) {
+            let (Some(first), Some(last)) = (clip.ranges.first(), clip.ranges.last()) else {
+                continue;
+            };
+            let length = last.1 - first.0;
+            all += length;
+            done += if scan.complete {
+                length
+            } else {
+                (crate::numeric::u64_to_f64(scan.samples) / RATE).min(length)
+            };
+        }
+        crate::numeric::f64_to_f32(done / f64::max(all, 0.001))
+    }
+
+    /// Completed fraction of the whole scan.
+    pub(super) fn overall(&self) -> f32 {
+        let done = self.done();
+        if done <= 0.0 {
+            0.0
+        } else if self.transcribes {
+            done.mul_add(0.88, 0.08)
+        } else {
+            done * 0.96
         }
     }
 
@@ -170,8 +207,10 @@ impl Notice {
             Self::Interpreter => {
                 "Persian scan unavailable. Install uv or set SCISSORS_WHISPER_PYTHON."
             }
-            Self::Gpu => "GPU transcription failed. Turn off NVIDIA GPU and scan again.",
-            Self::Whisper => "Persian scan failed. Check the Whisper model and first-run download.",
+            Self::Gpu => "GPU transcription failed. Choose Processor under Details and scan again.",
+            Self::Whisper => {
+                "Speech could not be written down. Check the speech model and scan again."
+            }
             Self::Incomplete => "Missing Whisper timestamps.",
         }
     }
@@ -184,30 +223,10 @@ pub(in crate::app) struct Report {
     pub notice: Option<Notice>,
 }
 
-pub(super) fn scan(
+/// Reads and transcribes every clip that isn't finished. It never downloads a model: both setup
+/// screens do that when the user asks.
+pub(in crate::app) fn scan(
     checkpoint: &mut Checkpoint,
-    gpu: bool,
-    active: &Weak<Progress>,
-) -> io::Result<Report> {
-    scan_with_policy(checkpoint, false, gpu, active)
-}
-
-/// Livestream setup owns all model downloads.
-pub(in crate::app) fn scan_local(
-    checkpoint: &mut Checkpoint,
-    gpu: bool,
-    active: &Weak<Progress>,
-) -> io::Result<Report> {
-    scan_with_policy(checkpoint, true, gpu, active)
-}
-
-#[expect(
-    clippy::too_many_lines,
-    reason = "The scan reads each clip, then transcribes what it found."
-)]
-fn scan_with_policy(
-    checkpoint: &mut Checkpoint,
-    offline: bool,
     gpu: bool,
     active: &Weak<Progress>,
 ) -> io::Result<Report> {
@@ -281,9 +300,8 @@ fn scan_with_policy(
                     let data = Arc::make_mut(&mut checkpoint.clips[index]);
                     data.audio.pauses = pauses(&log);
                     data.complete = !transcribes;
-                    if data.complete {
-                        checkpoint.publish(active);
-                    }
+                    // Pauses already show while the speech is still being written down.
+                    checkpoint.publish(active);
                     decoded.push(index);
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
@@ -298,15 +316,7 @@ fn scan_with_policy(
     if !finished && decoded.is_empty() && notice.is_none() {
         notice = Some(Notice::Muted);
     } else if transcribes && !decoded.is_empty() {
-        match transcribe(
-            dir.path(),
-            &decoded,
-            checkpoint,
-            &phrases,
-            gpu,
-            offline,
-            active,
-        ) {
+        match transcribe(dir.path(), &decoded, checkpoint, &phrases, gpu, active) {
             Ok(()) => spoken = true,
             Err(Some(message)) => notice = Some(message),
             Err(None) => return Err(io::ErrorKind::Interrupted.into()),
@@ -353,22 +363,20 @@ fn transcribe(
     checkpoint: &mut Checkpoint,
     phrases: &[String],
     gpu: bool,
-    offline: bool,
     active: &Weak<Progress>,
 ) -> Result<(), Option<Notice>> {
     status(active, 1, 0.0);
     let mut command = whisper_python(gpu);
-    if offline {
-        command
-            .env("HF_HUB_OFFLINE", "1")
-            .env("SCISSORS_WHISPER_LOCAL_ONLY", "1");
-        if let Some(path) = std::env::var_os("SCISSORS_WHISPER_MODEL")
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_dir())
-            && let Ok(path) = path.canonicalize()
-        {
-            command.env("SCISSORS_WHISPER_MODEL", path);
-        }
+    command
+        .env("HF_HUB_OFFLINE", "1")
+        .env("SCISSORS_WHISPER_LOCAL_ONLY", "1");
+    // The worker runs in a temporary folder, where a relative path leads nowhere.
+    if let Some(path) = std::env::var_os("SCISSORS_WHISPER_MODEL")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_dir())
+        && let Ok(path) = path.canonicalize()
+    {
+        command.env("SCISSORS_WHISPER_MODEL", path);
     }
     fs::write(dir.join("prompt.txt"), phrases.join("، ")).map_err(|_| Some(Notice::Vocabulary))?;
     command

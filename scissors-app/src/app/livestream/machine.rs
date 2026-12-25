@@ -60,17 +60,7 @@ impl Machine {
     }
 
     fn speech_model(&self) -> SpeechModel {
-        let (name, bytes) = if self.uses_graphics() {
-            ("turbo", 1_620_000_000)
-        } else {
-            ("small", 485_000_000)
-        };
-        let name = std::env::var("SCISSORS_WHISPER_MODEL").unwrap_or_else(|_| name.into());
-        SpeechModel {
-            repository: SpeechModel::repository(&name),
-            name,
-            bytes,
-        }
+        SpeechModel::for_device(self.uses_graphics())
     }
 
     /// The Ollama model that reads the transcript. The larger one needs about 8 GB, which can be
@@ -111,6 +101,21 @@ fn model_cache() -> Option<PathBuf> {
 }
 
 impl SpeechModel {
+    /// The model speech is written down with on the graphics card or the processor.
+    fn for_device(graphics: bool) -> Self {
+        let (name, bytes) = if graphics {
+            ("turbo", 1_620_000_000)
+        } else {
+            ("small", 485_000_000)
+        };
+        let name = std::env::var("SCISSORS_WHISPER_MODEL").unwrap_or_else(|_| name.into());
+        Self {
+            repository: Self::repository(&name),
+            name,
+            bytes,
+        }
+    }
+
     // Mirrors the aliases in the pinned faster-whisper package.
     fn repository(name: &str) -> String {
         let id = match name {
@@ -233,8 +238,35 @@ pub(super) fn check() -> Report {
     Report { machine, lacks }
 }
 
+/// Whether this computer has an NVIDIA graphics card. Runs a command, so keep it off the UI
+/// thread.
+pub(in crate::app) fn has_graphics() -> bool {
+    Machine::detect().graphics.is_some()
+}
+
+/// Whether the speech model a scan uses is on this computer.
+pub(in crate::app) fn has_speech_model(graphics: bool) -> bool {
+    SpeechModel::for_device(graphics).installed()
+}
+
+/// Downloads the speech model alone. Only ever called from the user's click on Download.
+pub(in crate::app) fn download_speech_model(
+    graphics: bool,
+    active: &Weak<Download>,
+) -> Result<(), String> {
+    download_speech(&SpeechModel::for_device(graphics), active, |fraction| {
+        report(active, fraction);
+    })
+}
+
+fn report(active: &Weak<Download>, fraction: f32) {
+    if let Some(progress) = active.upgrade() {
+        *progress.lock().unwrap() = fraction.clamp(0.0, 0.99);
+    }
+}
+
 /// The completed fraction of a download. Dropping it cancels.
-pub(super) type Download = Mutex<f32>;
+pub(in crate::app) type Download = Mutex<f32>;
 
 /// Downloads one model. Only ever called from the user's click on Download.
 pub(super) fn download(
@@ -242,11 +274,7 @@ pub(super) fn download(
     lacks: Lacks,
     active: &Weak<Download>,
 ) -> Result<(), String> {
-    let report = |fraction: f32| {
-        if let Some(progress) = active.upgrade() {
-            *progress.lock().unwrap() = fraction.clamp(0.0, 0.99);
-        }
-    };
+    let report = |fraction: f32| report(active, fraction);
     match lacks {
         Lacks::Service => Err("Start Ollama first".into()),
         Lacks::Language => ollama::pull(&machine.language_model(), active, report)

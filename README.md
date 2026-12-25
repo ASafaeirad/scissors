@@ -34,46 +34,57 @@ for details.
 
 ## Speech recognition setup
 
-Persian recognition runs locally. Make `uv` available on the app's `PATH` for the
-first scan to fetch Python 3.13, faster-whisper and the multilingual `small` model.
-On a compatible NVIDIA system, enable **NVIDIA GPU** before scanning to use the
-larger `turbo` model and CUDA 12 libraries. These are downloaded on first use.
-The GPU choice lasts for the current project session. If it fails, turn it off
-and scan again on the CPU.
+Persian recognition runs locally. Make `uv` available on the app's `PATH`, then choose
+**Download the model** when Scissors asks for it. That fetches Python 3.13, faster-whisper and the
+multilingual `small` model. On a compatible NVIDIA system, open **Details** and pick **NVIDIA GPU**
+to use the larger `turbo` model and CUDA 12 libraries instead. Nothing is downloaded until you press
+the button, and a scan never downloads anything. The GPU choice lasts for the current project
+session. If it fails, pick **Processor** and scan again.
 
 Alternatively, set `SCISSORS_WHISPER_PYTHON` to a Python interpreter with
 `faster-whisper==1.2.1` installed. Set `SCISSORS_WHISPER_MODEL` to a local
 CTranslate2 model directory or another multilingual model name to override the
 default. Audio stays on the computer. The scan uses temporary mono audio files
 (about 115 MB per hour) and deletes them and the temporary transcripts when the
-scan finishes or is cancelled. Gap detection works without a speech model.
+scan finishes or is cancelled. Finding pauses works without a speech model.
 
 ### Choose clips for speech cleanup
 
-Open **Clean up speech** and click clips in the bottom V1 strip or check them
-in **Clips to scan**. Both controls update the same selection. The list shows
-their timeline start times so you can pick individual uses of the same file.
-Scissors starts with all of V1 checked unless you selected multiple V1 clips in
-the editor. Choose **Use timeline selection** to scan a single highlighted clip,
-or **Clear all** to start with an empty list.
+Choose **AI Assistant**, then **Clean up speech**, and check the clips of V1 to scan. Each card shows
+its start time, so you can pick individual uses of the same file. Scissors starts with every clip
+that has sound unless you selected multiple V1 clips in the editor. Choose **Use timeline selection**
+to scan a single highlighted clip, or **Clear all** to start with none.
 
 Skipped clips are excluded from transcription and cuts. Gaps next to them stay
 intact. Applying cuts moves later clips on V1 earlier, including skipped clips.
 
+### Decide what to cut
+
+Nothing is cut until you mark it and apply the draft. The review takes one type at a time: pauses
+first, then short sounds that may be a filler word, and filler words last. Undecided marks of the
+other types stay hidden until their turn, and you can switch types whenever you like.
+
+**Cuts** lists what was found in groups. Decide about a whole group, or review it one by one with
+the keys K (keep), R (mark for removal), L (review later), P (preview the cut) and O (play the
+original). The up and down arrows step, and Ctrl+Z takes back the last decision.
+**Transcript** shows the same suggestions in the text, and **Review on the timeline** shows them on V1.
+There, **Remove all** cuts one type and goes on with the next.
+
+**Draft** plays V1 with the marked cuts gone and lets you hear every join. **Apply** writes the cuts
+to V1 as editable clips in one step that you can undo. Drag the clip edges to bring back part of a
+word. The original media stays intact.
+
 ### Resume a speech cleanup
 
-**Save project** and autosave include Clean up speech progress. Reopen the project
-and choose **Resume scan** or **Resume review** on the timeline. Completed clips
+**Save project** and autosave include Clean up speech progress. Reopen the project and choose
+**AI Assistant** to resume the scan or review where you stopped. Completed clips
 and three-minute transcription sections are saved. An unfinished section starts
 again, and Scissors prepares the audio again for unfinished clips.
 
-Use the back arrow to keep a review for later. The project file includes the
+Use **Back to editor** to keep a review for later. The project file includes the
 transcript, filler list, pause timings and decisions until you apply the cuts or
-discard the review and save. Changes to V1 can require a new scan.
-
-**Apply cuts** closes the selected gaps and creates editable clips on V1. Drag
-the clip edges to refine a cut or bring back part of a word. The original media
-stays intact, and you can undo the entire cleanup in one step.
+discard the review and save. If you edit a clip after the scan, its suggestions are hidden until you
+choose **Check it again**. The decisions about the other clips stay.
 
 ## Edit a livestream
 

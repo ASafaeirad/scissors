@@ -1,11 +1,17 @@
-//! Rules, staged decisions and the transcript for the full-screen review.
+//! Rules, staged decisions and the transcript for the review.
 //!
 //! Nothing here touches the timeline. Suggestions keep their source times; `Entry::range` is
 //! their project position on the current V1 layout. The scan's layout and audio stay as the
 //! anchor: when V1 changes, a session refits onto any layout cut from the scanned clips.
-use super::model::{Audio, AudioKind, Finding, MainClip, Suggestion, Word, suggestions};
+use super::{
+    Kept,
+    groups::{Group, Step},
+    model::{Audio, AudioKind, Finding, MainClip, Suggestion, Word, suggestions},
+};
+pub(super) use crate::app::livestream::model::State;
+use crate::app::{livestream::model::union, review_ui::is_rtl};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Pause lengths a user can require, in project seconds.
@@ -26,8 +32,6 @@ pub(in crate::app) struct Rules {
     pub threshold: usize,
     pub shorten: bool,
     pub fillers: bool,
-    /// Phrases from the user's list that should not count as filler.
-    pub off_words: BTreeSet<String>,
 }
 
 impl Default for Rules {
@@ -37,7 +41,6 @@ impl Default for Rules {
             threshold: 0,
             shorten: true,
             fillers: true,
-            off_words: BTreeSet::new(),
         }
     }
 }
@@ -45,10 +48,21 @@ impl Default for Rules {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Fate {
+    /// Waits for a decision, so it stays in.
+    Open,
     Remove,
     Keep,
+    /// Saved for later. It stays in until then.
+    Later,
     /// Not selected by the rules and never decided.
     Off,
+}
+
+impl Fate {
+    /// Whether the user decided it.
+    pub(super) const fn decided(self) -> bool {
+        matches!(self, Self::Remove | Self::Keep | Self::Later)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,10 +77,14 @@ pub(super) enum Kind {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Show {
+    /// Projects from before groups could also save a list of unsure or kept suggestions.
     #[default]
+    #[serde(alias = "unsure", alias = "kept")]
     All,
-    Unsure,
-    Kept,
+    /// The group the review was opened from.
+    Group,
+    Open,
+    Later,
 }
 
 #[derive(Clone, Debug)]
@@ -75,8 +93,6 @@ pub(super) struct Entry {
     /// Project seconds.
     pub range: (f64, f64),
     pub kind: Kind,
-    /// The phrase from the user's list, for filler words.
-    pub word: Option<String>,
     speed: f64,
     pub key: DecisionKey,
 }
@@ -111,11 +127,29 @@ impl Entry {
             Finding::Gap => "Empty gap".into(),
             Finding::Audio { kind, .. } => match kind {
                 AudioKind::Pause => "Pause".into(),
-                AudioKind::Filler(word) => format!("Filler word, {word}"),
+                AudioKind::Filler(word) => quoted(word),
                 AudioKind::Hesitation => "Short sound".into(),
-                AudioKind::Restart(first) => format!("Restart, {first}"),
+                AudioKind::Restart(_) => "False start".into(),
             },
         }
+    }
+
+    /// The group the suggestion is decided with.
+    pub(super) fn group(&self) -> Group {
+        match &self.item.finding {
+            Finding::Gap => Group::Pauses,
+            Finding::Audio { kind, .. } => match kind {
+                AudioKind::Pause => Group::Pauses,
+                AudioKind::Filler(word) => Group::Word(word.clone()),
+                AudioKind::Hesitation => Group::Sounds,
+                AudioKind::Restart(_) => Group::Starts,
+            },
+        }
+    }
+
+    /// The step of the review it is decided in.
+    pub(super) fn step(&self) -> Step {
+        self.group().step()
     }
 
     /// The text shown on the transcript mark before any words are attached to it.
@@ -142,16 +176,34 @@ pub(super) enum Token {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Paragraph {
+    /// Index of its clip in the session's track.
+    pub clip: usize,
     /// Project seconds of the first token.
     pub time: f64,
     pub rtl: bool,
     pub tokens: Vec<Token>,
 }
 
+/// A word where it is said now.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Spoken {
+    /// Index of its clip in the session's track.
+    pub clip: usize,
+    /// Project seconds.
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
 /// One scan's results with the user's staged decisions.
 pub(super) struct Session {
-    /// The current V1 layout, with the editor's clip ids.
+    /// The current V1 layout, with the editor's clip ids. Clips the scan never heard are left
+    /// out, and `changed` names them.
     pub track: Vec<MainClip>,
+    /// The layout the session was last fitted to, with every clip.
+    pub layout: Vec<MainClip>,
+    /// Clips that were edited or added since the scan.
+    pub changed: Vec<MainClip>,
     /// Each current clip's audio, from its first retained source time.
     pub audio: Arc<[Audio]>,
     /// The V1 layout the scan saw and its audio. Decision keys index these clips.
@@ -167,8 +219,11 @@ pub(super) struct Session {
     pub paragraphs: Vec<Paragraph>,
     /// The paragraph holding each entry's mark.
     pub entry_paragraph: Vec<Option<usize>>,
+    /// Every word that still plays, in timeline order.
+    pub words: Vec<Spoken>,
     decisions: HashMap<DecisionKey, Fate>,
-    pub history: Vec<(DecisionKey, Fate)>,
+    /// Unsure suggestions the user has listened to. The others can't be marked yet.
+    heard: HashSet<DecisionKey>,
     /// Source ranges the user dragged a suggestion's edges to. They replace the rules' cut.
     edges: HashMap<DecisionKey, (f64, f64)>,
 }
@@ -196,7 +251,7 @@ impl Span {
 /// A scanned clip and a millisecond-aligned source range survive vocabulary changes, project
 /// reloads and cuts. A missing range identifies the gap before the clip; an empty range the gap
 /// before a later piece of it.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub(super) struct DecisionKey {
     pub clip: usize,
     range: Option<(u64, u64)>,
@@ -214,6 +269,8 @@ impl Session {
             origins: (0..track.len()).collect(),
             scanned: track.clone().into(),
             scanned_audio: audio.clone(),
+            layout: track.clone(),
+            changed: Vec::new(),
             track,
             audio,
             transcribed,
@@ -221,8 +278,9 @@ impl Session {
             entries: Vec::new(),
             paragraphs: Vec::new(),
             entry_paragraph: Vec::new(),
+            words: Vec::new(),
             decisions: HashMap::new(),
-            history: Vec::new(),
+            heard: HashSet::new(),
             edges: HashMap::new(),
         };
         session.rematch(vocabulary);
@@ -247,12 +305,115 @@ impl Session {
             &self.entries,
             super::scan::transcript_rtl(self.transcribed),
         );
+        self.words = spoken(&self.track, &self.audio);
     }
 
-    /// Fits the scan onto a new V1 layout, if every clip in it was cut from a scanned clip:
-    /// the same source, stream and speed, keeping only scanned source times. Returns whether
-    /// it fit; otherwise the session stays on its previous layout.
-    pub(super) fn rebase(&mut self, track: Vec<MainClip>) -> bool {
+    /// What the user kept, to keep again after a new scan.
+    pub(super) fn kept(&self) -> Vec<Kept> {
+        self.entries
+            .iter()
+            .filter(|entry| self.decision(entry.key) == Some(Fate::Keep))
+            .filter_map(|entry| {
+                let clip = self.track.iter().find(|clip| clip.id == entry.item.clip)?;
+                Some(Kept {
+                    clip: clip.id.clone(),
+                    path: clip.path.clone(),
+                    range: match entry.item.finding {
+                        Finding::Gap => None,
+                        Finding::Audio { start, end, .. } => Some((start, end)),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Keeps suggestions that mostly cover what the user kept before. A clip that is gone from
+    /// V1 passes its decisions on to clips of the same recording.
+    pub(super) fn keep_again(&mut self, kept: &[Kept]) {
+        let mut keep = Vec::new();
+        for entry in &self.entries {
+            let Some(clip) = self.track.iter().find(|clip| clip.id == entry.item.clip) else {
+                continue;
+            };
+            let matches = kept.iter().any(|old| {
+                let same = old.clip == clip.id
+                    || old.path == clip.path && self.track.iter().all(|it| it.id != old.clip);
+                same && match (&entry.item.finding, old.range) {
+                    (Finding::Gap, None) => true,
+                    (Finding::Audio { start, end, .. }, Some((from, to))) => {
+                        let both = end.min(to) - start.max(from);
+                        both >= 0.5 * (end - start).max(to - from)
+                    }
+                    _ => false,
+                }
+            });
+            if matches {
+                keep.push(entry.key);
+            }
+        }
+        for key in keep {
+            self.decide(key, Some(Fate::Keep));
+        }
+    }
+
+    /// Hands every decision, dragged edge and heard sound on to a new scan of the layout this
+    /// session is fitted to.
+    pub(super) fn carry_into(&self, next: &mut Self) {
+        for (index, clip) in self.track.iter().enumerate() {
+            let Some(to) = next.scanned.iter().position(|it| it.id == clip.id) else {
+                continue;
+            };
+            let origin = self.origins[index];
+            let first = !self.origins[..index].contains(&origin);
+            let starts = clip.ranges.first().map_or(0.0, |range| range.0);
+            let starts = crate::numeric::rounded_f64_to_u64(starts * 1000.0);
+            let moved = |key: &DecisionKey| {
+                let gap = |range| DecisionKey { clip: to, range };
+                match key.range {
+                    _ if key.clip != origin => None,
+                    None => first.then_some(gap(None)),
+                    Some((start, end)) if start == end => {
+                        (!first && start == starts).then_some(gap(None))
+                    }
+                    range => Some(gap(range)),
+                }
+            };
+            next.decisions.extend(
+                self.decisions
+                    .iter()
+                    .filter_map(|(key, fate)| Some((moved(key)?, *fate))),
+            );
+            next.heard.extend(self.heard.iter().filter_map(moved));
+            for (key, range) in &self.edges {
+                if let Some(key) = moved(key) {
+                    next.restore_edges(key, *range);
+                }
+            }
+        }
+    }
+
+    /// The suggestion for the same thing in the same clip.
+    pub(super) fn entry_like(&self, other: &Entry) -> Option<DecisionKey> {
+        self.entries
+            .iter()
+            .find(|entry| entry.item == other.item)
+            .map(|entry| entry.key)
+    }
+
+    /// Undecided suggestions the scan is certain about.
+    pub(super) fn clear(&self, rules: &Rules) -> Vec<usize> {
+        (0..self.entries.len())
+            .filter(|&index| {
+                self.entries[index].kind != Kind::Unsure && self.fate(index, rules) == Fate::Open
+            })
+            .collect()
+    }
+
+    /// Fits the scan onto a new V1 layout. A clip fits if it was cut from a scanned clip: the
+    /// same source, stream and speed, keeping only scanned source times. Suggestions of the
+    /// others wait until they are checked again. Returns whether anything fit; otherwise the
+    /// session stays on its previous layout.
+    pub(super) fn rebase(&mut self, layout: Vec<MainClip>) -> bool {
         let within = |inner: &[(f64, f64)], outer: &[(f64, f64)]| {
             inner.iter().all(|&(from, to)| {
                 outer
@@ -262,15 +423,16 @@ impl Session {
         };
         // A split gives the right piece a new id. Keep adjoining, forward-moving pieces
         // together before assigning an unused copy of the same recording.
-        let mut origins: Vec<usize> = Vec::with_capacity(track.len());
-        for (position, clip) in track.iter().enumerate() {
+        let mut found: Vec<Option<usize>> = Vec::with_capacity(layout.len());
+        for (position, clip) in layout.iter().enumerate() {
             let continuation = position.checked_sub(1).and_then(|previous| {
-                let left = &track[previous];
+                let left = &layout[previous];
                 (left.offset.saturating_add(left.length) == clip.offset
                     && left.ranges.last()?.1 <= clip.ranges.first()?.0)
-                    .then_some(origins[previous])
+                    .then_some(found[previous])
+                    .flatten()
             });
-            let Some(origin) = (0..self.scanned.len())
+            let origin = (0..self.scanned.len())
                 .filter(|&index| {
                     let scanned = &self.scanned[index];
                     scanned.path == clip.path
@@ -284,15 +446,32 @@ impl Session {
                         scanned.id != clip.id,
                         scanned.ranges != clip.ranges,
                         continuation != Some(index),
-                        origins.contains(&index),
+                        found.contains(&Some(index)),
                         scanned.offset.abs_diff(clip.offset),
                     )
-                })
-            else {
-                return false;
-            };
-            origins.push(origin);
+                });
+            found.push(origin);
         }
+        if found.iter().all(Option::is_none) {
+            return false;
+        }
+        let mut track: Vec<MainClip> = Vec::with_capacity(layout.len());
+        let mut origins = Vec::with_capacity(layout.len());
+        let mut changed = Vec::new();
+        let mut skipped = false;
+        for (clip, origin) in layout.iter().zip(found) {
+            if let Some(origin) = origin {
+                let mut clip = clip.clone();
+                clip.skip_gap |= skipped;
+                track.push(clip);
+                origins.push(origin);
+            } else {
+                changed.push(clip.clone());
+            }
+            skipped = origin.is_none();
+        }
+        self.layout = layout;
+        self.changed = changed;
         self.audio = track
             .iter()
             .zip(&origins)
@@ -330,14 +509,7 @@ impl Session {
         let entry = &self.entries[index];
         match entry.kind {
             Kind::Pause => rules.pauses && entry.silence() >= THRESHOLDS[rules.threshold] - 1e-6,
-            Kind::Filler => {
-                rules.fillers
-                    && entry
-                        .word
-                        .as_ref()
-                        .is_none_or(|word| !rules.off_words.contains(word))
-            }
-            Kind::Unsure => rules.fillers,
+            Kind::Filler | Kind::Unsure => rules.fillers,
         }
     }
 
@@ -346,47 +518,76 @@ impl Session {
             return *fate;
         }
         if self.ruled(index, rules) {
-            Fate::Remove
+            Fate::Open
         } else {
             Fate::Off
         }
     }
 
-    pub(super) fn decide(&mut self, index: usize, fate: Fate) {
-        self.record(self.entries[index].key, fate);
+    /// The decision about a suggestion, if there is one.
+    pub(super) fn decision(&self, key: DecisionKey) -> Option<Fate> {
+        self.decisions.get(&key).copied()
     }
 
-    pub(super) fn record(&mut self, key: DecisionKey, fate: Fate) {
-        self.decisions.insert(key, fate);
-        self.history.push((key, fate));
-    }
-
-    pub(super) const fn can_undo(&self) -> bool {
-        !self.history.is_empty()
-    }
-
-    /// Reverts the last decision and returns the entry it was about.
-    pub(super) fn undo(&mut self) -> Option<usize> {
-        let (key, _) = self.history.pop()?;
-        if let Some(&(_, previous)) = self.history.iter().rev().find(|(k, _)| *k == key) {
-            self.decisions.insert(key, previous);
-        } else {
-            self.decisions.remove(&key);
+    /// Decides about a suggestion, or opens it again. Returns the decision it had.
+    pub(super) fn decide(&mut self, key: DecisionKey, fate: Option<Fate>) -> Option<Fate> {
+        match fate.filter(|fate| fate.decided()) {
+            Some(fate) => self.decisions.insert(key, fate),
+            None => self.decisions.remove(&key),
         }
-        self.entries.iter().position(|entry| entry.key == key)
     }
 
-    /// Entries the current view steps through, in timeline order.
-    pub(super) fn shown(&self, show: Show, rules: &Rules) -> Vec<usize> {
+    /// Every decision, for saving.
+    pub(super) fn decisions(&self) -> Vec<(DecisionKey, Fate)> {
+        let mut decisions: Vec<_> = self
+            .decisions
+            .iter()
+            .map(|(key, fate)| (*key, *fate))
+            .collect();
+        decisions.sort_by_key(|(key, _)| *key);
+        decisions
+    }
+
+    pub(super) fn hear(&mut self, key: DecisionKey) {
+        self.heard.insert(key);
+    }
+
+    /// Unsure suggestions the user has listened to, for saving.
+    pub(super) fn heard(&self) -> Vec<DecisionKey> {
+        let mut heard: Vec<_> = self.heard.iter().copied().collect();
+        heard.sort_unstable();
+        heard
+    }
+
+    /// Whether a suggestion must be listened to before it can be marked for removal.
+    pub(super) fn held(&self, index: usize) -> bool {
+        let entry = &self.entries[index];
+        entry.kind == Kind::Unsure
+            && !self.heard.contains(&entry.key)
+            && !self.decisions.contains_key(&entry.key)
+    }
+
+    /// How a suggestion is drawn, unless the rules leave it out.
+    pub(super) fn state(&self, index: usize, rules: &Rules) -> Option<State> {
+        Some(match self.fate(index, rules) {
+            Fate::Open if self.held(index) => State::Held,
+            Fate::Open => State::Open,
+            Fate::Remove => State::Remove,
+            Fate::Keep => State::Keep,
+            Fate::Later => State::Later,
+            Fate::Off => return None,
+        })
+    }
+
+    /// The suggestions of every step, or of one group, in timeline order.
+    pub(super) fn shown(&self, show: Show, group: Option<&Group>, rules: &Rules) -> Vec<usize> {
         (0..self.entries.len())
-            .filter(|&index| {
-                let fate = self.fate(index, rules);
-                fate != Fate::Off
-                    && match show {
-                        Show::All => true,
-                        Show::Unsure => self.entries[index].kind == Kind::Unsure,
-                        Show::Kept => fate == Fate::Keep,
-                    }
+            .filter(|&index| match (self.fate(index, rules), show) {
+                (Fate::Off, _) => false,
+                (_, Show::All) => true,
+                (_, Show::Group) => group.is_none_or(|group| self.entries[index].group() == *group),
+                (fate, Show::Open) => fate == Fate::Open,
+                (fate, Show::Later) => fate == Fate::Later,
             })
             .collect()
     }
@@ -432,14 +633,7 @@ impl Session {
         }
     }
 
-    /// Source ranges to cut, in timeline order, with pauses narrowed to the rules' silence.
-    pub(super) fn cuts(&self, rules: &Rules) -> Vec<Suggestion> {
-        (0..self.entries.len())
-            .filter(|&index| self.fate(index, rules) == Fate::Remove)
-            .map(|index| self.cut(index, rules))
-            .collect()
-    }
-
+    /// The source range to cut, with a pause narrowed to the rules' silence.
     pub(super) fn cut(&self, index: usize, rules: &Rules) -> Suggestion {
         let entry = &self.entries[index];
         let mut item = entry.item.clone();
@@ -593,15 +787,30 @@ impl Session {
         }
     }
 
-    /// Project seconds the staged removals save.
+    /// The stretches of the project the marked cuts take out.
+    pub(super) fn removed(&self, rules: &Rules) -> Vec<(f64, f64)> {
+        self.ranges(rules, |fate| fate == Fate::Remove)
+    }
+
+    /// Project seconds the marked cuts save.
     pub(super) fn saved(&self, rules: &Rules) -> f64 {
-        (0..self.entries.len())
-            .filter(|&index| self.fate(index, rules) == Fate::Remove)
-            .map(|index| {
-                let (start, end) = self.cut_range(index, rules);
-                end - start
-            })
-            .sum()
+        length(&self.removed(rules))
+    }
+
+    /// Project seconds saved if everything that isn't kept went.
+    pub(super) fn could_save(&self, rules: &Rules) -> f64 {
+        length(&self.ranges(rules, |fate| {
+            matches!(fate, Fate::Open | Fate::Remove | Fate::Later)
+        }))
+    }
+
+    fn ranges(&self, rules: &Rules, wanted: impl Fn(Fate) -> bool) -> Vec<(f64, f64)> {
+        union(
+            (0..self.entries.len())
+                .filter(|&index| wanted(self.fate(index, rules)))
+                .map(|index| self.cut_range(index, rules))
+                .collect(),
+        )
     }
 
     pub(super) fn count(&self, rules: &Rules, fate: Fate) -> usize {
@@ -609,22 +818,57 @@ impl Session {
             .filter(|&index| self.fate(index, rules) == fate)
             .count()
     }
+}
 
-    pub(super) fn word_count(&self, word: &str) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| entry.word.as_deref() == Some(word))
-            .count()
+pub(super) fn length(ranges: &[(f64, f64)]) -> f64 {
+    ranges.iter().map(|(start, end)| end - start).sum()
+}
+
+pub(super) fn capitalized(word: &str) -> String {
+    let mut letters = word.chars();
+    letters
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(letters)
+        .collect()
+}
+
+/// A word of the user's list as a name, its own direction kept inside the quotes.
+pub(super) fn quoted(word: &str) -> String {
+    format!("“\u{2068}{}\u{2069}”", capitalized(word))
+}
+
+/// What is decided about a suggestion, after its name.
+pub(super) const fn status(state: State) -> &'static str {
+    match state {
+        State::Open => "to decide",
+        State::Remove => "marked",
+        State::Keep => "kept",
+        State::Later => "saved for later",
+        State::Held => "listen first",
     }
+}
 
-    /// Unsure entries the rules or the user selected.
-    pub(super) fn unsure_count(&self, rules: &Rules) -> usize {
-        (0..self.entries.len())
-            .filter(|&index| {
-                self.entries[index].kind == Kind::Unsure && self.fate(index, rules) != Fate::Off
+fn spoken(track: &[MainClip], audio: &[Audio]) -> Vec<Spoken> {
+    track
+        .iter()
+        .zip(audio)
+        .enumerate()
+        .flat_map(|(index, (clip, audio))| {
+            let base = clip.ranges.first().map_or(0.0, |range| range.0);
+            audio.words.iter().filter_map(move |word| {
+                let text = word.text.trim();
+                let (start, end) = project_range(clip, base + word.start, base + word.end)?;
+                (!text.is_empty()).then(|| Spoken {
+                    clip: index,
+                    start,
+                    end,
+                    text: text.to_owned(),
+                })
             })
-            .count()
-    }
+        })
+        .collect()
 }
 
 fn entry(item: Suggestion, track: &[MainClip], origins: &[usize]) -> Option<Entry> {
@@ -647,23 +891,22 @@ fn entry(item: Suggestion, track: &[MainClip], origins: &[usize]) -> Option<Entr
             )),
         },
     };
-    let (kind, word) = match &item.finding {
+    let kind = match &item.finding {
         Finding::Gap
         | Finding::Audio {
             kind: AudioKind::Pause,
             ..
-        } => (Kind::Pause, None),
+        } => Kind::Pause,
         Finding::Audio {
-            kind: AudioKind::Filler(word),
+            kind: AudioKind::Filler(_),
             ..
-        } => (Kind::Filler, Some(word.clone())),
-        Finding::Audio { .. } => (Kind::Unsure, None),
+        } => Kind::Filler,
+        Finding::Audio { .. } => Kind::Unsure,
     };
     Some(Entry {
         item,
         range,
         kind,
-        word,
         speed,
         key,
     })
@@ -691,6 +934,18 @@ fn ends_sentence(text: &str) -> bool {
     text.ends_with(['.', '?', '!', '؟', '…'])
 }
 
+/// Whether a paragraph has right-to-left text, or no words to tell from.
+fn reads_right_to_left(tokens: &[Token]) -> bool {
+    let mut words = tokens.iter().filter_map(|token| match token {
+        Token::Word { text, .. } => Some(text.as_str()),
+        Token::Mark { .. } => None,
+    });
+    let Some(first) = words.next() else {
+        return true;
+    };
+    is_rtl(first) || words.any(is_rtl)
+}
+
 /// Groups each clip's visible words into paragraphs and places every entry's mark among them.
 /// Words in removed material, or straddling a cut, are left out.
 #[expect(
@@ -705,6 +960,7 @@ fn paragraphs(
 ) -> (Vec<Paragraph>, Vec<Option<usize>>) {
     struct Builder {
         rtl: bool,
+        clip: usize,
         paragraphs: Vec<Paragraph>,
         placed: Vec<Option<usize>>,
         tokens: Vec<Token>,
@@ -725,8 +981,9 @@ fn paragraphs(
             if let Some(time) = self.time.take() {
                 let tokens = std::mem::take(&mut self.tokens);
                 self.paragraphs.push(Paragraph {
+                    clip: self.clip,
                     time,
-                    rtl: self.rtl,
+                    rtl: self.rtl && reads_right_to_left(&tokens),
                     tokens,
                 });
             }
@@ -735,13 +992,15 @@ fn paragraphs(
     }
     let mut out = Builder {
         rtl,
+        clip: 0,
         paragraphs: Vec::new(),
         placed: vec![None; entries.len()],
         tokens: Vec::new(),
         time: None,
         words: 0,
     };
-    for (clip, audio) in track.iter().zip(audio) {
+    for (position, (clip, audio)) in track.iter().zip(audio).enumerate() {
+        out.clip = position;
         let base = clip.ranges.first().map_or(0.0, |range| range.0);
         let mut marks: Vec<usize> = (0..entries.len())
             .filter(|&index| entries[index].item.clip == clip.id)
@@ -804,13 +1063,14 @@ fn paragraphs(
                 && let Token::Mark { entry, text: label } = &mut out.tokens[at]
                 && entries[*entry].range.0 <= middle
                 && middle <= entries[*entry].range.1
-                && !matches!(
+                // The words around an isolated sound can stretch over it.
+                && (!matches!(
                     entries[*entry].item.finding,
                     Finding::Audio {
                         kind: AudioKind::Hesitation,
                         ..
                     }
-                )
+                ) || (entries[*entry].range.0 - start).max(end - entries[*entry].range.1) < 0.05)
             {
                 if count == 0 {
                     label.clone_from(&text);

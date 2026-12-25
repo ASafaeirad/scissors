@@ -21,7 +21,7 @@ impl Render for ScissorsRoot {
                 .detach();
             // A decision often removes the control that made it. The next key must still arrive.
             cx.on_focus_lost(window, |root, window, cx| {
-                if root.project.livestream.open {
+                if root.project.livestream.open || root.project.cleanup.open {
                     root.ensure_focus(
                         ScissorsFocusKey::Control(APP_ROOT_FOCUS_ID.to_string()),
                         false,

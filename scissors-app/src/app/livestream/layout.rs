@@ -8,7 +8,7 @@ use std::{
 
 /// The clips a scan covers, in the order they played on the main track.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Layout {
+pub(in crate::app) struct Layout {
     pub clips: Vec<MainClip>,
     /// Recording time where each clip starts.
     starts: Vec<f64>,
@@ -48,7 +48,7 @@ fn elapsed_at(clip: &MainClip, source: f64) -> Option<f64> {
 }
 
 impl Layout {
-    pub(super) fn new(clips: Vec<MainClip>) -> Self {
+    pub(in crate::app) fn new(clips: Vec<MainClip>) -> Self {
         let mut duration = 0.0;
         let starts = clips
             .iter()
@@ -66,8 +66,23 @@ impl Layout {
         }
     }
 
+    /// Clips where they lie on the timeline, with the empty space between them, so times are
+    /// project seconds.
+    pub(in crate::app) fn placed(clips: Vec<MainClip>) -> Self {
+        let starts: Vec<_> = clips.iter().map(|clip| seconds(clip.offset)).collect();
+        Self {
+            duration: clips
+                .iter()
+                .map(|clip| seconds(clip.offset.saturating_add(clip.length)))
+                .fold(0.0, f64::max),
+            clips,
+            starts,
+            descendants: HashMap::new(),
+        }
+    }
+
     /// The clip and source second heard at a recording time.
-    pub(super) fn source(&self, time: f64) -> Option<(usize, f64)> {
+    pub(in crate::app) fn source(&self, time: f64) -> Option<(usize, f64)> {
         let time = time.clamp(0.0, self.duration);
         let index = self
             .starts
@@ -79,12 +94,12 @@ impl Layout {
         ))
     }
 
-    pub(super) fn time(&self, index: usize, source: f64) -> Option<f64> {
+    pub(in crate::app) fn time(&self, index: usize, source: f64) -> Option<f64> {
         Some(self.starts[index] + elapsed_at(&self.clips[index], source)?)
     }
 
     /// The source ranges heard between two recording times, with the clip each belongs to.
-    pub(super) fn sources(&self, start: f64, end: f64) -> Vec<(usize, f64, f64)> {
+    pub(in crate::app) fn sources(&self, start: f64, end: f64) -> Vec<(usize, f64, f64)> {
         let mut out = Vec::new();
         for (index, clip) in self.clips.iter().enumerate() {
             let mut time = self.starts[index];

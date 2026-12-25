@@ -256,7 +256,7 @@ pub(super) fn spoken(
     out
 }
 
-pub(super) fn union(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+pub(in crate::app) fn union(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
     ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut out: Vec<(f64, f64)> = Vec::new();
     for (start, end) in ranges {
@@ -269,7 +269,7 @@ pub(super) fn union(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 }
 
 /// How much of `start..end` the ranges cover.
-pub(super) fn covered(ranges: &[(f64, f64)], start: f64, end: f64) -> f64 {
+pub(in crate::app) fn covered(ranges: &[(f64, f64)], start: f64, end: f64) -> f64 {
     ranges
         .iter()
         .map(|&(from, to)| (end.min(to) - start.max(from)).max(0.0))
@@ -287,7 +287,7 @@ pub(super) struct Join {
 
 /// How far a section is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Progress {
+pub(in crate::app) enum Progress {
     None,
     Begun,
     Done,
@@ -324,7 +324,7 @@ impl SectionView {
 
 /// Which decision a mark shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum State {
+pub(in crate::app) enum State {
     Open,
     Remove,
     Keep,
@@ -806,7 +806,7 @@ pub(super) fn same_word(a: &str, b: &str) -> bool {
 }
 
 /// What stays of `start..end`.
-pub(super) fn kept(removed: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
+pub(in crate::app) fn kept(removed: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
     let mut from = start;
     for &(a, b) in removed {

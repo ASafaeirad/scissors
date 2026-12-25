@@ -3,10 +3,10 @@
 //! it stays off the timeline until Apply writes the draft as one undoable edit.
 mod analysis;
 mod fixture;
-mod layout;
-mod machine;
+pub(super) mod layout;
+pub(super) mod machine;
 mod menu;
-mod model;
+pub(super) mod model;
 mod ollama;
 mod saved;
 mod scan;
@@ -23,7 +23,7 @@ use model::{Answer, Cut, Decision, Edit, Id, Section, SectionView};
 use scan::Job;
 use std::collections::HashSet;
 
-pub(super) use menu::{Assistant, assistant_button};
+pub(super) use menu::{Assistant, Choice, Saved, assistant_button};
 pub(super) use saved::SavedLivestream;
 
 /// `4:18` or `2:28:40`.
@@ -53,7 +53,7 @@ fn many(count: usize, one: &str, more: &str) -> String {
 }
 
 /// Whole percentage points completed. An empty sum can report negative zero.
-fn progress_percent(fraction: f32) -> u32 {
+pub(super) fn progress_percent(fraction: f32) -> u32 {
     crate::numeric::f64_to_u32(f64::from(fraction.clamp(0.0, 1.0) * 100.0))
 }
 
