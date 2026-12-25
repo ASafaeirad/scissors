@@ -76,10 +76,26 @@ the final GPUI rendering.
 | `app-settings-ui-open` | App settings at 200% UI scale | Scaled geometry and typography, scrollable sheet body, and titlebar coexistence. |
 | `export-dialog` | Export dialog for a ready video with a custom size and the advanced section open | Preset list, format and frame rate menus, size segments with width, height and **Keep shape**, quality slider, disclosures, summary, file name, folder, and footer actions. |
 | `export-progress` | Export at 30% with the FFmpeg output shown | Percentage, time left, progress bar, log lines and scrollbar, copy, cancel and close actions, and progress in the header button. |
-| `cleanup-setup` | Three uses of a 12:34 video on V1 with the middle clip skipped | Clip rows and selected length, matching clips in the bottom strip, pause and filler word rules, where the scan runs, and **Start scan** in both themes. Needs `/tmp/scissors_project_fixture/lesson.mp4` for pictures. |
-| `cleanup-scanning` | One 12:34 clip 42% through transcription | Big percentage, time left, the three steps, **Stop scan**, the rules beside it, and the dimmed unscanned part of the strip. |
-| `cleanup-review` | A synthetic Persian talk with fillers, a restart («از دِو، از دِولاپر»), English terms, Persian digits, 161 pauses and one kept filler | Right-to-left transcript lines with pause pills, struck-out fillers, unsure marks, the dashed kept mark and the outlined current mark; rule panel counts, unsure card, time saved, the current suggestion card, and the cut strip in both themes. |
-| `cleanup-timeline` | The `cleanup-review` talk back in the editor, zoomed to the first 40 s, with a pause whose edges were dragged | The **Suggestions** toggle, the review bar, pause, filler and unsure patterns on V1, the dashed kept band, and the outlined current band with its edge grips in both themes. |
+| `cleanup-menu` | The editor with a film on V1 | The **AI Assistant** menu with nothing saved. Click the button to open it. |
+| `cleanup-return` | The editor with a review in progress | The **AI Assistant** menu with **Resume review** and its buttons on top. Click the button to open it. |
+| `cleanup-setup` | Choosing clips and what to find | Clip cards, the clip without sound, pause and filler word rules, the ready line with **Details**, and **Start scan**. |
+| `cleanup-missing` | The setup without the speech model | The notice with its ways out, and the disabled **Start scan** with its reason. |
+| `cleanup-scanning` | A scan 56% through | Percentage, time left, the four steps, what was found so far, and the dimmed unscanned part of V1. |
+| `cleanup-stopped` | The same scan after Scissors closed | The notice with **Resume scan**. |
+| `cleanup-scanned` | A finished scan | The summary with **Choose what to cut** and **Mark the 8 clear ones**. |
+| `cleanup-groups` | Six groups in three steps, the pauses marked | The order of the steps, each group with an example, what it saves and its state, the selected group with its decisions, and the marks on V1. |
+| `cleanup-transcript` | The filler words in the text | The switch between types, marks to decide, marked and kept, marked pauses, no undecided marks of other types, the outlined current mark, and its decisions. |
+| `cleanup-review` | The first of two suggestions of a group | The queue, the player, the three decisions with their keys, the words around the cut, and the timeline with its grips. |
+| `cleanup-unsure` | A short sound nobody listened to yet | The notice, and the disabled **Mark for removal**. |
+| `cleanup-decided` | The summary after the pauses | The new length, the decisions and **Next: Short sounds**. |
+| `cleanup-resumed` | A review opened again | The welcome line. |
+| `cleanup-nothing` | One clip without suggestions | The empty groups screen with the pause length and the word field. |
+| `cleanup-changed` | One clip edited after the scan | The notice with **Check it again**, and the other clips' suggestions. |
+| `cleanup-draft` | A draft with eight joins | Its length, the text on both sides of a join, the list of joins, and the draft's timeline. |
+| `cleanup-confirm` | The question before the cuts go to V1 | Lengths, counts and **Apply 8 cuts**. |
+| `cleanup-locked` | The same draft with V1 locked | The notice with **Unlock V1**, and the disabled **Apply 8 cuts**. |
+| `cleanup-persian` | The transcript of a synthetic Persian talk | Right-to-left lines with English terms, Persian digits, a restart («از دِو، از دِولاپر») and pause marks. |
+| `cleanup-timeline` | The same talk back in the editor, zoomed to the first 40 s, with a filler word whose edges were dragged | The **Suggestions** toggle, the review bar with its switch between types, the patterns on V1, and the outlined current band with its edge grips. |
 | `livestream-menu` | The editor with two recordings on V1 | The **AI Assistant** menu with nothing saved. Click the button to open it. |
 | `livestream-return` | The editor with a review in progress | The **AI Assistant** menu with **Resume review** on top. Click the button to open it. |
 | `livestream-setup` | Choosing recordings, a goal and words to listen for | Recording cards, the goal, the ready line with **Details**, and the words of this project and of other recordings. |
@@ -111,6 +127,11 @@ the final GPUI rendering.
 | `workspace-empty` | Empty workspace | Welcome/import screen, empty project timeline, primary and secondary import actions, and first-run visual balance. |
 | `workspace-audio` | Workspace with a selected audio source | Library card for audio media, audio metadata display, preview controls hidden for audio-only sources, and audio conversion defaults. |
 | `workspace-image` | Workspace with a selected image source | Library card for image media, image metadata display, image preview state, and image conversion defaults. |
+
+The `cleanup-*` fixtures use a short English film, except for the two Persian ones. For pictures and
+sound they need these videos in `/tmp/scissors_project_fixture`: `Ridge at dawn.mp4` (12 s or
+longer), `Boat.mp4` (9 s), `Lighthouse.mp4` (14 s), `Open water.mp4` (15 s), `Night sky.mp4` (5 s) and
+`Docker lesson 3.mp4` (12:34).
 
 The `livestream-*` fixtures use a synthetic three-hour Persian stream. For pictures and sound they
 need `/tmp/scissors_project_fixture/Live coding, part 1.mkv` (1:32:10) and `Live coding, part 2.mkv`

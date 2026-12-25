@@ -2699,6 +2699,7 @@ mod tests {
             assert!(root.project.cleanup.open);
             assert!(root.project.cleanup_gpu);
         });
+        click(cx, "cleanup-details");
         click(cx, "cleanup-device-segment-0");
         root.read_with(cx, |root, _| assert!(!root.project.cleanup_gpu));
         click(cx, "cleanup-words-input");
@@ -2718,22 +2719,19 @@ mod tests {
             assert!(root.commit_filler_draft());
             assert!(root.persian_fillers.ends_with("، راستش، به قول معروف"));
         });
-        // A chip turns one word off without losing it; its remove button deletes it.
-        click(cx, "cleanup-word-0");
-        root.read_with(cx, |root, _| {
-            assert!(root.project.cleanup.rules.off_words.contains("مثلا"));
-            assert!(root.persian_fillers.starts_with("مثلا، "));
-        });
+        // The cross on a word takes it off the list.
         click(cx, "cleanup-word-0-remove");
         root.read_with(cx, |root, _| {
             assert!(!root.persian_fillers.contains("مثلا"));
-            assert!(root.project.cleanup.rules.off_words.is_empty());
         });
         // Without filler words the scan only measures silence and gaps.
         click(cx, "cleanup-fillers");
         click(cx, "cleanup-start");
         let history = root.read_with(cx, |root, _| root.project.history.revision);
-        click(cx, "cleanup-listen");
+        // Both gaps are pauses. The review opens on the first one left to decide.
+        click(cx, "cleanup-choose");
+        click(cx, "cleanup-review-group");
+        click(cx, "cleanup-play-original");
         root.read_with(cx, |root, _| assert!(root.preview_ui.playback.is_playing()));
         root.update(cx, |root, cx| {
             root.preview_ui.playback.sync_media(MediaSnapshot {
@@ -2747,9 +2745,10 @@ mod tests {
         click(cx, "cleanup-keep");
         root.read_with(cx, |root, _| {
             assert!(!root.preview_ui.playback.is_playing());
-            assert!((root.preview_ui.playback.current_time() - 11.0).abs() < 0.001);
+            assert!((root.preview_ui.playback.current_time() - 10.0).abs() < 0.001);
             assert_eq!(root.project.history.revision, history);
         });
+        click(cx, "cleanup-remove");
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("speech.scissors");
         root.read_with(cx, |root, _| root.project_snapshot().write(&path).unwrap());
@@ -2780,9 +2779,10 @@ mod tests {
         click(cx, "cleanup-show");
         root.read_with(cx, |root, _| {
             assert!(root.project.cleanup.open);
-            assert!((root.preview_ui.playback.current_time() - 11.0).abs() < 0.001);
         });
+        click(cx, "cleanup-tabs-segment-2");
         click(cx, "cleanup-apply");
+        click(cx, "cleanup-apply-now");
         root.update(cx, |root, _| {
             assert!(!root.project.cleanup.open);
             assert_eq!(root.project.clips[0].offset_millis, 1_000);

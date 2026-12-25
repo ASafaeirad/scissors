@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **New Look:** Redesigns the whole app with neutral surfaces, larger controls, one accent, and the Inter typeface, in dark and light. The library, preview, and clip settings sit above a full-width timeline, and settings open in a side sheet. The default accent is now black or white; installs that still used the old default blue move to it.
 - **Export Dialog:** Presets, settings, and a live summary share one dialog, followed by progress, result, and failure screens. Choosing a folder there applies to that export only.
-- **Speech Cleanup:** Setup, scanning, and review share one screen with the clips of V1 along the bottom. The transcript marks pauses, filler words, and unsure words by pattern. A stopped scan resumes where it left off, and applied cuts can be undone from a message.
+- **Speech Cleanup:** Nothing is cut until you mark it. A scan groups what it finds into pauses, each filler word, and short sounds, so you can decide about a whole group at once, go through it one by one, or work in the transcript. The review takes one type at a time: pauses first, then short sounds, and filler words last. The draft plays V1 with the marked cuts gone, join by join, before you apply them. Suggestions can be saved for later, short sounds ask for a listen first, and what you keep stays kept in the next scan. An edited clip can be checked again by itself. The speech model is only downloaded when you ask for it, and **AI Assistant** continues a scan or review where you stopped.
 - **Faster Release Builds:** Release builds use thin LTO, which cuts a clean Linux x86_64 build from about 4m15s to under 2 minutes; the binary grows about 20%. `cargo xtask build --profile release-small` keeps the previous fat-LTO size optimization. GPUI and Scissors no longer compile unused `image` codecs, including the AV1 encoder.
 - Renamed the project to Scissors, including the app, executable, Rust crates, and environment variables. New projects use `.scissors`; existing `.frame` projects and Frame settings remain readable.
 
@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Filler Words in Any Case:** Speech cleanup finds a filler word in Latin letters whether or not it is capitalized in the transcript.
 - **HEVC Apple Compatibility:** Tags HEVC video as `hvc1` in MP4 and MOV outputs, including stream copies of HEVC sources, so macOS Quick Look, QuickTime, and AVFoundation can open them. Resolves [#211](https://github.com/66HEX/frame/issues/211).
 - **Preset Audio Selection:** Applying a preset that moves a file from a format without audio (GIF or image) back to one with audio selects the source's first audio track again instead of exporting silence. Audio that was turned off for an audio-capable format stays off. Together with the default audio selection from 0.33.1, resolves [#166](https://github.com/66HEX/frame/issues/166).
 

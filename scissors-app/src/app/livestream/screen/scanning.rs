@@ -1,6 +1,6 @@
 //! A scan in progress, a stopped one, and what it found.
 use super::*;
-use crate::app::cleanup::screen::time_left;
+use review_ui::time_left;
 
 pub(super) fn screen(root: &ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
     let scheme = ui.scheme;

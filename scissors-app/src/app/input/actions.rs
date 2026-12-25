@@ -836,7 +836,7 @@ impl ScissorsRoot {
             return;
         }
         if kind == ScissorsTextInputKind::PersianFillers {
-            self.commit_filler_draft();
+            self.add_filler_word(cx);
             self.pause_text_input_cursor(cx);
             return;
         }

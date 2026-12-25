@@ -5,14 +5,16 @@
 //! away as its own undoable edit. The selected band has grips that drag its edges to refine
 //! the cut first.
 use super::{
+    groups::Step,
     project_timeline::{
         MediaDragPreview, ProjectTimelineState, TRIM_HANDLE_WIDTH, TrimPointer, trim_handle,
     },
-    review::{DecisionKey, Kind},
+    review::{DecisionKey, Kind, State},
     *,
 };
 use crate::material::{ColorScheme, Symbol, shape, typography};
 use m3::{Button, ButtonVariant, M3Text};
+use playback::Play;
 
 /// A review on V1, as the editor's timeline draws it.
 pub(in crate::app) struct Suggestions {
@@ -20,9 +22,12 @@ pub(in crate::app) struct Suggestions {
     pub(super) visible: bool,
     pub(super) bands: Vec<Band>,
     pub(super) current: Option<Current>,
-    /// Suggestions the review steps through.
+    /// The type that is being reviewed, and every type there is.
+    pub(super) step: Step,
+    pub(super) steps: Vec<Step>,
+    /// Suggestions of this type.
     pub(super) shown: usize,
-    /// Suggestions not kept, which Remove all cuts.
+    /// Suggestions of this type that Remove all cuts: the ones that aren't kept, saved for later or unheard.
     pub(super) cuts: usize,
 }
 
@@ -31,8 +36,7 @@ pub(super) struct Band {
     pub index: usize,
     /// Project seconds the cut covers.
     pub range: (f64, f64),
-    pub kind: Kind,
-    pub fate: Fate,
+    pub state: State,
     pub title: String,
 }
 
@@ -43,7 +47,8 @@ pub(super) struct Current {
     /// One-based place among the shown suggestions.
     pub position: Option<usize>,
     pub range: (f64, f64),
-    pub fate: Fate,
+    /// None when the rules leave it out.
+    pub state: Option<State>,
     pub refined: bool,
     /// Project seconds the edges can move within. Gaps between clips have no edges.
     pub limits: Option<(f64, f64)>,
@@ -66,17 +71,20 @@ impl Current {
         }
         match self.kind {
             Kind::Filler => parts.push("filler word".to_owned()),
-            Kind::Unsure => parts.push("short sound, unsure".to_owned()),
+            Kind::Unsure => parts.push("not certain".to_owned()),
             Kind::Pause => {}
         }
         parts.push(labels::format_length(self.range.1 - self.range.0));
         if self.refined {
             parts.push("edges adjusted".to_owned());
-        } else if self.shortened && self.fate == Fate::Remove {
+        } else if self.shortened {
             parts.push("0.2 s stays".to_owned());
         }
-        if self.fate == Fate::Off {
-            parts.push("not selected by your settings".to_owned());
+        match self.state {
+            None => parts.push("not selected by your settings".to_owned()),
+            Some(State::Held) => parts.push("listen first".to_owned()),
+            Some(State::Later) => parts.push("saved for later".to_owned()),
+            Some(_) => {}
         }
         parts.join(", ")
     }
@@ -94,19 +102,23 @@ impl ScissorsRoot {
     pub(super) fn timeline_suggestions(&self, review: &Review) -> Suggestions {
         let rules = &self.project.cleanup.rules;
         let session = &review.session;
-        let shown = session.shown(review.show, rules);
+        let step = review.step();
+        let shown = session.in_step(step, Show::All, rules);
+        let steps = Step::ALL
+            .into_iter()
+            .filter(|&step| !session.in_step(step, Show::All, rules).is_empty())
+            .collect();
         let bands = (0..session.entries.len())
-            .filter(|&index| session.fate(index, rules) != Fate::Off)
-            .map(|index| {
+            .filter(|&index| review.marks(index, rules))
+            .filter_map(|index| {
                 let entry = &session.entries[index];
-                Band {
+                Some(Band {
                     key: entry.key,
                     index,
                     range: session.cut_range(index, rules),
-                    kind: entry.kind,
-                    fate: session.fate(index, rules),
+                    state: session.state(index, rules)?,
                     title: entry.title(),
-                }
+                })
             })
             .collect();
         let current = review
@@ -123,10 +135,14 @@ impl ScissorsRoot {
                         .position(|&other| other == index)
                         .map(|at| at + 1),
                     range: session.cut_range(index, rules),
-                    fate: session.fate(index, rules),
+                    state: session.state(index, rules),
                     refined: session.refined(index),
                     limits: session.edge_limits(index, rules),
-                    playing: review.preview.map(|preview| preview.cut),
+                    playing: review.playing.as_ref().and_then(|it| match it.play {
+                        Play::Cut => Some(true),
+                        Play::Original => Some(false),
+                        _ => None,
+                    }),
                     shortened: entry.kind == Kind::Pause
                         && rules.shorten
                         && session.refinable(index),
@@ -137,7 +153,9 @@ impl ScissorsRoot {
             bands,
             current,
             shown: shown.len(),
-            cuts: session.count(rules, Fate::Remove),
+            cuts: review.swept(rules).len(),
+            step,
+            steps,
         }
     }
 
@@ -184,16 +202,7 @@ impl ScissorsRoot {
         let (start, end) = review.session.cut_range(index, &rules);
         let edge = if drag.leading { start } else { end };
         self.stop_cleanup_preview(cx);
-        self.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: edge,
-            duration: self.project_duration(),
-            paused: true,
-        });
-        self.apply_preview_media_command(
-            PlaybackMediaCommand::pause_and_seek(edge),
-            true,
-            Some(cx),
-        );
+        self.seek_cleanup(edge, cx);
         true
     }
 
@@ -214,6 +223,7 @@ impl ScissorsRoot {
         let cut = review.session.cut(index, &rules);
         let key = review.session.entries[index].key;
         let at = review.session.cut_range(index, &rules).0;
+        let step = review.step();
         if self
             .timeline_editor()
             .remove_suggestions(std::slice::from_ref(&cut))
@@ -225,16 +235,18 @@ impl ScissorsRoot {
         }
         if let Some(review) = self.review_mut() {
             // Undoing the cut brings the suggestion back, still marked for removal.
-            review.session.record(key, Fate::Remove);
+            review.session.decide(key, Some(Fate::Remove));
         }
         self.sync_cleanup_layout();
         let next = self.review().and_then(|review| {
-            let shown = review.session.shown(review.show, &rules);
-            shown
-                .iter()
-                .copied()
-                .find(|&other| review.session.entries[other].range.0 >= at - 1e-6)
-                .or_else(|| shown.last().copied())
+            // The rest of this type comes before the next one.
+            let session = &review.session;
+            session
+                .in_step(step, Show::Open, &rules)
+                .into_iter()
+                .find(|&other| session.entries[other].range.0 >= at - 1e-6)
+                .or_else(|| review.first_open(step, &rules))
+                .or_else(|| session.first(Show::All, &rules))
         });
         if let Some(next) = next {
             self.select_entry(next, cx);
@@ -243,17 +255,6 @@ impl ScissorsRoot {
                 review.current = None;
             }
             self.seek_cleanup(at, cx);
-        }
-    }
-
-    pub(super) fn reset_cleanup_edges(&mut self, cx: &Context<Self>) {
-        let Some(review) = self.review_mut() else {
-            return;
-        };
-        if let Some(index) = review.current
-            && review.session.reset_edges(index)
-        {
-            self.show_entry(None, cx);
         }
     }
 }
@@ -296,8 +297,8 @@ pub(in crate::app) fn toolbar(
         View::Closed | View::Scanning(_) => return None,
         View::Ready(suggestions) if !suggestions.visible => return None,
         View::Ready(suggestions) => return Some(review_bar(state, suggestions, window, cx)),
-        View::Loading => ("Loading V1 clips…", "Resume scan"),
-        View::Paused => ("The scan is paused.", "Resume scan"),
+        View::Loading => ("Loading V1 clips…", "Show scan"),
+        View::Paused => ("The scan is paused. Finished parts are saved.", "Show scan"),
         View::Changed => (CHANGED, "Scan again"),
     };
     Some(
@@ -345,96 +346,6 @@ fn bar(scheme: &ColorScheme) -> gpui::Div {
         .text_color(color(scheme.on_surface))
 }
 
-/// The pattern a kind of suggestion is drawn with. Kinds differ by pattern, never by color.
-/// The element fills its positioned parent.
-fn pattern(kind: Kind, ink: gpui::Rgba, ground: gpui::Rgba) -> gpui::AnyElement {
-    let fill = div()
-        .absolute()
-        .inset_0()
-        .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL));
-    match kind {
-        Kind::Pause => fill
-            .bg(ground)
-            .child(
-                div()
-                    .size_full()
-                    .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-                    .bg(gpui::pattern_slash(ink, 2.0, 5.0)),
-            )
-            .into_any_element(),
-        Kind::Filler => fill.bg(ink).into_any_element(),
-        Kind::Unsure => fill
-            .bg(ground)
-            .child(
-                gpui::canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| dots(bounds, ink, window),
-                )
-                .size_full(),
-            )
-            .into_any_element(),
-    }
-}
-
-/// Paints a grid of small dots over the visible part of `bounds`.
-pub(in crate::app) fn dots(bounds: Bounds<Pixels>, ink: gpui::Rgba, window: &mut Window) {
-    let scale = window.rem_size().as_f32() / crate::appearance::BASE_REM_PX;
-    let (step, dot) = (6.0 * scale, 2.4 * scale);
-    let visible = bounds.intersect(&window.content_mask().bounds);
-    let count = |start: Pixels, end: Pixels| {
-        crate::numeric::f64_to_u32(f64::from(((end - start).as_f32() / step).floor().max(0.0)))
-    };
-    let first_column = crate::numeric::f64_to_u32(f64::from(
-        ((visible.left() - bounds.left()).as_f32() / step)
-            .floor()
-            .max(0.0),
-    ));
-    for column in first_column..count(bounds.left(), visible.right()) {
-        for row in 0..count(bounds.top(), visible.bottom()) {
-            let offset = |index: u32| {
-                px((crate::numeric::u32_to_f32(index) + 0.5).mul_add(step, -dot / 2.0))
-            };
-            window.paint_quad(
-                gpui::fill(
-                    Bounds::new(
-                        point(bounds.left() + offset(column), bounds.top() + offset(row)),
-                        gpui::size(px(dot), px(dot)),
-                    ),
-                    ink,
-                )
-                .corner_radii(px(dot / 2.0)),
-            );
-        }
-    }
-}
-
-/// A small sample of a suggestion's pattern, beside its text.
-pub(super) fn mark(kind: Kind, kept: bool, scheme: &ColorScheme) -> gpui::Div {
-    let ink = color(scheme.on_surface);
-    div()
-        .flex_none()
-        .w(theme::ui_rem(12.0))
-        .h(theme::ui_rem(24.0))
-        .relative()
-        .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-        .overflow_hidden()
-        .map(|mark| {
-            if kept {
-                mark.border_2().border_dashed().border_color(ink)
-            } else {
-                mark.child(pattern(kind, ink, color(scheme.transparent)))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
-                            .border_1()
-                            .border_color(ink),
-                    )
-            }
-        })
-}
-
 #[expect(
     clippy::too_many_lines,
     reason = "The bar lays out the suggestion, stepping, listening, deciding and applying."
@@ -449,7 +360,7 @@ fn review_bar(
     let enabled = state.enabled;
     let current = suggestions.current.as_ref();
     let playing = current.and_then(|current| current.playing);
-    let kept = current.is_some_and(|current| current.fate == Fate::Keep);
+    let kept = current.is_some_and(|current| current.state == Some(State::Keep));
     let cuts = suggestions.cuts;
     let step = |id: &'static str,
                 text: &'static str,
@@ -485,10 +396,26 @@ fn review_bar(
             .build(scheme, window, cx)
             .debug_selector(move || id.into())
             .on_click(cx.listener(move |root, _, _, cx| {
-                root.toggle_listen(cut, cx);
+                root.play_entry(cut, cx);
                 cx.notify();
             }))
     };
+    let kinds = (suggestions.steps.len() > 1).then(|| {
+        let steps = suggestions.steps.clone();
+        let width = 84.0 * crate::numeric::usize_to_f32(steps.len());
+        let names = steps.iter().map(|step| step.short_name());
+        m3::SegmentedButton::new("timeline-cleanup-step", "Type of suggestion", names)
+            .selected(steps.iter().position(|&step| step == suggestions.step))
+            .enabled(enabled)
+            .fit_labels()
+            .on_select(cx.listener(move |root, index: &usize, _, cx| {
+                root.go_to_step(steps[*index], cx);
+                cx.notify();
+            }))
+            .build(scheme, window, cx)
+            .flex_none()
+            .w(theme::ui_rem(width))
+    });
     let previous = step("timeline-cleanup-prev", "Previous", false, window, cx);
     let next = step("timeline-cleanup-next", "Next", true, window, cx);
     let hear = listen("timeline-cleanup-listen", "Listen", false, window, cx);
@@ -509,7 +436,11 @@ fn review_bar(
                     .child("Pick a marked spot on V1, or step through them."),
             ),
             Some(current) => about
-                .child(mark(current.kind, kept, scheme))
+                .children(
+                    current
+                        .state
+                        .map(|state| review_ui::mark(state, false, scheme)),
+                )
                 .child(
                     div()
                         .flex_none()
@@ -543,6 +474,7 @@ fn review_bar(
     });
     bar(scheme)
         .debug_selector(|| "timeline-cleanup-bar".into())
+        .children(kinds)
         .child(previous)
         .child(next)
         .child(about)
@@ -585,7 +517,7 @@ fn review_bar(
             .build(scheme, window, cx)
             .debug_selector(|| "timeline-cleanup-apply".into())
             .on_click(cx.listener(|root, _, _, cx| {
-                root.apply_cleanup(cx);
+                root.remove_all_suggestions(cx);
                 cx.notify();
             })),
         )
@@ -630,7 +562,7 @@ pub(in crate::app) fn bands(
         .collect();
     if let Some(current) = &suggestions.current
         && current.limits.is_some()
-        && current.fate != Fate::Off
+        && current.state.is_some()
         && state.enabled
         && !state.tracks[track].locked
     {
@@ -639,36 +571,6 @@ pub(in crate::app) fn bands(
         }
     }
     elements
-}
-
-/// How a suggestion looks over footage. The caller places and sizes it.
-pub(super) fn band_shape(kind: Kind, kept: bool, current: bool, scheme: &ColorScheme) -> gpui::Div {
-    let over = scheme.on_media_scrim;
-    let corner = theme::ui_rem(shape::CORNER_EXTRA_SMALL);
-    let layer = || div().absolute().inset_0().rounded(corner);
-    let shape = layer().overflow_hidden();
-    let shape = if kept {
-        shape
-            .border_2()
-            .border_dashed()
-            .border_color(color(over.with_alpha(0.9)))
-    } else {
-        let ink = match kind {
-            Kind::Filler => 0.62,
-            Kind::Pause => 0.75,
-            Kind::Unsure => 0.95,
-        };
-        shape
-            .child(pattern(
-                kind,
-                color(over.with_alpha(ink)),
-                color(scheme.media_scrim.with_alpha(0.6)),
-            ))
-            .child(layer().border_1().border_color(color(over.with_alpha(0.8))))
-    };
-    div().child(shape).when(current, |band| {
-        band.child(layer().border_3().border_color(color(scheme.on_surface)))
-    })
 }
 
 fn band(
@@ -681,7 +583,17 @@ fn band(
     let view = state.view;
     let index = band.index;
     let (start, end) = band.range;
-    band_shape(band.kind, band.fate == Fate::Keep, current, scheme)
+    review_ui::band(band.state, scheme)
+        .when(current, |band| {
+            band.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(theme::ui_rem(shape::CORNER_EXTRA_SMALL))
+                    .border_3()
+                    .border_color(color(scheme.on_surface)),
+            )
+        })
         .id(format!("cleanup-band-{index}"))
         .debug_selector(move || format!("cleanup-band-{index}"))
         .absolute()
@@ -694,14 +606,10 @@ fn band(
         .min_w(theme::ui_rem(6.0))
         .role(gpui::Role::Button)
         .aria_label(format!(
-            "{}, {}{}",
+            "{}, {}, {}",
             band.title,
             review::clock(start, true),
-            if band.fate == Fate::Keep {
-                ", kept"
-            } else {
-                ""
-            }
+            review::status(band.state)
         ))
         .aria_selected(current)
         .cursor_pointer()

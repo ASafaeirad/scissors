@@ -444,7 +444,7 @@ impl Run<'_> {
                     report(status.overall(), status.checkpoint.as_deref());
                 }
             });
-            let result = speech::scan_local(checkpoint, gpu, &inner);
+            let result = speech::scan(checkpoint, gpu, &inner);
             drop(done);
             result
         });

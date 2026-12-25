@@ -138,11 +138,12 @@ pub(in crate::app) struct Word {
     pub probability: Option<f32>,
 }
 
-/// Treat Arabic keyboard forms, diacritics and spacing variants as equivalent.
+/// Treat Arabic keyboard forms, diacritics, capitals and spacing variants as equivalent.
 /// Retain word boundaries at both ends of a match.
 pub(in crate::app) fn normalize(text: &str) -> String {
     let value: String = text
         .chars()
+        .flat_map(char::to_lowercase)
         .filter_map(|c| match c {
             'ي' | 'ى' => Some('ی'),
             'ك' => Some('ک'),
@@ -152,7 +153,7 @@ pub(in crate::app) fn normalize(text: &str) -> String {
             _ => None,
         })
         .collect();
-    if value.eq_ignore_ascii_case("ok") || value.eq_ignore_ascii_case("okay") {
+    if value == "ok" || value == "okay" {
         return "اوکی".into();
     }
     if value.trim_end_matches('ه') == "ع" && value.ends_with('ه') {

@@ -35,6 +35,7 @@ mod project_playhead;
 mod project_timeline;
 mod project_tracks;
 mod render;
+mod review_ui;
 mod runtime;
 mod settings_actions;
 mod settings_panel;

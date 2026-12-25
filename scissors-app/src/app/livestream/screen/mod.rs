@@ -1,6 +1,5 @@
 //! The full-screen livestream views: setup, scan, words, sections, review and draft.
 mod draft;
-mod parts;
 mod review;
 mod scanning;
 mod sections;
@@ -12,11 +11,12 @@ use super::{
     *,
 };
 use crate::material::{ColorScheme, Symbol, shape, typography};
-use m3::{Button, ButtonVariant, M3Text, SegmentedButton};
-use parts::{
-    Area, CONTROL_GAP, GAP, Look, PANE_PADDING, Piece, Speech, Ui, along, band, column, corner_tag,
-    facts, fraction, frame, grow, heading, mark, measured, pane, playhead, progress_box, rem,
-    scroll, solid_mark, step, sub, tick, ticks, title_tag,
+use m3::{Button, ButtonVariant, M3Text};
+use review_ui::{
+    Area, CONTROL_GAP, EdgeDrag, GAP, Look, PANE_PADDING, Piece, Speech, TopBar, Ui, along,
+    arrow_step, band, column, columns, corner_tag, current_band, decision, facts, fraction, frame,
+    grip, grow, heading, mark, measured, nudger, pane, placed, playhead, progress_box, rem, scroll,
+    scrubbed, solid_mark, stage, step, sub, tick, ticks, title, title_tag, toast, top_bar,
 };
 
 /// Lanes that turn a pointer into a time, measured on the last paint.
@@ -27,15 +27,8 @@ pub(super) struct Lanes {
     draft: Area,
 }
 
-/// Moves the playhead along a lane.
-struct ScrubDrag(&'static str);
 /// Moves the line in front of a section.
 struct BoundaryDrag(usize);
-/// Moves an edge of the current cut.
-struct EdgeDrag {
-    start: bool,
-}
-
 /// Everything a screen reads, worked out once per frame.
 pub(super) struct Shown {
     edit: Edit,
@@ -227,10 +220,6 @@ impl ScissorsRoot {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "The bar holds the way back, the screens, the draft length and the main action."
-)]
 fn header(root: &ScissorsRoot, shown: Option<&Shown>, ui: &mut Ui) -> gpui::Div {
     let scheme = ui.scheme;
     let livestream = &root.project.livestream;
@@ -242,20 +231,6 @@ fn header(root: &ScissorsRoot, shown: Option<&Shown>, ui: &mut Ui) -> gpui::Div 
         ButtonVariant::Tonal,
         |root, _, cx| root.close_livestream(cx),
     );
-    let title = div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(rem(8.0))
-        .mx(rem(10.0))
-        .m3_type(typography::PROJECT_TITLE)
-        .child(m3::m3_icon(
-            Symbol::Sparkle,
-            false,
-            20.0,
-            color(scheme.on_surface),
-        ))
-        .child("Edit livestream");
     let tabs = reviewing.map(|shown| {
         let left = shown.edit.words_left();
         let words = if left > 0 {
@@ -300,67 +275,32 @@ fn header(root: &ScissorsRoot, shown: Option<&Shown>, ui: &mut Ui) -> gpui::Div 
         .as_ref()
         .filter(|said| said.since.elapsed() < TOAST)
         .map(|said| {
-            let toast = m3::Toast::new("livestream-said", said.text.clone());
-            let toast = if said.undo.is_some() {
-                toast.action("Undo", ui.listen(|root, _, cx| root.undo_livestream(cx)))
-            } else {
-                toast
-            };
-            // The toast goes away by itself, even when nothing else changes.
-            if !said.scheduled.replace(true) {
-                let left = TOAST.saturating_sub(said.since.elapsed()) + Duration::from_millis(50);
-                ui.cx
-                    .spawn(async move |this, cx| {
-                        cx.background_executor().timer(left).await;
-                        this.update(cx, |_, cx| cx.notify()).ok();
-                    })
-                    .detach();
-            }
-            toast
-                .build(&scheme)
-                .min_h(rem(40.0))
-                .h(rem(40.0))
-                .max_w(rem(430.0))
-                .mr(rem(GAP))
-                .whitespace_nowrap()
+            let undo: Option<fn(&mut ScissorsRoot, &Context<ScissorsRoot>)> =
+                said.undo.is_some().then_some(ScissorsRoot::undo_livestream);
+            let left = TOAST.saturating_sub(said.since.elapsed());
+            toast(
+                "livestream-said",
+                said.text.clone(),
+                (left, &said.scheduled),
+                undo,
+                ui,
+            )
         });
     let meter = reviewing.map(|shown| meter(livestream, shown, &scheme));
     let action = action(root, shown, ui);
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .h(rem(40.0))
-        .gap(rem(CONTROL_GAP))
-        .when(cfg!(target_os = "macos"), |header| {
-            // The window's own close, minimize, and zoom buttons sit here.
-            header.pl(rem(
-                crate::TITLEBAR_MACOS_NATIVE_TRAFFIC_LIGHT_PLACEHOLDER_WIDTH,
-            ))
-        })
-        .child(back)
-        .child(title)
-        .children(tabs)
-        .child(
-            chrome::titlebar_drag_surface(ui.cx)
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .px(rem(10.0))
-                .m3_type(typography::BODY_SMALL)
-                .text_color(color(if failed {
-                    scheme.error
-                } else {
-                    scheme.on_surface_variant
-                }))
-                .children(note.map(|note| div().truncate().child(note))),
-        )
-        .children(toast)
-        .children(meter)
-        .children(action)
+    top_bar(
+        TopBar {
+            back,
+            title: "Edit livestream",
+            tabs,
+            note,
+            failed,
+            toast,
+            meter,
+            action,
+        },
+        ui,
+    )
 }
 
 /// The main action of the screen, last in the header.
@@ -547,99 +487,12 @@ fn meter(
         )
 }
 
-/// Two or three panes side by side, taking the height that is left.
-fn columns() -> gpui::Div {
-    div().flex().flex_1().min_w_0().min_h_0().gap(rem(GAP))
-}
-
 /// A row of pictures over the whole recording, or over the draft.
 fn piece_tag(index: usize, scheme: &ColorScheme) -> gpui::Div {
     m3::media_tag(format!("{:02}", index + 1), scheme)
         .absolute()
         .left(rem(4.0))
         .top(rem(4.0))
-}
-
-/// The name of the selected thing, over its details.
-fn title(text: String) -> gpui::Div {
-    div()
-        .min_w_0()
-        .m3_type(typography::TRANSCRIPT)
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child(text)
-}
-
-/// How far an arrow key moves something, a little or, with Shift, a lot.
-fn arrow_step(event: &gpui::KeyDownEvent, (small, large): (f64, f64)) -> Option<f64> {
-    let step = if event.keystroke.modifiers.shift {
-        large
-    } else {
-        small
-    };
-    match event.keystroke.key.as_str() {
-        "left" => Some(-step),
-        "right" => Some(step),
-        _ => None,
-    }
-}
-
-/// Makes a lane move the playhead: by a click, a drag or the arrow keys. `at` and `step` are
-/// fractions of the lane.
-fn scrubbed(
-    lane: gpui::Stateful<gpui::Div>,
-    label: &'static str,
-    value: String,
-    area: &Area,
-    (at, step): (f64, f64),
-    ui: &Ui,
-    seek: impl Fn(&mut ScissorsRoot, f64, &mut Context<ScissorsRoot>) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let seek = std::rc::Rc::new(seek);
-    let (press, drag) = (seek.clone(), seek.clone());
-    let (pressed, dragged) = (area.clone(), area.clone());
-    let lane = lane
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            ui.cx.listener(move |root, event: &MouseDownEvent, _, cx| {
-                if let Some(at) = along(&pressed, event.position) {
-                    root.stop_livestream_playback(cx);
-                    press(root, at, cx);
-                    cx.notify();
-                }
-            }),
-        )
-        .on_drag(ScrubDrag(label), |_, _, _, cx| {
-            cx.new(|_| project_timeline::MediaDragPreview)
-        })
-        .on_drag_move(
-            ui.cx
-                .listener(move |root, event: &DragMoveEvent<ScrubDrag>, _, cx| {
-                    if event.drag(cx).0 == label
-                        && let Some(at) = along(&dragged, event.event.position)
-                    {
-                        drag(root, at, cx);
-                        cx.notify();
-                    }
-                }),
-        )
-        .on_key_down(
-            ui.cx
-                .listener(move |root, event: &gpui::KeyDownEvent, _, cx| {
-                    if let Some(step) = arrow_step(event, (step, step * 10.0)) {
-                        cx.stop_propagation();
-                        root.stop_livestream_playback(cx);
-                        seek(root, (at + step).clamp(0.0, 1.0), cx);
-                        cx.notify();
-                    }
-                }),
-        );
-    // No focus ring: a click focuses the lane, and the playhead already shows where the keys act.
-    lane.role(gpui::Role::Slider)
-        .aria_label(label)
-        .aria_value(value)
-        .focusable()
-        .tab_stop(true)
 }
 
 /// A suggestion on a lane that shows `window` of the recording. Clicking it opens it.
@@ -669,26 +522,30 @@ fn cut_band(
     )
 }
 
-/// Places a range on a lane that shows `window`, cut off at its ends.
-fn placed(element: gpui::Div, (start, end): (f64, f64), window: (f64, f64)) -> gpui::Div {
-    let span = (window.1 - window.0).max(0.001);
-    let at = |time: f64| ((time - window.0) / span).clamp(0.0, 1.0);
-    element
-        .absolute()
-        .left(fraction(at(start)))
-        .w(fraction(at(end) - at(start)))
-        .min_w(rem(5.0))
-}
-
-/// The preview as large as the room allows, in 16:9.
-fn stage(frame: gpui::Div) -> gpui::Div {
-    div().relative().flex_1().min_h_0().child(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(frame.max_h_full()),
-    )
+/// Plays the section at the playhead, as the draft has it once cuts are marked.
+fn play_section(
+    id: &'static str,
+    root: &ScissorsRoot,
+    shown: &Shown,
+    ui: &mut Ui,
+) -> gpui::Stateful<gpui::Div> {
+    let view = shown.section();
+    let edited = root.project.livestream.previews_edited_section(view);
+    let (play, label) = if edited {
+        (Play::EditedSection, "Play edited section")
+    } else {
+        (Play::Section, "Play section")
+    };
+    let variant = ButtonVariant::Tonal;
+    if edited && view.draft <= 0.0 && !shown.is_playing(play) {
+        return ui.press(
+            Button::new(id, label, variant).icon(Symbol::PlayArrow),
+            id,
+            false,
+            |_, _, _| {},
+        );
+    }
+    ui.play(id, label, shown.is_playing(play), variant, |root, _, cx| {
+        root.play_livestream_section(cx);
+    })
 }

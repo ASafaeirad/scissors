@@ -375,9 +375,7 @@ fn side(root: &mut ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
             },
         )
         .flex_1();
-    let play = ui
-        .play_section("livestream-play-section", root, shown)
-        .flex_1();
+    let play = play_section("livestream-play-section", root, shown, ui).flex_1();
     let name = if root.project.livestream.naming.is_some() {
         rename(root, ui)
     } else {
@@ -500,7 +498,7 @@ fn strip(root: &ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
     let scheme = ui.scheme;
     let whole = shown.edit.duration.max(1.0);
     let area = root.project.livestream.lanes.sections.clone();
-    let marks = ticks(0.0, whole, 7.0)
+    let marks = ticks(0.0, whole, 7.0, 1.0)
         .into_iter()
         .map(|time| tick(time / whole, clock(time), &scheme));
     let ruler = scrubbed(
