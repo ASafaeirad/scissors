@@ -101,35 +101,29 @@ impl ScissorsRoot {
             return;
         }
         let token = Arc::new(Download::new(0.0));
-        let active = Arc::downgrade(&token);
         cleanup.said = None;
-        cleanup.models = Models::Downloading(token);
         let graphics = self.project.cleanup_gpu;
-        tick(active.clone(), cx);
-        cx.spawn(async move |this, cx| {
-            let worker = active.clone();
-            let result = cx
-                .background_spawn(async move {
-                    machine::download_speech_model(graphics, &worker)?;
-                    Ok::<_, String>(machine::has_speech_model(graphics))
-                })
-                .await;
-            this.update(cx, |root, cx| {
+        review_job::start(
+            cx,
+            &token,
+            |root| match &root.project.cleanup.models {
+                Models::Downloading(progress) => Some(progress),
+                _ => None,
+            },
+            move |worker| {
+                machine::download_speech_model(graphics, &worker)?;
+                Ok::<_, String>(machine::has_speech_model(graphics))
+            },
+            |_| {},
+            |root, result, _| {
                 let cleanup = &mut root.project.cleanup;
-                let current = matches!(&cleanup.models, Models::Downloading(token)
-                    if active.ptr_eq(&Arc::downgrade(token)));
-                if !current {
-                    return;
-                }
                 cleanup.models = Models::Known(matches!(result, Ok(true)));
                 if let Err(message) = result {
                     cleanup.say(message, None);
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
+        cleanup.models = Models::Downloading(token);
     }
 
     pub(super) fn cancel_cleanup_download(&mut self) {
@@ -243,28 +237,24 @@ impl ScissorsRoot {
         status.from = checkpoint.overall();
         status.checkpoint = Some(checkpoint.clone());
         let token = Arc::new(scan::Progress::new(status));
-        let active = Arc::downgrade(&token);
         let cleanup = &mut self.project.cleanup;
-        cleanup.stage = Stage::Scanning(token);
         cleanup.notice = None;
         cleanup.words_changed = false;
         let gpu = self.project.cleanup_gpu;
-        tick(active.clone(), cx);
-        cx.spawn(async move |this, cx| {
-            let worker = active.clone();
-            let (checkpoint, result) = cx
-                .background_spawn(async move {
-                    let mut checkpoint = Arc::unwrap_or_clone(checkpoint);
-                    let report = scan::scan(&mut checkpoint, gpu, &worker);
-                    (checkpoint, report)
-                })
-                .await;
-            this.update(cx, |root, cx| {
-                let current = matches!(&root.project.cleanup.stage, Stage::Scanning(token)
-                    if active.ptr_eq(&Arc::downgrade(token)));
-                if !current {
-                    return;
-                }
+        review_job::start(
+            cx,
+            &token,
+            |root| match &root.project.cleanup.stage {
+                Stage::Scanning(progress) => Some(progress),
+                _ => None,
+            },
+            move |worker| {
+                let mut checkpoint = Arc::unwrap_or_clone(checkpoint);
+                let report = scan::scan(&mut checkpoint, gpu, &worker);
+                (checkpoint, report)
+            },
+            |_| {},
+            |root, (checkpoint, result), cx| {
                 if let Ok(report) = result {
                     root.finish_cleanup_scan(&checkpoint, report, cx);
                 } else {
@@ -272,11 +262,9 @@ impl ScissorsRoot {
                     root.project.cleanup.notice =
                         Some("Could not create temporary files for this scan.");
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
+        cleanup.stage = Stage::Scanning(token);
     }
 
     fn finish_cleanup_scan(
@@ -358,47 +346,34 @@ impl ScissorsRoot {
         let token = Arc::new(scan::Progress::new(scan::Status::new(
             checkpoint.transcribes,
         )));
-        let active = Arc::downgrade(&token);
+        review_job::start(
+            cx,
+            &token,
+            |root| root.review()?.checking.as_ref(),
+            move |worker| {
+                let report = scan::scan(&mut checkpoint, gpu, &worker);
+                (checkpoint, report)
+            },
+            |_| {},
+            |root, (checkpoint, result), cx| root.finish_recheck(&checkpoint, result, cx),
+        );
         review.checking = Some(token);
-        cx.spawn(async move |this, cx| {
-            let worker = active.clone();
-            let (checkpoint, result) = cx
-                .background_spawn(async move {
-                    let mut checkpoint = checkpoint;
-                    let report = scan::scan(&mut checkpoint, gpu, &worker);
-                    (checkpoint, report)
-                })
-                .await;
-            this.update(cx, |root, cx| {
-                root.finish_recheck(&active, &checkpoint, result, cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn finish_recheck(
         &mut self,
-        active: &std::sync::Weak<scan::Progress>,
         checkpoint: &scan::Checkpoint,
         result: std::io::Result<scan::Report>,
         cx: &Context<Self>,
     ) {
+        let stale = self.cleanup_stale();
         let vocabulary = self.persian_fillers.clone();
         let Some(review) = self.review_mut() else {
             return;
         };
-        let current = review
-            .checking
-            .as_ref()
-            .is_some_and(|token| active.ptr_eq(&Arc::downgrade(token)));
-        if !current {
-            return;
-        }
         review.checking = None;
         // Edited once more while it ran. The new edit has to be checked instead.
-        if review.session.layout[..] != checkpoint.track[..] {
+        if stale || review.session.layout[..] != checkpoint.track[..] {
             return;
         }
         let text = match result {
@@ -431,19 +406,4 @@ impl ScissorsRoot {
             self.show_entry(cx);
         }
     }
-}
-
-/// Redraws while work runs in the background, until its token is dropped.
-fn tick<T: Send + Sync + 'static>(active: std::sync::Weak<T>, cx: &Context<ScissorsRoot>) {
-    cx.spawn(async move |this, cx| {
-        while active.strong_count() > 0 {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
-                break;
-            }
-        }
-    })
-    .detach();
 }
