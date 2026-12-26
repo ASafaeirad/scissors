@@ -14,6 +14,10 @@ pub(in crate::app) struct SavedCleanup {
     /// Scan-time layout, in V1 order. While scanning, the ids index the project's saved clips;
     /// a review refits onto the current V1, so its ids only number the scanned clips.
     track: Vec<MainClip<usize>>,
+    /// Current project clip number to scanned placement, including the original if
+    /// it survives. An empty map means all scanned placements are gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origins: Option<Vec<(usize, usize)>>,
     /// Current project clip indices, including pieces created after scanning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection: Option<Vec<usize>>,
@@ -70,6 +74,19 @@ enum SavedStage {
     },
 }
 
+impl SavedPlace {
+    fn restore(self, review: &mut Review) {
+        review.screen = self.screen;
+        if self.group.is_some() {
+            review.group = self.group;
+        }
+        review.queue = self.queue;
+        review.zoom = self.zoom;
+        review.finished = self.finished;
+        review.join = self.join;
+    }
+}
+
 impl Cleanup {
     pub(in crate::app) fn saved_cleanup<'a>(
         &self,
@@ -106,6 +123,7 @@ impl Cleanup {
         let scan = |checkpoint: &Checkpoint, paused: bool| {
             Some(SavedCleanup {
                 track: layout(&checkpoint.track)?,
+                origins: None,
                 selection: selection(),
                 vocabulary: checkpoint.vocabulary.clone(),
                 rules: rules.clone(),
@@ -132,9 +150,11 @@ impl Cleanup {
             Stage::Reviewing(review) => {
                 let session = &review.session;
                 Some(SavedCleanup {
+                    origins: (!session.legacy).then(|| session.scanned.saved_origins(&indices)),
                     selection: selection(),
                     track: session
                         .scanned
+                        .clips
                         .iter()
                         .enumerate()
                         .map(|(index, clip)| clip.with_id(index))
@@ -238,8 +258,13 @@ impl SavedCleanup {
                     .map(|(index, clip)| clip.with_id(format!("scanned-{index}")))
                     .collect();
                 let mut session = Session::new(track, audio, transcribed, &self.vocabulary);
+                if let Some(origins) = self.origins {
+                    session.scanned.restore_descendants(origins, clips)?;
+                } else {
+                    session.legacy = true;
+                }
                 for (key, fate) in decisions {
-                    if key.clip < session.scanned.len() {
+                    if key.clip < session.scanned.clips.len() {
                         session.decide(key, Some(fate));
                     }
                 }
@@ -252,12 +277,7 @@ impl SavedCleanup {
                 let current = current
                     .and_then(|key| session.entries.iter().position(|entry| entry.key == key));
                 let mut review = Review::new(session, notice, current, show);
-                review.screen = place.screen;
-                review.group = place.group.or(review.group);
-                review.queue = place.queue;
-                review.zoom = place.zoom;
-                review.finished = place.finished;
-                review.join = place.join;
+                place.restore(&mut review);
                 Stage::Reviewing(Box::new(review))
             }
             _ => return None,
@@ -270,5 +290,39 @@ impl SavedCleanup {
             interrupted,
             ..Cleanup::default()
         })
+    }
+}
+
+/// A one-time migration for old projects, which saved the scan without clip ids.
+/// Infer the same pieces as the old review once all media have loaded. After this,
+/// only a recorded split can introduce another placement.
+pub(super) fn recover_origins(scanned: &mut footage::Layout, layout: &[MainClip]) {
+    // A split gives the right piece a new id. Keep adjoining, forward-moving pieces
+    // together before assigning an unused copy of the same recording.
+    let mut found: Vec<Option<usize>> = Vec::with_capacity(layout.len());
+    for (position, clip) in layout.iter().enumerate() {
+        let continuation = position.checked_sub(1).and_then(|previous| {
+            let left = &layout[previous];
+            (left.offset.saturating_add(left.length) == clip.offset
+                && left.ranges.last()?.1 <= clip.ranges.first()?.0)
+                .then_some(found[previous])
+                .flatten()
+        });
+        let origin = (0..scanned.clips.len())
+            .filter(|&index| review::fits(clip, &scanned.clips[index]))
+            .min_by_key(|&index| {
+                let scanned = &scanned.clips[index];
+                (
+                    scanned.id != clip.id,
+                    scanned.ranges != clip.ranges,
+                    continuation != Some(index),
+                    found.contains(&Some(index)),
+                    scanned.offset.abs_diff(clip.offset),
+                )
+            });
+        if let Some(origin) = origin {
+            scanned.recover_piece(clip, origin, &layout[..position]);
+        }
+        found.push(origin);
     }
 }

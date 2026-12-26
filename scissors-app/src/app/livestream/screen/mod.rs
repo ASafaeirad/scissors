@@ -54,7 +54,7 @@ impl Shown {
 
     /// Whether a section was edited on the timeline since the scan.
     fn is_changed(&self, view: &SectionView) -> bool {
-        model::covered(&self.changed, view.start, view.end) > 0.05
+        footage::covered(&self.changed, view.start, view.end) > 0.05
     }
 
     /// The line being said at the playhead.
@@ -174,7 +174,6 @@ impl ScissorsRoot {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         self.project.livestream.absorb();
-        self.sync_livestream();
         let scheme = m3::scheme(self.appearance.color_theme, cx);
         let mut ui = Ui { scheme, window, cx };
         let shown = self.livestream_shown();
@@ -215,6 +214,11 @@ impl ScissorsRoot {
             .m3_type(typography::BODY_MEDIUM)
             .font_features(crate::assets::scissors_tabular_number_font_features())
             .child(header)
+            .children(self.project.livestream.cut_error.as_ref().map(|message| {
+                review_ui::cut_error(message, &mut ui, |root, _, _| {
+                    root.project.livestream.cut_error = None;
+                })
+            }))
             .child(body)
             .children(confirm)
     }

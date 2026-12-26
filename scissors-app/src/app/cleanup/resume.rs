@@ -95,7 +95,7 @@ impl ScissorsRoot {
     fn cleanup_picture(&self, time: f64) -> Option<(String, f64)> {
         let primary = self.project.tracks.primary();
         let track = main_track(&self.project_timeline_clips(), primary);
-        let layout = livestream::layout::Layout::placed(track);
+        let layout = footage::Layout::placed(track);
         let (index, source) = layout.source(time)?;
         Some((layout.clips[index].path.clone(), source))
     }

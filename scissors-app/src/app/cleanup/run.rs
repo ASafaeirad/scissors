@@ -203,6 +203,7 @@ impl ScissorsRoot {
         {
             cleanup.kept = review.session.kept();
         }
+        cleanup.scan_splits.clear();
         cleanup.undo.clear();
         cleanup.said = None;
         self.run_cleanup_scan(checkpoint, cx);
@@ -226,6 +227,7 @@ impl ScissorsRoot {
         let checkpoint = progress.lock().unwrap().checkpoint.clone();
         cleanup.interrupted = false;
         cleanup.stage = checkpoint.map_or(Stage::Setup, Stage::Paused);
+        self.review_installed();
     }
 
     pub(super) fn run_cleanup_scan(
@@ -280,6 +282,9 @@ impl ScissorsRoot {
             &checkpoint.vocabulary,
         );
         let cleanup = &mut self.project.cleanup;
+        for (left, right) in cleanup.scan_splits.drain(..) {
+            session.scanned.record_split(&left, &right);
+        }
         session.keep_again(&std::mem::take(&mut cleanup.kept));
         let first = session.first(Show::All, &cleanup.rules);
         let notice = report.notice.map(|notice| notice.message().to_owned());
@@ -290,6 +295,7 @@ impl ScissorsRoot {
         if std::mem::take(&mut cleanup.words_changed) {
             self.sync_cleanup_vocabulary();
         }
+        self.review_installed();
         if self.project.cleanup.open {
             self.show_entry(cx);
         }
@@ -401,7 +407,7 @@ impl ScissorsRoot {
             Err(_) => "Could not create temporary files for this scan.".to_owned(),
         };
         self.project.cleanup.say(text, None);
-        self.sync_cleanup_layout();
+        self.review_installed();
         if self.project.cleanup.open {
             self.show_entry(cx);
         }

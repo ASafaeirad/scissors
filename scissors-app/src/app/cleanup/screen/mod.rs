@@ -11,11 +11,11 @@ mod words;
 
 use super::{
     groups::{Group, GroupView, Join, Step},
-    playback::{Play, drafted, undrafted},
+    playback::Play,
     review::{Fate, Kind, Rules, State, THRESHOLD_LABELS, capitalized, count, status},
     *,
 };
-use crate::app::livestream::{layout::Layout, progress_percent};
+use crate::app::{footage::Layout, livestream::progress_percent};
 use crate::material::{ColorScheme, Symbol, shape, typography};
 use gpui::{AnyElement, SharedString};
 use m3::{Button, ButtonVariant, M3Text};
@@ -261,6 +261,11 @@ impl ScissorsRoot {
             .m3_type(typography::BODY_MEDIUM)
             .font_features(crate::assets::scissors_tabular_number_font_features())
             .child(header)
+            .children(self.project.cleanup.cut_error.as_ref().map(|message| {
+                review_ui::cut_error(message, &mut ui, |root, _, _| {
+                    root.project.cleanup.cut_error = None;
+                })
+            }))
             .child(body)
             .children(confirm)
     }

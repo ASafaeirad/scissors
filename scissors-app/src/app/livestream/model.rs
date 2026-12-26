@@ -1,6 +1,6 @@
 //! What the scan found in a livestream and what the user decided about it. Lengths, joins and
 //! progress are always worked out from the decisions, so one change updates every number.
-use super::super::cleanup::model::Word;
+use crate::app::footage::{Word, covered, drafted, union};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -254,26 +254,6 @@ pub(super) fn spoken(
         index = next;
     }
     out
-}
-
-pub(in crate::app) fn union(mut ranges: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
-    ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
-        }
-    }
-    out
-}
-
-/// How much of `start..end` the ranges cover.
-pub(in crate::app) fn covered(ranges: &[(f64, f64)], start: f64, end: f64) -> f64 {
-    ranges
-        .iter()
-        .map(|&(from, to)| (end.min(to) - start.max(from)).max(0.0))
-        .sum()
 }
 
 /// A place in the draft where footage was taken out.
@@ -696,7 +676,7 @@ impl Edit {
     /// Carries the edit over to footage without `removed`. Sections touched by a range in
     /// `changed` become `pending` again and lose the suggestions nobody decided about.
     pub(super) fn without(&self, removed: &[(f64, f64)], changed: &[(f64, f64)]) -> Self {
-        let map = |time: f64| time - covered(removed, 0.0, time);
+        let map = |time: f64| drafted(removed, time);
         let gone = |start: f64, end: f64| covered(removed, start, end) > 0.05;
         let views = self.views();
         let mut kept = vec![None; self.words.len() + 1];
@@ -803,25 +783,6 @@ pub(super) fn technical_key(text: &str) -> String {
 pub(super) fn same_word(a: &str, b: &str) -> bool {
     let key = technical_key(a);
     !key.is_empty() && key == technical_key(b)
-}
-
-/// What stays of `start..end`.
-pub(in crate::app) fn kept(removed: &[(f64, f64)], start: f64, end: f64) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
-    let mut from = start;
-    for &(a, b) in removed {
-        if b <= from || a >= end {
-            continue;
-        }
-        if a > from {
-            out.push((from, a));
-        }
-        from = b;
-    }
-    if end > from {
-        out.push((from, end));
-    }
-    out
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! What the language model is asked, and how its answers are checked. The model only proposes:
 //! every answer has to point at real transcript lines, or it is dropped.
-use super::super::cleanup::model::Word;
+use super::super::footage::Word;
 use super::model::{Fix, Id, Kind, Line, Term, same_word, spoken, technical_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

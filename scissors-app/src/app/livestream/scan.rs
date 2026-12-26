@@ -1,15 +1,12 @@
 //! The scan, one step after another off the UI thread: speech, wording, unclear words, sections,
 //! cuts. It publishes after every finished part, so a pause or a crash loses little, and the
 //! editor can open a section while later ones are still being read.
-use super::super::cleanup::{
-    model::{MainClip, Word},
-    scan as speech,
-};
+use super::super::cleanup::scan as speech;
 use super::{
+    super::footage::{Layout, MainClip, Timeline, Word, covered, drafted},
     analysis::{self, Doubt, Point, Proposal, Question, Topic},
-    layout::Layout,
     machine::Machine,
-    model::{Answer, Cut, Decision, Edit, Id, Kind, Line, Need, Section, covered, same_word},
+    model::{Answer, Cut, Decision, Edit, Id, Kind, Line, Need, Section, same_word},
     ollama::{self, Failure},
 };
 use serde::{Deserialize, Serialize};
@@ -51,7 +48,7 @@ pub(super) struct Notes {
 impl Notes {
     /// The notes for footage without `removed`.
     pub(super) fn without(&self, removed: &[(f64, f64)]) -> Self {
-        let map = |time: f64| time - covered(removed, 0.0, time);
+        let map = |time: f64| drafted(removed, time);
         Self {
             points: self
                 .points
@@ -94,7 +91,7 @@ impl Job {
     }
 
     pub(super) fn preserve_kept(&mut self, old: &Self) {
-        let timeline = super::layout::Timeline {
+        let timeline = Timeline {
             scanned: &old.layout,
             track: &self.layout.clips,
         };
@@ -1218,7 +1215,7 @@ pub(super) mod tests {
             clip("a", vec![(5.0, 15.0), (25.0, 35.0)]),
             clip("b", vec![(100.0, 110.0)]),
         ]);
-        let audio = |times: &[f64]| super::super::super::cleanup::model::Audio {
+        let audio = |times: &[f64]| super::super::super::footage::Audio {
             words: times.iter().map(|&time| word(time, "a")).collect(),
             ..Default::default()
         };
@@ -1241,7 +1238,7 @@ pub(super) mod tests {
         let mut checkpoint = speech::Checkpoint::new(clips, String::new(), true);
         Arc::make_mut(&mut checkpoint.clips[0]).complete = true;
         let report = |notice| speech::Report {
-            audio: vec![crate::app::cleanup::model::Audio::default(); 2],
+            audio: vec![crate::app::footage::Audio::default(); 2],
             transcribed: true,
             notice,
         };

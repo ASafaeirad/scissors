@@ -1,5 +1,5 @@
 //! Every state of Edit livestream for visual review, with a synthetic three-hour stream.
-use super::super::cleanup::model::Word;
+use super::super::footage::Word;
 use super::{
     machine::{Lacks, Machine, Report},
     model::{Kind, Need, Term},
@@ -309,7 +309,6 @@ impl ScissorsRoot {
             for (start, end) in [(5000.0, 5060.0), (7700.0, 7760.0)] {
                 self.project.livestream.removed.push((start, end));
             }
-            self.project.livestream.synced = Some(self.project.history.revision);
         }
         if let Some(current_time) = self.livestream_project_time(time) {
             self.init_project_playback(current_time);

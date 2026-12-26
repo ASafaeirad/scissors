@@ -1,10 +1,8 @@
 //! Pieces the full-screen speech reviews share, Clean up speech and Edit livestream: panes, marks,
 //! footage, lanes that move the playhead and right-to-left text.
 use super::{
-    livestream::{
-        layout::Layout,
-        model::{self, State},
-    },
+    footage::Layout,
+    livestream::model::{self, State},
     *,
 };
 use crate::material::{ColorScheme, Symbol, shape, typography};
@@ -1181,6 +1179,24 @@ pub(in crate::app) fn decision(
         .m3_type(typography::TITLE_SMALL)
 }
 
+/// A refusal needs the full message, even when the header has no room beside its tabs.
+pub(in crate::app) fn cut_error(
+    message: &str,
+    ui: &mut Ui,
+    dismiss: impl Act,
+) -> gpui::Stateful<gpui::Div> {
+    let dismiss = ui.button(
+        "review-dismiss-error",
+        "Dismiss",
+        ButtonVariant::Text,
+        dismiss,
+    );
+    m3::Notice::new("review-cut-error", message.to_owned())
+        .beside()
+        .action(dismiss)
+        .build(&ui.scheme)
+}
+
 /// The bar above a review.
 pub(in crate::app) struct TopBar {
     pub back: gpui::Stateful<gpui::Div>,
@@ -1385,7 +1401,7 @@ pub(in crate::app) fn clip_name(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cleanup::model::MainClip;
+    use footage::MainClip;
 
     #[test]
     fn rulers_use_round_times_and_stay_readable() {

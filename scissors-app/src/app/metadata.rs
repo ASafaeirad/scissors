@@ -1,6 +1,19 @@
 use super::*;
 
 impl ScissorsRoot {
+    #[cfg(test)]
+    pub(super) fn complete_clip_probes(&mut self, metadata: &SourceMetadata) {
+        for index in 0..self.project.clips.len() {
+            let id = self.project.clips[index].id.clone();
+            self.clip_metadata_ready(&id, metadata.clone());
+        }
+    }
+
+    pub(super) fn clip_metadata_ready(&mut self, id: &str, metadata: SourceMetadata) {
+        self.source_metadata.mark_ready(id, metadata);
+        self.refit_reviews();
+    }
+
     pub(super) fn selected_source_metadata_entry(&self) -> SourceMetadataEntry {
         self.settings_target()
             .map_or_else(SourceMetadataEntry::default, |target| {
@@ -37,6 +50,15 @@ impl ScissorsRoot {
         normalize_selected_config: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.project.review_layout.is_some()
+            && self
+                .project
+                .clips
+                .iter()
+                .any(|clip| clip.id == file_id && clip.track == self.project.tracks.primary())
+        {
+            self.project.review_layout = None;
+        }
         self.source_metadata.mark_loading(file_id.clone());
         cx.notify();
 
@@ -79,11 +101,12 @@ impl ScissorsRoot {
                         {
                             initialize_output_config(&mut file.config, Some(&metadata));
                         }
-                        root.source_metadata.mark_ready(file_id.clone(), metadata);
+                        root.clip_metadata_ready(&file_id, metadata);
                     }
                     Err(error) => {
                         root.source_metadata
                             .mark_error(file_id.clone(), error.to_string());
+                        root.refit_reviews();
                     }
                 }
                 cx.notify();

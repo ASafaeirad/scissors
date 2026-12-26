@@ -384,7 +384,7 @@ impl ScissorsRoot {
                 let last = self.project.clips.iter().rfind(|clip| clip.track == 0);
                 let last = last.map(|clip| clip.id.clone());
                 self.project.cleanup.selection = Some(last.into_iter().collect());
-                self.sync_cleanup_layout();
+                self.review_installed();
             }
             Fixture::Locked => {
                 let primary = self.project.tracks.primary();
@@ -394,7 +394,6 @@ impl ScissorsRoot {
                 // Another file took the place of the one that was scanned.
                 let id = self.project.clips[3].id.clone();
                 self.set_project_clip_speed(&id, 0.5);
-                self.sync_cleanup_layout();
             }
             _ => {}
         }

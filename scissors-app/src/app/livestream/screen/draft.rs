@@ -1,27 +1,10 @@
 //! The draft as it would be cut: its length, its joins and the way onto the timeline.
 use super::*;
-use model::kept;
+use crate::app::footage::{covered, drafted, kept, undrafted};
 
 const SIDE: f32 = 420.0;
 
 struct SpeedDrag;
-
-/// Where a recording time falls in the draft.
-fn drafted(removed: &[(f64, f64)], time: f64) -> f64 {
-    time - model::covered(removed, 0.0, time)
-}
-
-/// The recording time at a place in the draft.
-fn recorded(removed: &[(f64, f64)], place: f64) -> f64 {
-    let mut time = place;
-    for &(start, end) in removed {
-        if start > time {
-            break;
-        }
-        time += end - start;
-    }
-    time
-}
 
 fn speed_text(speed: f64) -> String {
     format!("{speed:.2}×")
@@ -449,7 +432,7 @@ fn pair(shown: &Shown, draft: &Draft, join: &model::Join, ui: &Ui) -> gpui::Div 
     let scheme = ui.scheme;
     let lines = &shown.edit.lines;
     let stays = |line: &&model::Line| {
-        model::covered(&draft.removed, line.start, line.end) < 0.5 * (line.end - line.start)
+        covered(&draft.removed, line.start, line.end) < 0.5 * (line.end - line.start)
     };
     let after = lines.partition_point(|line| line.start < join.end - 0.5);
     let before = lines.partition_point(|line| line.end <= join.start + 0.5);
@@ -574,7 +557,7 @@ fn strip(root: &ScissorsRoot, shown: &Shown, draft: &Draft, ui: &mut Ui) -> gpui
         (at, 1.0 / whole),
         ui,
         move |root, at, cx| {
-            let time = recorded(&removed, at * whole);
+            let time = undrafted(&removed, at * whole);
             // The list follows to the join that was just passed.
             let next = root
                 .project
@@ -786,7 +769,7 @@ mod tests {
         let removed = [(10.0, 20.0), (50.0, 70.0)];
         for (time, place) in [(5.0, 5.0), (30.0, 20.0), (80.0, 50.0)] {
             assert!((drafted(&removed, time) - place).abs() < 1e-9);
-            assert!((recorded(&removed, place) - time).abs() < 1e-9);
+            assert!((undrafted(&removed, place) - time).abs() < 1e-9);
         }
         // Inside a cut the draft waits at its join.
         assert!((drafted(&removed, 15.0) - 10.0).abs() < 1e-9);

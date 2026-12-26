@@ -17,8 +17,8 @@ mod screen;
 mod view;
 
 use super::{project::ClipPlacement, *};
+use footage::{MainClip, main_track};
 use groups::{Group, Step};
-use model::{MainClip, main_track};
 use review::{DecisionKey, Fate, Session, Show};
 use scissors_core::types::TimelineSource;
 use serde::{Deserialize, Serialize};
@@ -34,10 +34,12 @@ pub(super) use view::{EdgeDrag, bands, suggestions_toggle, toolbar};
 )]
 pub(super) struct Cleanup {
     pub(super) stage: Stage,
+    stale: bool,
     /// None covers all of V1. An explicit selection follows clip instances through splits.
     pub(super) selection: Option<HashSet<String>>,
     /// Shown full screen instead of the editor. A scan or review continues while it's hidden.
     pub(super) open: bool,
+    cut_error: Option<String>,
     pub(super) rules: review::Rules,
     /// The one phrase being typed in the new-word field, before it becomes a word of its own.
     pub(super) word_draft: String,
@@ -48,6 +50,8 @@ pub(super) struct Cleanup {
     previous: Option<Box<Previous>>,
     /// What the user kept in the review before this scan.
     kept: Vec<Kept>,
+    /// Edits made while the worker still has the scan-time layout.
+    scan_splits: Vec<(String, String)>,
     /// The filler list changed after the running scan started.
     words_changed: bool,
     /// Scissors closed while the scan ran, so it stopped by itself.
@@ -319,7 +323,7 @@ impl View {
 }
 
 /// Whether there is anything to listen to. A muted clip still has its sound.
-fn has_sound(source: &TimelineSource) -> bool {
+pub(super) fn has_sound(source: &TimelineSource) -> bool {
     source.kind == "video" && !source.config.selected_audio_tracks.is_empty()
 }
 
@@ -353,85 +357,16 @@ impl ScissorsRoot {
     }
 
     fn cleanup_track(&self, clips: &[(ClipPlacement, TimelineSource)]) -> Option<Vec<MainClip>> {
-        let primary = self.project.tracks.primary();
-        let mut track = main_track(clips, primary);
-        if track.len()
-            != self
-                .project
-                .clips
-                .iter()
-                .filter(|clip| clip.track == primary)
-                .count()
-        {
-            return None;
-        }
-        // Keep absolute project times. A skipped clip must never look like empty space
-        // between two selected clips, even after a cut, move or undo.
-        let selected = self.project.cleanup.selection.as_ref();
-        let silent: HashSet<_> = clips
-            .iter()
-            .filter(|(_, source)| !has_sound(source))
-            .map(|(clip, _)| clip.id.as_str())
-            .collect();
-        let mut skipped = false;
-        track.retain_mut(|clip| {
-            clip.skip_gap = skipped;
-            skipped = silent.contains(clip.id.as_str())
-                || selected.is_some_and(|selected| !selected.contains(&clip.id));
-            !skipped
-        });
-        (!track.is_empty()).then_some(track)
-    }
-
-    // A project opens before its clip probes finish. Missing metadata during that
-    // window is not a timeline edit and must never discard the saved review.
-    pub(super) fn cleanup_loading(&self) -> bool {
-        let primary = self.project.tracks.primary();
-        self.project.clips.iter().any(|clip| {
-            clip.track == primary
-                && self.source_metadata.metadata_for(&clip.id).is_none()
-                && matches!(
-                    self.source_metadata.entry_for(&clip.id).status,
-                    MetadataStatus::Idle | MetadataStatus::Loading
-                )
-        })
-    }
-
-    fn cleanup_layout_changed(&self, clips: &[(ClipPlacement, TimelineSource)]) -> bool {
-        let scanned: &[MainClip] = match &self.project.cleanup.stage {
-            Stage::Reviewing(review) => &review.session.layout,
-            Stage::Paused(scan) => &scan.track,
-            _ => return false,
-        };
-        self.cleanup_track(clips).as_deref() != Some(scanned)
-    }
-
-    /// Refits a review onto V1 after an edit, a cut or an undo. A layout with material the
-    /// scan never saw leaves the review stale until V1 changes back.
-    pub(super) fn sync_cleanup_layout(&mut self) {
-        if !matches!(self.project.cleanup.stage, Stage::Reviewing(_)) || self.cleanup_loading() {
-            return;
-        }
-        let Some(track) = self.cleanup_track(&self.project_timeline_clips()) else {
-            return;
-        };
-        let Some(review) = self.review_mut() else {
-            return;
-        };
-        if review.session.layout == track {
-            return;
-        }
-        let current = review.current_key();
-        if review.session.rebase(track) {
-            review.refresh(current);
-        }
+        footage::refresh::V1::new(&self.project.clips, self.project.tracks.primary(), clips)
+            .speech(self.project.cleanup.selection.as_ref())
     }
 
     fn cleanup_stale(&self) -> bool {
-        self.cleanup_layout_changed(&self.project_timeline_clips())
+        let cleanup = &self.project.cleanup;
+        cleanup.follows_v1() && (cleanup.stale || self.cleanup_loading())
     }
 
-    pub(super) fn cleanup_view(&self, clips: &[(ClipPlacement, TimelineSource)]) -> View {
+    pub(super) fn cleanup_view(&self) -> View {
         let cleanup = &self.project.cleanup;
         if cleanup.open {
             return View::Closed;
@@ -440,7 +375,7 @@ impl ScissorsRoot {
             Stage::Setup => View::Closed,
             Stage::Scanning(progress) => View::Scanning(progress.lock().unwrap().overall()),
             _ if self.cleanup_loading() => View::Loading,
-            _ if self.cleanup_layout_changed(clips) => View::Changed,
+            _ if cleanup.stale => View::Changed,
             Stage::Paused(_) => View::Paused,
             Stage::Reviewing(review) => View::Ready(Box::new(self.timeline_suggestions(review))),
         }
@@ -448,7 +383,6 @@ impl ScissorsRoot {
 
     /// Opens Clean up speech where it was left: its setup, scan or review.
     pub(super) fn open_cleanup(&mut self, cx: &Context<Self>) {
-        self.sync_cleanup_layout();
         if matches!(
             self.project.cleanup.stage,
             Stage::Reviewing(_) | Stage::Paused(_)
@@ -515,6 +449,7 @@ impl ScissorsRoot {
         self.close_filler_editor();
         let cleanup = &mut self.project.cleanup;
         cleanup.open = false;
+        cleanup.cut_error = None;
         cleanup.said = None;
         if let Stage::Reviewing(review) = &mut cleanup.stage {
             review.confirming = false;
@@ -530,6 +465,7 @@ impl ScissorsRoot {
             cleanup.notice = None;
             if let Some(previous) = cleanup.previous.take() {
                 cleanup.bring_back(*previous);
+                self.review_installed();
             }
         }
     }
@@ -650,20 +586,37 @@ impl ScissorsRoot {
         }
     }
 
+    fn apply_speech_cuts(&mut self, cuts: &[footage::Suggestion]) -> bool {
+        let result = if self.cleanup_loading() {
+            Err(timeline_edit::CutRefusal::Loading)
+        } else if self.project.cleanup.stale {
+            Err(timeline_edit::CutRefusal::Changed)
+        } else {
+            self.timeline_editor()
+                .apply_reviewed_cuts(cuts, timeline_edit::Review::Speech)
+        };
+        let error = result.as_ref().err().map(ToString::to_string);
+        if self.project.cleanup.open {
+            self.project.cleanup.cut_error = error;
+        } else {
+            // Single and group removals also run directly on the editor timeline.
+            self.project.error = error;
+        }
+        result.is_ok()
+    }
+
     /// Cuts everything marked for removal from V1.
     fn apply_cleanup(&mut self, cx: &Context<Self>) {
+        if let Some(review) = self.review_mut() {
+            review.confirming = false;
+        }
         self.cut_suggestions(|state| state == review::State::Remove, cx);
     }
 
-    /// Cuts every suggestion from V1 that isn't kept, saved for later or unheard.
     /// Cuts everything of the current step that wasn't kept or saved for later. The review goes
     /// on with the next step, or ends if nothing is left.
     fn remove_all_suggestions(&mut self, cx: &Context<Self>) {
         self.stop_cleanup_preview(cx);
-        self.sync_cleanup_layout();
-        if self.cleanup_stale() {
-            return;
-        }
         let rules = self.project.cleanup.rules.clone();
         let Some(review) = self.review() else {
             return;
@@ -689,22 +642,15 @@ impl ScissorsRoot {
             .iter()
             .map(|&index| session.entries[index].key)
             .collect();
-        let applied = self.timeline_editor().remove_suggestions(&cuts);
-        if applied == cuts.len()
-            && let Some(review) = self.review_mut()
-        {
+        if !self.apply_speech_cuts(&cuts) {
+            return;
+        }
+        if let Some(review) = self.review_mut() {
             // Undoing the cuts brings the suggestions back, still marked for removal.
             for key in keys {
                 review.session.decide(key, Some(Fate::Remove));
             }
-        } else {
-            self.project.error = Some(format!(
-                "Applied {} of {} cuts. Unlock V1 or check the clips.",
-                applied,
-                cuts.len()
-            ));
         }
-        self.sync_cleanup_layout();
         let next = self
             .review()
             .and_then(|review| review.first_open(step, &rules));
@@ -716,10 +662,6 @@ impl ScissorsRoot {
     /// Cuts suggestions from V1 as one undoable edit, then returns to the editor.
     fn cut_suggestions(&mut self, wanted: fn(review::State) -> bool, cx: &Context<Self>) {
         self.stop_cleanup_preview(cx);
-        self.sync_cleanup_layout();
-        if self.cleanup_stale() {
-            return;
-        }
         let rules = &self.project.cleanup.rules;
         let Some(session) = self.review().map(|review| &review.session) else {
             return;
@@ -731,24 +673,18 @@ impl ScissorsRoot {
             return;
         }
         let ranges = chosen.iter().map(|&index| session.cut_range(index, rules));
-        let ranges = crate::app::livestream::model::union(ranges.collect());
+        let ranges = footage::union(ranges.collect());
         let saved = review::length(&ranges);
         let cuts: Vec<_> = chosen
             .iter()
             .map(|&index| session.cut(index, rules))
             .collect();
-        let applied = self.timeline_editor().remove_suggestions(&cuts);
-        if applied == cuts.len() {
-            self.set_up_cleanup();
-            let review = self.project.cleanup.previous.take();
-            self.report_applied_cuts(ranges.len(), saved, review, cx);
-        } else {
-            self.project.error = Some(format!(
-                "Applied {} of {} cuts. Unlock V1 or check the clips and scan again for the rest.",
-                applied,
-                cuts.len()
-            ));
+        if !self.apply_speech_cuts(&cuts) {
+            return;
         }
+        self.set_up_cleanup();
+        let review = self.project.cleanup.previous.take();
+        self.report_applied_cuts(ranges.len(), saved, review, cx);
         self.close_cleanup(true, cx);
         self.reveal_project_playhead();
     }
@@ -809,6 +745,7 @@ impl ScissorsRoot {
                             && matches!(cleanup.stage, Stage::Setup)
                         {
                             cleanup.bring_back(*review);
+                            root.review_installed();
                         }
                         cx.notify();
                     }),
@@ -871,6 +808,57 @@ impl ScissorsRoot {
 }
 
 impl Cleanup {
+    pub(super) const fn follows_v1(&self) -> bool {
+        matches!(self.stage, Stage::Reviewing(_) | Stage::Paused(_))
+    }
+
+    pub(super) fn refit(&mut self, v1: &footage::refresh::V1) {
+        if !self.follows_v1() {
+            return;
+        }
+        let Some(track) = v1.speech(self.selection.as_ref()) else {
+            self.stale = true;
+            return;
+        };
+        self.stale = match &mut self.stage {
+            Stage::Paused(scan) => scan.track[..] != track,
+            Stage::Reviewing(review) if review.session.layout != track => {
+                let current = review.current_key();
+                if review.session.rebase(track) {
+                    review.refresh(current);
+                    false
+                } else {
+                    true
+                }
+            }
+            _ => false,
+        };
+    }
+
+    pub(super) fn record_split(&mut self, left: &str, right: &str) {
+        let follow = |selection: &mut Option<HashSet<String>>| {
+            if let Some(selected) = selection
+                && selected.contains(left)
+            {
+                selected.insert(right.to_owned());
+            }
+        };
+        follow(&mut self.selection);
+        let stage = if let Some(previous) = &mut self.previous {
+            follow(&mut previous.selection);
+            &mut previous.stage
+        } else {
+            &mut self.stage
+        };
+        match stage {
+            Stage::Reviewing(review) => review.session.scanned.record_split(left, right),
+            Stage::Scanning(_) | Stage::Paused(_) => {
+                self.scan_splits.push((left.to_owned(), right.to_owned()));
+            }
+            Stage::Setup => {}
+        }
+    }
+
     /// Puts a review that was set aside back in place.
     fn bring_back(&mut self, previous: Previous) {
         self.stage = previous.stage;
