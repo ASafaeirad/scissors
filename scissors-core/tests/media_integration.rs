@@ -979,14 +979,15 @@ fn hevc_mkv_reencode_should_write_hevc_video() -> TestResult {
     let input = sandbox.path("source.mp4");
     let output = sandbox.path("output.mkv");
 
-    generate_h264_aac_source(&tools, &input, 0.5, 48, 32)?;
+    // Some libx265 builds crash on 48-pixel-wide frames. Match the transport stream fixtures.
+    generate_h264_aac_source(&tools, &input, 0.5, 160, 90)?;
     let config = video_config("mkv", "libx265", "aac");
     convert(&tools, &input, &output, &config)?;
 
     let metadata = probe_media(&tools, &output)?;
     assert_eq!(metadata.video_codec.as_deref(), Some("hevc"));
-    assert_eq!(metadata.width, Some(48));
-    assert_eq!(metadata.height, Some(32));
+    assert_eq!(metadata.width, Some(160));
+    assert_eq!(metadata.height, Some(90));
     Ok(())
 }
 
