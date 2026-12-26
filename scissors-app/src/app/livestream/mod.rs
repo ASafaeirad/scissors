@@ -814,55 +814,32 @@ impl ScissorsRoot {
         };
         let report = report.clone();
         let token = Arc::new(machine::Download::new(0.0));
-        let active = Arc::downgrade(&token);
         livestream.said = None;
-        livestream.models = Models::Downloading(token, report.clone());
         let machine = report.machine.clone();
-        cx.spawn(async move |this, cx| {
-            let worker = active.clone();
-            let task = cx.background_spawn(async move {
+        livestream.models = Models::Downloading(token.clone(), report.clone());
+        review_job::start(
+            cx,
+            &token,
+            |root| match &root.project.livestream.models {
+                Models::Downloading(progress, _) => Some(progress),
+                _ => None,
+            },
+            move |worker| {
                 machine::download(&machine, lacks, &worker)?;
                 Ok::<_, String>(machine::check())
-            });
-            let tick = active.clone();
-            cx.spawn({
-                let this = this.clone();
-                async move |cx| {
-                    while tick.strong_count() > 0 {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(500))
-                            .await;
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            })
-            .detach();
-            let result = task.await;
-            this.update(cx, |root, cx| {
+            },
+            |_| {},
+            move |root, result, _| {
                 let livestream = &mut root.project.livestream;
-                let current = matches!(&livestream.models, Models::Downloading(token, _)
-                    if active.ptr_eq(&Arc::downgrade(token)));
-                if current {
-                    livestream.models = Models::Known(match result {
-                        Ok(report) => report,
-                        Err(message) => {
-                            livestream.said = Some(Said {
-                                scheduled: std::cell::Cell::new(false),
-                                text: message,
-                                undo: None,
-                                since: Instant::now(),
-                            });
-                            report
-                        }
-                    });
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
+                livestream.models = Models::Known(match result {
+                    Ok(report) => report,
+                    Err(message) => {
+                        livestream.say(message, None);
+                        report
+                    }
+                });
+            },
+        );
     }
 
     fn cancel_livestream_download(&mut self) {
@@ -978,49 +955,25 @@ impl ScissorsRoot {
             return;
         }
         let token = Arc::new(scan::Progress::new(scan::Status::new(&job)));
-        let active = Arc::downgrade(&token);
-        livestream.scanning = Some(token);
         livestream.ended = Ended::Closed;
-        let tick = active.clone();
-        cx.spawn(async move |this, cx| {
-            while tick.strong_count() > 0 {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                let update = this.update(cx, |root, cx| {
-                    root.project.livestream.absorb();
-                    cx.notify();
-                });
-                if update.is_err() {
-                    break;
+        review_job::start(
+            cx,
+            &token,
+            |root| root.project.livestream.scanning.as_ref(),
+            move |worker| {
+                let report = machine::check();
+                if let Some(lacks) = report.lacks {
+                    return Err(scan::Stop::Failed(format!(
+                        "{}. {}",
+                        lacks.title(),
+                        "Add it, then resume the scan."
+                    )));
                 }
-            }
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
-            let worker = active.clone();
-            let result = cx
-                .background_spawn(async move {
-                    let report = machine::check();
-                    if let Some(lacks) = report.lacks {
-                        return Err(scan::Stop::Failed(format!(
-                            "{}. {}",
-                            lacks.title(),
-                            "Add it, then resume the scan."
-                        )));
-                    }
-                    scan::run(job, &report.machine, &worker)
-                })
-                .await;
-            this.update(cx, |root, cx| {
+                scan::run(job, &report.machine, &worker)
+            },
+            |root| root.project.livestream.absorb(),
+            |root, result, _| {
                 let livestream = &mut root.project.livestream;
-                let current = livestream
-                    .scanning
-                    .as_ref()
-                    .is_some_and(|token| active.ptr_eq(&Arc::downgrade(token)));
-                if !current {
-                    return;
-                }
                 livestream.absorb();
                 livestream.scanning = None;
                 match result {
@@ -1037,11 +990,9 @@ impl ScissorsRoot {
                         livestream.ended = Ended::Failed(message);
                     }
                 }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
+        livestream.scanning = Some(token);
     }
 
     fn pause_livestream_scan(&mut self) {

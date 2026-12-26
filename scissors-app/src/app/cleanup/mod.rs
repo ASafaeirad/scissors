@@ -496,6 +496,10 @@ impl ScissorsRoot {
         self.pause_cleanup_scan();
         let cleanup = &mut self.project.cleanup;
         cleanup.undo.clear();
+        // A recheck cannot deliver results to a review while it is set aside.
+        if let Stage::Reviewing(review) = &mut cleanup.stage {
+            review.checking = None;
+        }
         let stage = std::mem::take(&mut cleanup.stage);
         if !matches!(stage, Stage::Setup) {
             cleanup.previous = Some(Box::new(Previous {
