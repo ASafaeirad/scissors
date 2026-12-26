@@ -406,9 +406,7 @@ fn details(root: &ScissorsRoot, view: GroupView, ui: &mut Ui) -> Vec<AnyElement>
     let scheme = ui.scheme;
     let count = view.entries.len();
     let (found, play, all) = naming(count, view.saves);
-    let playing = root
-        .review()
-        .is_some_and(|review| review.is_playing(Play::Group));
+    let playing = root.preview_ui.review.cleanup() == Some(Play::Group);
     let button = Button::new(
         "cleanup-play-group",
         if playing { "Stop".to_owned() } else { play },

@@ -164,7 +164,7 @@ impl ScissorsRoot {
             section,
             time: self.livestream_time(),
             changed: livestream.changed(),
-            playing: livestream.playing.as_ref().map(|it| it.play),
+            playing: self.preview_ui.review.livestream(),
         })
     }
 

@@ -107,7 +107,7 @@ enum Zoom {
 
 /// What is playing, so its button can offer to stop it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Play {
+pub(super) enum Play {
     Word,
     Section,
     EditedSection,
@@ -119,14 +119,6 @@ enum Play {
     Need,
     Draft,
     Joins,
-}
-
-/// Playback that ends, or jumps, by itself. Times are project seconds.
-#[derive(Clone, Debug, PartialEq)]
-struct Playing {
-    play: Play,
-    stop: f64,
-    remaining: std::collections::VecDeque<(f64, f64)>,
 }
 
 /// How to take back the last change.
@@ -245,7 +237,6 @@ pub(super) struct Livestream {
     skip_remember: bool,
     /// Index into the word check's text sizes.
     text_size: usize,
-    playing: Option<Playing>,
     said: Option<Said>,
     // Draft
     speed: Option<f64>,
@@ -374,14 +365,6 @@ impl Livestream {
             undo,
             since: Instant::now(),
         });
-    }
-
-    pub(super) fn clear_playing(&mut self) {
-        self.playing = None;
-    }
-
-    fn is_playing(&self, play: Play) -> bool {
-        self.playing.as_ref().is_some_and(|it| it.play == play)
     }
 
     fn already_applied(&self, id: Id) -> bool {
@@ -528,7 +511,7 @@ impl ScissorsRoot {
             scanned: &job.layout,
             track: &track,
         }
-        .recording(self.preview_ui.playback.current_time())
+        .recording(self.displayed_project_time())
         .unwrap_or(0.0)
     }
 
@@ -671,52 +654,22 @@ impl ScissorsRoot {
     // ---- Playback
 
     fn stop_livestream_playback(&mut self, cx: &Context<Self>) {
-        if self.preview_ui.playback.is_playing() {
+        if self.preview_ui.playback.is_playing() || self.preview_ui.review.livestream().is_some() {
             self.apply_preview_media_command(PlaybackMediaCommand::pause(), true, Some(cx));
         }
-        self.project.livestream.playing = None;
-    }
-
-    fn command_livestream(&mut self, project: f64, play: bool, cx: &Context<Self>) {
-        self.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: project,
-            duration: self.project_duration(),
-            paused: !play,
-        });
-        let command = if play {
-            PlaybackMediaCommand::seek_and_play(project)
-        } else {
-            PlaybackMediaCommand::pause_and_seek(project)
-        };
-        self.apply_preview_media_command(command, true, Some(cx));
-        self.reveal_project_playhead();
     }
 
     /// Stops and moves the playhead to a recording time.
     fn seek_livestream(&mut self, time: f64, cx: &Context<Self>) {
-        self.project.livestream.playing = None;
         if let Some(project) = self.livestream_project_time(time) {
-            self.command_livestream(project, false, cx);
+            self.seek_review(project, cx);
+        } else {
+            self.stop_livestream_playback(cx);
         }
     }
 
     /// Plays a stretch of the recording without `skips`. Pressing the same button again stops.
     fn play_livestream(
-        &mut self,
-        play: Play,
-        (start, end): (f64, f64),
-        skips: &[(f64, f64)],
-        cx: &Context<Self>,
-    ) {
-        let was = self.project.livestream.is_playing(play);
-        self.stop_livestream_playback(cx);
-        if was && play != Play::Joins {
-            return;
-        }
-        self.start_livestream_playback(play, (start, end), skips, cx);
-    }
-
-    fn start_livestream_playback(
         &mut self,
         play: Play,
         (start, end): (f64, f64),
@@ -732,45 +685,19 @@ impl ScissorsRoot {
             track: &track,
         };
         if timeline.needs_rescan() {
+            self.stop_livestream_playback(cx);
             self.project.livestream.say(
                 "The timeline contains new or overlapping footage. Start a new scan.",
                 None,
             );
             return;
         }
-        let mut remaining: std::collections::VecDeque<_> =
-            timeline.playback(start, end, skips).into();
-        let Some((from, stop)) = remaining.pop_front() else {
-            return;
-        };
-        self.command_livestream(from, true, cx);
-        self.project.livestream.playing = Some(Playing {
-            play,
-            stop,
-            remaining,
-        });
+        let spans = timeline.playback(start, end, skips);
+        self.play_review(review_playback::Play::Livestream(play), spans, cx);
     }
 
-    pub(super) fn check_livestream_preview(&mut self, cx: &Context<Self>) {
-        let Some(playing) = self.project.livestream.playing.as_ref() else {
-            return;
-        };
-        let time = self.preview_ui.playback.current_time();
-        if time >= playing.stop - 0.01 {
-            let mut playing = playing.clone();
-            if let Some((from, to)) = playing.remaining.pop_front() {
-                playing.stop = to;
-                self.command_livestream(from, true, cx);
-                self.project.livestream.playing = Some(playing);
-            } else {
-                self.stop_livestream_playback(cx);
-                if playing.play == Play::Joins {
-                    self.play_livestream_join(self.project.livestream.place.join + 1, cx);
-                }
-            }
-        } else if !self.preview_ui.playback.is_playing() {
-            self.project.livestream.playing = None;
-        }
+    pub(super) fn next_livestream_join(&mut self, cx: &Context<Self>) {
+        self.play_livestream_join(self.project.livestream.place.join + 1, cx);
     }
 
     // ---- Models
@@ -1460,7 +1387,7 @@ impl ScissorsRoot {
         );
         let skips = edit.removed();
         livestream.place.join = index;
-        self.start_livestream_playback(Play::Joins, range, &skips, cx);
+        self.play_livestream(Play::Joins, range, &skips, cx);
     }
 
     /// Keeps the passage of a join that relies on something else that is cut.

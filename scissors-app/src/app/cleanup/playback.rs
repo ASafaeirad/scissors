@@ -1,7 +1,6 @@
 //! Playing suggestions, groups and the draft. Everything here is in project seconds.
 use super::*;
 use crate::app::livestream::model::{covered, kept, union};
-use std::collections::VecDeque;
 
 /// How much plays before and after a cut.
 const CONTEXT: f64 = 1.2;
@@ -10,7 +9,7 @@ const LEAD: f64 = 1.0;
 
 /// What is playing, so its button can offer to stop it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Play {
+pub(in crate::app) enum Play {
     /// The current suggestion as if it were cut.
     Cut,
     Original,
@@ -19,20 +18,6 @@ pub(super) enum Play {
     Here,
     Draft,
     Joins,
-}
-
-/// Playback that jumps over cuts and ends by itself.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Playing {
-    pub play: Play,
-    stop: f64,
-    remaining: VecDeque<(f64, f64)>,
-}
-
-impl Review {
-    pub(super) fn is_playing(&self, play: Play) -> bool {
-        self.playing.as_ref().is_some_and(|it| it.play == play)
-    }
 }
 
 /// Where a project time falls once `removed` is gone.
@@ -53,89 +38,24 @@ pub(super) fn undrafted(removed: &[(f64, f64)], place: f64) -> f64 {
 }
 
 impl ScissorsRoot {
-    fn command_cleanup(&mut self, time: f64, play: bool, cx: &Context<Self>) {
-        self.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: time,
-            duration: self.project_duration(),
-            paused: !play,
-        });
-        let command = if play {
-            PlaybackMediaCommand::seek_and_play(time)
-        } else {
-            PlaybackMediaCommand::pause_and_seek(time)
-        };
-        self.apply_preview_media_command(command, true, Some(cx));
-        self.reveal_project_playhead();
-    }
-
     /// Stops and moves the playhead.
     pub(super) fn seek_cleanup(&mut self, time: f64, cx: &Context<Self>) {
-        self.clear_cleanup_preview();
-        self.command_cleanup(time.clamp(0.0, self.project_duration()), false, cx);
+        self.seek_review(time.clamp(0.0, self.project_duration()), cx);
     }
 
-    /// Plays stretches of the project one after another. Pressing the same button again stops.
     fn play_cleanup(&mut self, play: Play, spans: Vec<(f64, f64)>, cx: &Context<Self>) {
-        let was = self.review().is_some_and(|review| review.is_playing(play));
-        self.stop_cleanup_preview(cx);
-        if was || self.is_processing || self.export_ui.open || self.cleanup_stale() {
+        if self.is_processing || self.export_ui.open || self.cleanup_stale() {
+            self.stop_cleanup_preview(cx);
             return;
         }
-        self.start_cleanup_playback(play, spans, cx);
+        self.play_review(review_playback::Play::Cleanup(play), spans, cx);
     }
 
-    fn start_cleanup_playback(&mut self, play: Play, spans: Vec<(f64, f64)>, cx: &Context<Self>) {
-        let mut remaining = VecDeque::from(spans);
-        let Some((from, stop)) = remaining.pop_front() else {
-            return;
-        };
-        self.command_cleanup(from, true, cx);
-        if let Some(review) = self.review_mut() {
-            review.playing = Some(Playing {
-                play,
-                stop,
-                remaining,
-            });
-        }
-    }
-
-    pub(in crate::app) fn clear_cleanup_preview(&mut self) {
-        if let Some(review) = self.review_mut() {
-            review.playing = None;
-        }
-    }
-
-    /// Moves on at the end of a stretch. Runs with every frame of the preview.
-    pub(in crate::app) fn check_cleanup_preview(&mut self, cx: &Context<Self>) {
-        let Some(playing) = self.review().and_then(|review| review.playing.as_ref()) else {
-            return;
-        };
-        let time = self.preview_ui.playback.current_time();
-        if time >= playing.stop - 0.01 {
-            let mut playing = playing.clone();
-            if let Some((from, to)) = playing.remaining.pop_front() {
-                playing.stop = to;
-                self.command_cleanup(from, true, cx);
-                if let Some(review) = self.review_mut() {
-                    review.playing = Some(playing);
-                }
-            } else {
-                self.stop_cleanup_preview(cx);
-                if playing.play == Play::Joins {
-                    let next = self.review().map_or(0, |review| review.join + 1);
-                    self.play_join(next, cx);
-                }
-            }
-        } else if !self.preview_ui.playback.is_playing() {
-            self.clear_cleanup_preview();
-        }
-    }
-
+    /// Cleanup leaves other playback alone.
     pub(super) fn stop_cleanup_preview(&mut self, cx: &Context<Self>) {
-        if self.review().is_some_and(|review| review.playing.is_some()) {
+        if self.preview_ui.review.cleanup().is_some() {
             self.apply_preview_media_command(PlaybackMediaCommand::pause(), true, Some(cx));
         }
-        self.clear_cleanup_preview();
     }
 
     /// Selects the current suggestion's clip and moves the playhead to it: right before it in
@@ -215,7 +135,6 @@ impl ScissorsRoot {
     pub(super) fn play_cleanup_here(&mut self, cx: &Context<Self>) {
         if self.preview_ui.playback.is_playing() {
             self.apply_preview_media_command(PlaybackMediaCommand::pause(), true, Some(cx));
-            self.clear_cleanup_preview();
             return;
         }
         if self
@@ -232,7 +151,7 @@ impl ScissorsRoot {
 
     /// The playhead, or the start once it reached the end.
     fn playhead_or_start(&self) -> f64 {
-        let time = self.preview_ui.playback.current_time();
+        let time = self.displayed_project_time();
         if time >= self.project_duration() - 0.1 {
             0.0
         } else {
@@ -246,7 +165,7 @@ impl ScissorsRoot {
             return;
         };
         let end = self.cleanup_length();
-        let time = self.preview_ui.playback.current_time();
+        let time = self.displayed_project_time();
         let mut spans = kept(&removed, time.min(end), end);
         if spans.iter().map(|(from, to)| to - from).sum::<f64>() < 0.1 {
             spans = kept(&removed, 0.0, end);
@@ -256,14 +175,13 @@ impl ScissorsRoot {
 
     /// Plays the joins one after another from the selected one.
     pub(super) fn play_joins(&mut self, cx: &Context<Self>) {
-        let playing = self
-            .review()
-            .is_some_and(|review| review.is_playing(Play::Joins));
-        self.stop_cleanup_preview(cx);
-        if !playing && !self.cleanup_stale() {
-            let join = self.review().map_or(0, |review| review.join);
-            self.play_join(join, cx);
-        }
+        let join = self.review().map_or(0, |review| review.join);
+        self.play_join(join, cx);
+    }
+
+    pub(in crate::app) fn next_cleanup_join(&mut self, cx: &Context<Self>) {
+        let next = self.review().map_or(0, |review| review.join + 1);
+        self.play_join(next, cx);
     }
 
     fn play_join(&mut self, index: usize, cx: &Context<Self>) {
@@ -280,7 +198,7 @@ impl ScissorsRoot {
         let removed: Vec<_> = joins.iter().map(|join| (join.start, join.end)).collect();
         let from = (join.start - CONTEXT).max(0.0);
         let to = (join.end + CONTEXT).min(end);
-        self.start_cleanup_playback(Play::Joins, kept(&removed, from, to), cx);
+        self.play_cleanup(Play::Joins, kept(&removed, from, to), cx);
     }
 }
 

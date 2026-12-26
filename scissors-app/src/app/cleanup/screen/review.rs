@@ -234,8 +234,8 @@ fn player(
     ui: &mut Ui,
 ) -> gpui::Div {
     let scheme = ui.scheme;
-    let cutting = review.is_playing(Play::Cut);
-    let over = overlay(review, shown.time, current);
+    let cutting = shown.is_playing(Play::Cut);
+    let over = overlay(shown, current);
     let picture = ui
         .frame(root, &shown.layout, shown.time, scheme.surface)
         .child(corner_tag(shown.timecode(shown.time), &scheme))
@@ -255,7 +255,7 @@ fn player(
         .play(
             "cleanup-play-original",
             "Play original",
-            review.is_playing(Play::Original),
+            shown.is_playing(Play::Original),
             ButtonVariant::Tonal,
             |root, _, cx| root.play_entry(false, cx),
         )
@@ -310,16 +310,17 @@ fn player(
 }
 
 /// What the picture is, while a suggestion plays.
-fn overlay(review: &Review, time: f64, current: &Current) -> Option<&'static str> {
+fn overlay(shown: &Shown, current: &Current) -> Option<&'static str> {
+    let time = shown.time;
     let (start, end) = current.range;
-    if review.is_playing(Play::Cut) {
+    if shown.is_playing(Play::Cut) {
         return Some(if time < start {
             "Before the cut"
         } else {
             "After the cut"
         });
     }
-    review.is_playing(Play::Original).then(|| {
+    shown.is_playing(Play::Original).then(|| {
         if time < start || time >= end {
             return "Original";
         }
@@ -451,8 +452,8 @@ fn why(
             tokens: &tokens,
             id: review.session.paragraphs.len(),
             rtl,
-            heard: review.playing.as_ref().map(|_| shown.time),
-            joined: review.is_playing(Play::Cut),
+            heard: shown.playing.as_ref().map(|_| shown.time),
+            joined: shown.is_playing(Play::Cut),
         }
         .draw(width.to_pixels(ui.window.rem_size()), NEARBY, ui);
         div().flex_none().mx(rem(-4.0)).child(words)

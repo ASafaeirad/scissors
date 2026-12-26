@@ -94,9 +94,9 @@ impl ScissorsRoot {
         let playing_selected_file = self.preview_ui.playback.is_playing()
             && self
                 .preview_ui
-                .playback_file_id
-                .as_deref()
-                .is_some_and(|id| id == selected_file_id || id == "project");
+                .playback
+                .source_id()
+                .is_none_or(|id| id == selected_file_id);
         let active_dimensions = self.preview_ui.active_preview_dimensions;
         match active_dimensions {
             Some(dimensions) if playing_selected_file => return dimensions,
@@ -219,7 +219,7 @@ impl ScissorsRoot {
             .then(|| self.project_playhead_seconds())
             .or_else(|| {
                 (key.source_kind == PreviewSourceKind::Video)
-                    .then_some(self.preview_ui.source_edit_position)
+                    .then_some(self.preview_ui.playback.source_start())
                     .flatten()
             });
         self.preview_ui.pending_runtime_key = Some(key.clone());
@@ -284,12 +284,8 @@ impl ScissorsRoot {
         self.preview_ui.runtime_error = None;
         // The rate and project playhead may have changed while the session started.
         self.sync_preview_playback_rate(cx);
-        if project_preview && self.preview_ui.playback_file_id.as_deref() == Some("project") {
-            let time = self
-                .preview_ui
-                .playback
-                .current_time()
-                .min(self.project_duration());
+        if project_preview && self.preview_ui.playback.is_project() {
+            let time = self.project_playhead_seconds().min(self.project_duration());
             let seek = (time - initial_position).abs() > 0.001;
             let playing = self.preview_ui.playback.is_playing();
             if seek || playing {
@@ -298,7 +294,7 @@ impl ScissorsRoot {
                     seek_to: seek.then_some(time),
                     play: playing,
                 };
-                self.apply_preview_media_command(command, true, Some(cx));
+                self.send_preview_media_command(command, true, Some(cx));
             }
         }
         self.refresh_preview_render_image(cx);
@@ -506,149 +502,6 @@ impl ScissorsRoot {
         changed
     }
 
-    pub(super) fn project_playhead_seconds(&self) -> f64 {
-        match self.preview_ui.playback_file_id.as_deref() {
-            None | Some("project") => self.preview_ui.playback.current_time(),
-            Some(_) => self.preview_ui.project_playhead_seconds,
-        }
-    }
-
-    pub(super) fn init_project_playback(&mut self, time: f64) {
-        self.preview_ui.playback_file_id = Some("project".to_string());
-        self.preview_ui.transport.scrub.reset();
-        self.preview_ui.playback = PreviewPlaybackState::new(false);
-        self.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: time,
-            duration: self.project_duration(),
-            paused: true,
-        });
-    }
-
-    pub(super) fn sync_preview_playback_for_selection(
-        &mut self,
-        selected_file_id: Option<&str>,
-        metadata: Option<&SourceMetadata>,
-        config: &ConversionConfig,
-        cx: &mut Context<Self>,
-    ) {
-        if self.project.enabled
-            && !self.preview_ui.crop_mode
-            && !self.preview_ui.overlay.overlay_mode()
-        {
-            self.preview_ui.source_edit_position = None;
-            if self.preview_ui.playback_file_id.as_deref() != Some("project") {
-                self.init_project_playback(self.preview_ui.project_playhead_seconds);
-            }
-            self.preview_ui.playback.set_is_image(false);
-            self.preview_ui.playback.sync_initial_values(None, None);
-            self.preview_ui.playback.sync_cut_segments(&[]);
-            let duration = self.project_duration();
-            if let Some(session) = &self.preview_ui.session {
-                let snapshot = session.snapshot();
-                if !self.preview_media_snapshot_sync_blocked()
-                    && self.sync_project_playback_media(MediaSnapshot {
-                        current_time: snapshot.playback.position_seconds,
-                        duration,
-                        paused: !snapshot.playback.playing,
-                    })
-                {
-                    cx.notify();
-                }
-                if !self.preview_media_snapshot_sync_blocked() {
-                    self.check_cleanup_preview(cx);
-                    self.check_livestream_preview(cx);
-                }
-            } else if (self.preview_ui.playback.duration() - duration).abs() > f64::EPSILON {
-                let previous_duration = self.preview_ui.playback.duration();
-                let time = self.preview_ui.playback.current_time();
-                self.preview_ui.playback.sync_media(MediaSnapshot {
-                    current_time: time,
-                    duration,
-                    paused: true,
-                });
-                if previous_duration < time && time <= duration {
-                    self.reveal_project_playhead();
-                }
-            }
-            return;
-        }
-        let media_kind = preview_control_availability(PreviewControlInput {
-            metadata_status: if metadata.is_some() {
-                PreviewMetadataStatus::Ready
-            } else {
-                PreviewMetadataStatus::Idle
-            },
-            source_media_kind: metadata.map(preview_source_media_kind),
-            controls_disabled: self.file_queue.selected_file_locked(),
-            processing_mode: config.processing_mode,
-            container: Some(config.container.as_str()),
-        })
-        .media_kind;
-        let duration_seconds = preview_duration_seconds(metadata);
-
-        if self.preview_ui.playback_file_id.as_deref() != selected_file_id {
-            if self.preview_ui.playback_file_id.as_deref() == Some("project") {
-                self.preview_ui.project_playhead_seconds = self.preview_ui.playback.current_time();
-            }
-            self.preview_ui.transport.scrub.reset();
-            self.preview_ui.playback_file_id = selected_file_id.map(str::to_string);
-            self.preview_ui.playback = preview_playback_state(
-                media_kind,
-                duration_seconds,
-                config.start_time.as_deref(),
-                config.end_time.as_deref(),
-            );
-            self.preview_ui
-                .playback
-                .sync_cut_segments(&config.cut_segments);
-            if let Some(time) = self.preview_ui.source_edit_position {
-                // The session opens here too, so this only sets the state shown until then.
-                let _ = self.preview_ui.playback.seek_once_to_time(time);
-            }
-            return;
-        }
-
-        self.preview_ui
-            .playback
-            .set_is_image(media_kind == PreviewMediaKind::Image);
-        self.preview_ui
-            .playback
-            .sync_initial_values(config.start_time.as_deref(), config.end_time.as_deref());
-        self.preview_ui
-            .playback
-            .sync_cut_segments(&config.cut_segments);
-
-        if let Some(session) = &self.preview_ui.session {
-            let snapshot = session.snapshot();
-            if !self.preview_media_snapshot_sync_blocked() {
-                self.preview_ui.playback.sync_media(MediaSnapshot {
-                    current_time: snapshot.playback.position_seconds,
-                    duration: snapshot.playback.duration_seconds,
-                    paused: !snapshot.playback.playing,
-                });
-            }
-        } else if media_kind == PreviewMediaKind::Unknown {
-            self.preview_ui.playback.clear_media();
-        }
-
-        let command = self
-            .preview_ui
-            .playback
-            .handle_time_update(self.preview_ui.playback.current_time());
-        self.apply_preview_media_command(command, true, Some(cx));
-    }
-
-    pub(super) fn preview_playback_state(&self) -> PreviewPlaybackState {
-        self.preview_ui.playback.clone()
-    }
-
-    fn sync_project_playback_media(&mut self, snapshot: MediaSnapshot) -> bool {
-        self.update_project_playhead(PlayheadChange::Snapshot, |playback| {
-            playback.sync_media(snapshot);
-        })
-        .1
-    }
-
     pub(super) const fn preview_media_snapshot_sync_blocked(&self) -> bool {
         self.preview_ui.playback.dragging().is_some()
             || self.preview_ui.transport.scrub.is_active()
@@ -659,7 +512,7 @@ impl ScissorsRoot {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<(), crate::preview_engine::PreviewEngineError> {
-        self.preview_ui.preview_axis_time = None;
+        self.preview_ui.playback.hover = None;
         self.preview_ui.transport.invalidate_session();
         let stop_result = self
             .preview_ui
@@ -957,65 +810,6 @@ impl ScissorsRoot {
     pub(super) fn finish_overlay_editor(&mut self) -> bool {
         let picking = std::mem::take(&mut self.preview_ui.overlay_picker);
         self.set_selected_overlay_mode(false) || picking
-    }
-
-    /// The selected clip as the project plays it.
-    fn selected_project_source(&self) -> Option<scissors_core::types::TimelineSource> {
-        if !self.project.enabled {
-            return None;
-        }
-        let id = self.file_queue.selected_file_id()?;
-        self.project_timeline_clips()
-            .into_iter()
-            .find(|(placement, _)| placement.id == id)
-            .map(|(_, source)| source)
-    }
-
-    /// Moves the playhead into the selected clip when it is elsewhere, so an edit of the
-    /// picture can be seen.
-    fn hold_playhead_in_selected_clip(&mut self) {
-        let Some(source) = self.selected_project_source() else {
-            return;
-        };
-        let (start, length) = super::timeline_edit::clip_extent(&source);
-        let current = self.project_playhead_seconds();
-        if (start..start + length).contains(&current) {
-            return;
-        }
-        // Its first frame, unless the playhead is past the clip.
-        let time = if current < start {
-            start
-        } else {
-            (start + length - 0.1).max(start)
-        };
-        let command = self.preview_ui.playback.seek_once_to_time(time);
-        self.apply_preview_media_command(command, true, None);
-        self.reveal_project_playhead();
-    }
-
-    /// Crop and overlay edits show the clip's own file. Opens it on the frame the project
-    /// shows at the playhead.
-    fn begin_source_edit(&mut self) {
-        self.hold_playhead_in_selected_clip();
-        self.preview_ui.source_edit_position = self.selected_project_source().map(|source| {
-            scissors_core::clip_time::source_time(&source, self.project_playhead_seconds())
-        });
-    }
-
-    /// The project time on show, also while the preview plays a clip's own file.
-    pub(super) fn displayed_project_time(&self) -> f64 {
-        match self.preview_ui.playback_file_id.as_deref() {
-            None | Some("project") => self.preview_ui.playback.current_time(),
-            Some(_) => self.selected_project_source().map_or(
-                self.preview_ui.project_playhead_seconds,
-                |source| {
-                    scissors_core::clip_time::project_time(
-                        &source,
-                        self.preview_ui.playback.current_time(),
-                    )
-                },
-            ),
-        }
     }
 
     pub(super) fn prompt_timeline_audio(&self, window: &Window, cx: &Context<Self>) {
@@ -1793,11 +1587,7 @@ impl ScissorsRoot {
 
         if self.preview_ui.playback.dragging().is_none() {
             if target == TimelineDragTarget::Scrub {
-                self.preview_ui.transport.scrub.reset();
-                let (command, _) = self
-                    .update_project_playhead(PlayheadChange::Scrub, |playback| {
-                        playback.seek_to_percent(percent)
-                    });
+                let command = self.begin_playhead_scrub(percent);
                 if command.pause && self.trim_preview_seek_available() {
                     self.preview_ui.transport.scrub.pause_before_next_seek();
                 }
@@ -1808,15 +1598,12 @@ impl ScissorsRoot {
                 return true;
             }
 
-            if !self.preview_ui.playback.begin_handle_drag(target) {
+            let Some(source_time) = self.preview_ui.playback.begin_handle_drag(target) else {
                 return false;
-            }
+            };
             let was_playing = self.preview_ui.playback.is_playing();
             if self.trim_preview_seek_available() {
-                self.preview_ui
-                    .transport
-                    .scrub
-                    .begin_drag(self.preview_ui.playback.current_time());
+                self.preview_ui.transport.scrub.begin_drag(source_time);
                 if was_playing {
                     self.preview_ui.transport.scrub.pause_before_next_seek();
                 }
@@ -1826,13 +1613,7 @@ impl ScissorsRoot {
             }
         }
 
-        let trigger = if target == TimelineDragTarget::Scrub {
-            PlayheadChange::Scrub
-        } else {
-            PlayheadChange::Handle
-        };
-        let (update, _) =
-            self.update_project_playhead(trigger, |playback| playback.drag_to_percent(percent));
+        let update = self.drag_playhead(target, percent);
         self.apply_preview_command_to_local_state(update.command);
         if let Some(preview_seek_to) = update.preview_seek_to {
             self.queue_trim_preview_seek(preview_seek_to, cx);
@@ -1878,20 +1659,6 @@ impl ScissorsRoot {
 
         let percent = timeline_slider_percent_from_bounds(position, bounds);
         self.seek_project_percent(percent, PlayheadChange::Seek(None), cx)
-    }
-
-    pub(super) fn seek_project_percent(
-        &mut self,
-        percent: f64,
-        trigger: PlayheadChange,
-        cx: Option<&Context<Self>>,
-    ) -> bool {
-        if !self.preview_timeline_enabled() {
-            return false;
-        }
-        let (command, _) = self
-            .update_project_playhead(trigger, |playback| playback.seek_once_to_percent(percent));
-        self.apply_preview_media_command(command, true, cx)
     }
 
     #[cfg(test)]
@@ -1948,76 +1715,16 @@ impl ScissorsRoot {
             return false;
         }
 
-        let duration = self.preview_ui.playback.duration();
-        let current_time = match target {
-            TimelineDragTarget::Start => self.preview_ui.playback.start_value(),
-            TimelineDragTarget::End => self.preview_ui.playback.end_value(),
-            TimelineDragTarget::Scrub => self.preview_ui.playback.current_time(),
-            TimelineDragTarget::CutStart(index) => {
-                let Some(cut) = self.preview_ui.playback.cuts().get(index) else {
-                    return false;
-                };
-                cut.start
-            }
-            TimelineDragTarget::CutEnd(index) => {
-                let Some(cut) = self.preview_ui.playback.cuts().get(index) else {
-                    return false;
-                };
-                cut.end
-            }
-            // Regions are pointer-only; their edges carry the keyboard controls.
-            TimelineDragTarget::CutMove(_) => return false,
-        };
-        let Some(next_time) = timeline_keyboard_time_for_key(current_time, duration, key) else {
+        let Some(percent) = self.preview_ui.playback.keyboard_percent(target, key) else {
             return false;
         };
-        let percent = next_time / duration;
 
         if target == TimelineDragTarget::Scrub {
-            let (command, _) = self
-                .update_project_playhead(PlayheadChange::Seek(None), |playback| {
-                    playback.seek_once_to_percent(percent)
-                });
-            let changed = self.apply_preview_media_command(command, true, cx);
-            return changed;
+            return self.seek_project_percent(percent, PlayheadChange::Seek(None), cx);
         }
 
         self.apply_preview_timeline_drag(target, percent)
             | self.end_preview_timeline_drag_internal(cx)
-    }
-
-    /// Removes the segment under the playhead, or starts a new one there.
-    pub(super) fn toggle_preview_cut_at_playhead(&mut self) -> bool {
-        let playback = &self.preview_ui.playback;
-        let removing = playback.cut_index_at(playback.current_time()).is_some();
-        let allowed = if removing {
-            self.preview_timeline_enabled()
-        } else {
-            self.preview_cut_enabled()
-        };
-        if !allowed {
-            return false;
-        }
-
-        let Some(cuts) = self.preview_ui.playback.toggle_cut_at_playhead() else {
-            return false;
-        };
-        self.update_selected_config(|config| apply_cut_segments(config, cuts))
-    }
-
-    pub(super) fn skip_preview_seconds(&mut self, seconds: f64, cx: &Context<Self>) -> bool {
-        if !self.preview_timeline_enabled() {
-            return false;
-        }
-        let duration = self.preview_ui.playback.duration();
-        if duration <= 0.0 {
-            return false;
-        }
-        let time = (self.preview_ui.playback.current_time() + seconds).clamp(0.0, duration);
-        let (command, _) = self.update_project_playhead(PlayheadChange::Seek(None), |playback| {
-            playback.seek_once_to_percent(time / duration)
-        });
-        self.apply_preview_media_command(command, true, Some(cx))
     }
 
     pub(super) fn seek_adjacent_clip_start(&mut self, forward: bool, cx: &Context<Self>) -> bool {
@@ -2048,14 +1755,7 @@ impl ScissorsRoot {
         let Some(time) = target else {
             return false;
         };
-        let (command, _) = self.update_project_playhead(PlayheadChange::Seek(None), |playback| {
-            playback.seek_once_to_time(time)
-        });
-        let changed = self.apply_preview_media_command(command, true, Some(cx));
-        if changed {
-            self.reveal_project_playhead();
-        }
-        changed
+        self.seek_project_time(time, PlayheadChange::Seek(None), Some(cx))
     }
 
     pub(super) fn toggle_preview_playback_with_context(&mut self, cx: &Context<Self>) -> bool {
@@ -2068,9 +1768,6 @@ impl ScissorsRoot {
         }
 
         let command = self.preview_ui.playback.toggle_play();
-        if command.play && self.project.enabled {
-            self.reveal_project_playhead();
-        }
         self.apply_preview_media_command(command, true, cx)
     }
 
@@ -2185,10 +1882,24 @@ impl ScissorsRoot {
         precise_seek: bool,
         cx: Option<&Context<Self>>,
     ) -> bool {
-        self.clear_cleanup_preview();
-        self.project.livestream.clear_playing();
+        if command.pause || command.seek_to.is_some() || command.play {
+            self.preview_ui.review.clear();
+        }
+        self.send_preview_media_command(command, precise_seek, cx)
+    }
+
+    /// Transport requests from an active review or a restarted decoder preserve the queue.
+    pub(super) fn send_preview_media_command(
+        &mut self,
+        command: PlaybackMediaCommand,
+        precise_seek: bool,
+        cx: Option<&Context<Self>>,
+    ) -> bool {
         if command.seek_to.is_some() || command.play {
-            self.preview_ui.preview_axis_time = None;
+            self.preview_ui.playback.hover = None;
+            if self.project.enabled {
+                self.reveal_project_playhead();
+            }
         }
         let Some(session) = self.preview_ui.session.clone() else {
             return self.apply_preview_command_to_local_state(command);
@@ -2273,16 +1984,6 @@ impl ScissorsRoot {
         self.dispatch_preview_request(&session, request, cx);
     }
 
-    fn apply_preview_command_to_local_state(&mut self, command: PlaybackMediaCommand) -> bool {
-        if command.pause {
-            self.preview_ui.playback.handle_pause();
-        }
-        if command.play {
-            self.update_project_playhead(PlayheadChange::Play, PreviewPlaybackState::handle_play);
-        }
-        command.pause || command.play || command.seek_to.is_some()
-    }
-
     pub(super) fn preview_timeline_enabled(&self) -> bool {
         if self.project.enabled {
             return !self.is_processing && self.project_duration() > 0.0;
@@ -2292,7 +1993,7 @@ impl ScissorsRoot {
             && self.preview_ui.playback.duration() > 0.0
     }
 
-    fn preview_cut_enabled(&self) -> bool {
+    pub(super) fn preview_cut_enabled(&self) -> bool {
         if self.project.enabled {
             return false;
         }
@@ -2912,7 +2613,7 @@ mod project_selection_tests {
         assert!(root.add_library_clip_on_track("source", 10_000, 2));
         assert!(root.add_library_clip_on_track("source", 20_000, 0));
         assert!(root.add_project_track(TrackKind::Video));
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 30.0, None, None);
         root
     }

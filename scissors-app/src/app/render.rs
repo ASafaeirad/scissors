@@ -80,7 +80,15 @@ impl Render for ScissorsRoot {
             self.preview_crop_render_state(source_metadata.as_ref(), &selected_config_snapshot);
         let preview_overlay = self.preview_overlay_render_state();
         let preview_canvas = self.preview_canvas_render_state();
-        let preview_playback = self.preview_playback_state();
+        let preview_playback = self.source_timeline_snapshot().unwrap_or_else(|| {
+            let mut playback = PreviewPlaybackState::new(false);
+            playback.sync_media(MediaSnapshot {
+                current_time: self.project_playhead_seconds(),
+                duration: self.preview_ui.playback.duration(),
+                paused: !self.preview_ui.playback.is_playing(),
+            });
+            playback
+        });
         let preview_presentation = self.preview_ui.render_presentation;
         let preview_render_image = self.preview_render_image();
         let preview_runtime_error = self.preview_runtime_error();
@@ -227,7 +235,8 @@ impl Render for ScissorsRoot {
                 ),
                 axis_label: self
                     .preview_ui
-                    .preview_axis_time
+                    .playback
+                    .hover
                     .filter(|_| self.preview_ui.preview_axis_enabled)
                     .map(|time| labels::format_timecode(time, frame_rate)),
                 zoom: self.preview_canvas_zoom(),

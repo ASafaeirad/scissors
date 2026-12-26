@@ -1145,7 +1145,7 @@ impl ScissorsRoot {
         self.preview_ui.timeline_snap = controls.snap;
         self.preview_ui.timeline_smart_guides = controls.smart_guides;
         self.preview_ui.preview_axis_enabled = controls.preview_axis;
-        self.preview_ui.preview_axis_time = None;
+        self.preview_ui.playback.hover = None;
         self.preview_ui.project_timeline_view = controls
             .zoom_span_seconds
             .and_then(super::project_timeline::TimelineView::from_saved_span);
@@ -1192,11 +1192,7 @@ impl ScissorsRoot {
         if let Some(selected) = restored.selected {
             self.select_project_clip(&selected);
         }
-        self.preview_ui.project_playhead_seconds = playhead;
         self.init_project_playback(playhead);
-        if self.preview_ui.timeline_zoom_set && playhead > 0.0 {
-            self.reveal_project_playhead();
-        }
         // Compare later edits against what was loaded, not against the file's exact bytes.
         self.project.saved = Some(Arc::new(self.project_snapshot()));
         Some(probe_targets)
@@ -1709,7 +1705,7 @@ mod tests {
         let path = temp_project_path();
         let mut saver = edited_project();
         saver.init_project_playback(11.25);
-        saver.preview_ui.preview_axis_time = Some(3.0);
+        saver.preview_ui.playback.hover = Some(3.0);
         assert!(saver.save_project_to(path.clone()));
         assert!(!saver.project_has_unsaved_changes());
 
@@ -1725,7 +1721,7 @@ mod tests {
             "two sources and two clips are probed again"
         );
         assert_eq!(root.project_snapshot(), saver.project_snapshot());
-        assert!((root.preview_ui.playback.current_time() - 11.25).abs() < f64::EPSILON);
+        assert!((root.displayed_project_time() - 11.25).abs() < f64::EPSILON);
         assert!(!root.preview_ui.playback.is_playing());
         assert_eq!(root.project.library.files().len(), 2);
         let clip = &root.project.clips[1];
@@ -2012,7 +2008,7 @@ mod tests {
         assert!(loaded.preview_ui.timeline_snap);
         assert!(loaded.preview_ui.timeline_smart_guides);
         assert!(!loaded.preview_ui.preview_axis_enabled);
-        assert!(loaded.preview_ui.playback.current_time().abs() < f64::EPSILON);
+        assert!(loaded.displayed_project_time().abs() < f64::EPSILON);
         assert_eq!(
             loaded.project_timeline_view(),
             super::super::project_timeline::TimelineView::fit(0.0)

@@ -72,8 +72,7 @@ fn player(root: &ScissorsRoot, shown: &Shown, draft: &Draft, ui: &mut Ui) -> gpu
             None
         }
     });
-    let playing = |play| root.review().is_some_and(|review| review.is_playing(play));
-    let joining = playing(Play::Joins);
+    let joining = shown.is_playing(Play::Joins);
     let every = Button::new(
         "cleanup-play-joins",
         if joining { "Stop" } else { "Hear every join" },
@@ -95,7 +94,7 @@ fn player(root: &ScissorsRoot, shown: &Shown, draft: &Draft, ui: &mut Ui) -> gpu
     let play = ui.play(
         "cleanup-play-draft",
         "Play draft",
-        playing(Play::Draft),
+        shown.is_playing(Play::Draft),
         ButtonVariant::Tonal,
         |root, _, cx| root.play_draft(cx),
     );

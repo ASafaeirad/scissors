@@ -153,10 +153,10 @@ impl ScissorsRoot {
                 .map_or_else(
                     || match kind {
                         ScissorsTextInputKind::PreviewStartTime => {
-                            format_time(self.preview_ui.playback.start_value())
+                            format_time(self.preview_ui.playback.trim_start())
                         }
                         ScissorsTextInputKind::PreviewEndTime => {
-                            format_time(self.preview_ui.playback.end_value())
+                            format_time(self.preview_ui.playback.trim_end())
                         }
                         _ => unreachable!("matched preview timecode text input variants"),
                     },
@@ -894,7 +894,7 @@ impl ScissorsRoot {
             return false;
         };
 
-        if self.preview_ui.playback_file_id.as_deref() != Some(draft.file_id.as_str())
+        if self.preview_ui.playback.source_id() != Some(draft.file_id.as_str())
             || self
                 .file_queue
                 .file_by_id(&draft.file_id)
@@ -904,33 +904,7 @@ impl ScissorsRoot {
         }
 
         let seconds = parse_time_to_seconds(&draft.value);
-        let duration = self.preview_ui.playback.duration();
-        if !seconds.is_finite() || !duration.is_finite() || duration <= 0.0 {
-            return true;
-        }
-
-        let command = match kind {
-            ScissorsTextInputKind::PreviewStartTime => {
-                let maximum = (self.preview_ui.playback.end_value() - TIMECODE_PRECISION_SECONDS)
-                    .max(0.0)
-                    .min(duration);
-                self.preview_ui
-                    .playback
-                    .set_start_from_input(seconds.clamp(0.0, maximum))
-            }
-            ScissorsTextInputKind::PreviewEndTime => {
-                let minimum = (self.preview_ui.playback.start_value() + TIMECODE_PRECISION_SECONDS)
-                    .min(duration);
-                self.preview_ui
-                    .playback
-                    .set_end_from_input(seconds.clamp(minimum, duration))
-            }
-            _ => unreachable!("matched preview timecode text input variants"),
-        };
-        let Some(command) = command else {
-            return true;
-        };
-        let Some(trim) = self.preview_ui.playback.commit_trim_values() else {
+        let Some((command, trim)) = self.preview_ui.playback.set_trim(kind, seconds) else {
             return true;
         };
 

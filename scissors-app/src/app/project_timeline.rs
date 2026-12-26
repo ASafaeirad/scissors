@@ -113,20 +113,16 @@ impl ScissorsRoot {
             .unwrap_or(30.0);
         let time = ((view.start + fraction * view.span) * fps).floor() / fps;
         let time = time.clamp(0.0, self.project_duration());
-        if self.preview_ui.preview_axis_time == Some(time) {
+        if self.preview_ui.playback.hover == Some(time) {
             return;
         }
-        self.preview_ui.preview_axis_time = Some(time);
-        self.preview_ui
-            .transport
-            .scrub
-            .begin_hover(self.preview_ui.playback.current_time());
-        self.queue_trim_preview_seek(time, Some(cx));
+        let target = self.hover_project_time(time);
+        self.queue_trim_preview_seek(target, Some(cx));
         cx.notify();
     }
 
     fn clear_preview_axis(&mut self, cx: &mut Context<Self>) {
-        if self.preview_ui.preview_axis_time.take().is_some() {
+        if self.preview_ui.playback.hover.take().is_some() {
             self.finish_trim_preview_seek(Some(cx));
             cx.notify();
         }
@@ -153,16 +149,13 @@ impl ScissorsRoot {
     }
 
     fn zoom_project_timeline_from_gesture(&mut self, factor: f64) {
-        let anchor = self
-            .preview_ui
-            .preview_axis_time
-            .unwrap_or_else(|| self.preview_ui.playback.current_time());
+        let anchor = self.edit_project_time();
         self.zoom_project_timeline(factor, Some(anchor));
     }
 
     /// Keep the current zoom and pan only when the playhead is outside the view.
     pub(super) fn reveal_project_playhead(&mut self) {
-        let time = self.preview_ui.playback.current_time();
+        let time = self.displayed_project_time();
         let mut view = self.project_timeline_view();
         if time < view.start || time >= view.start + view.span {
             view.start = view.span.mul_add(-0.1, time).max(0.0);
@@ -233,11 +226,7 @@ impl ScissorsRoot {
         };
         let fraction = timeline_slider_percent_from_bounds(position, bounds);
         let time = self.project_timeline_view().time(fraction);
-        self.seek_project_percent(
-            time / self.preview_ui.playback.duration().max(f64::EPSILON),
-            trigger,
-            Some(cx),
-        )
+        self.preview_timeline_enabled() && self.seek_project_time(time, trigger, Some(cx))
     }
 
     fn drop_library_source(&mut self, source_id: &str, position: Point<Pixels>) -> bool {
@@ -2707,7 +2696,7 @@ mod tests {
         root.read_with(cx, |root, _| {
             assert_eq!(root.project.clips.len(), 2);
             assert!(!root.preview_ui.playback.is_playing());
-            assert!(root.preview_ui.playback.current_time().abs() < 0.001);
+            assert!(root.displayed_project_time().abs() < 0.001);
         });
         root.update(cx, |root, _| {
             // The field holds one phrase: a separator ends a word and starts the next.
@@ -2734,18 +2723,21 @@ mod tests {
         click(cx, "cleanup-play-original");
         root.read_with(cx, |root, _| assert!(root.preview_ui.playback.is_playing()));
         root.update(cx, |root, cx| {
-            root.preview_ui.playback.sync_media(MediaSnapshot {
-                current_time: 3.01,
-                duration: 24.0,
-                paused: false,
-            });
-            root.check_cleanup_preview(cx);
+            root.preview_ui
+                .playback
+                .test_clock_mut()
+                .sync_media(MediaSnapshot {
+                    current_time: 3.01,
+                    duration: 24.0,
+                    paused: false,
+                });
+            root.check_review_preview(cx);
             assert!(!root.preview_ui.playback.is_playing());
         });
         click(cx, "cleanup-keep");
         root.read_with(cx, |root, _| {
             assert!(!root.preview_ui.playback.is_playing());
-            assert!((root.preview_ui.playback.current_time() - 10.0).abs() < 0.001);
+            assert!((root.displayed_project_time() - 10.0).abs() < 0.001);
             assert_eq!(root.project.history.revision, history);
         });
         click(cx, "cleanup-remove");
@@ -2765,11 +2757,11 @@ mod tests {
         click(cx, "cleanup-band-0");
         root.read_with(cx, |root, _| {
             assert!(!root.project.cleanup.open);
-            assert!(root.preview_ui.playback.current_time().abs() < 0.001);
+            assert!(root.displayed_project_time().abs() < 0.001);
         });
         click(cx, "timeline-cleanup-next");
         root.read_with(cx, |root, _| {
-            assert!((root.preview_ui.playback.current_time() - 11.0).abs() < 0.001);
+            assert!((root.displayed_project_time() - 11.0).abs() < 0.001);
         });
         click(cx, "timeline-cleanup-suggestions");
         cx.update(|window, cx| window.draw(cx).clear());
@@ -2803,14 +2795,14 @@ mod tests {
                 let mut root = crate::app::project::tests::project();
                 root.active_view = ActiveView::Workspace;
                 root.add_library_clip("source");
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 10.0, None, None);
                 root.preview_ui.preview_axis_enabled = true;
                 let entry = root.selected_source_metadata_entry();
                 let request = root.selected_preview_runtime_request(&entry).unwrap();
                 root.preview_ui.session =
                     Some(Arc::new(PreviewSession::new_for_test(request.config)));
-                root.preview_ui.playback.handle_play();
+                root.preview_ui.playback.test_clock_mut().handle_play();
                 root
             });
             TimelineTestView { root, focus }
@@ -2827,14 +2819,14 @@ mod tests {
         );
         root.read_with(cx, |root, _| {
             assert!(
-                root.preview_ui.preview_axis_time.is_some(),
+                root.preview_ui.playback.hover.is_some(),
                 "hover axis missing"
             );
             assert!(
                 root.preview_ui.transport.scrub.is_active(),
                 "hover seek missing"
             );
-            assert!(root.preview_ui.playback.current_time().abs() < f64::EPSILON);
+            assert!(root.displayed_project_time().abs() < f64::EPSILON);
         });
         cx.simulate_mouse_move(
             point(
@@ -2844,9 +2836,9 @@ mod tests {
             None,
             Modifiers::default(),
         );
-        assert!(root.read_with(cx, |root, _| root.preview_ui.preview_axis_time.is_some()));
+        assert!(root.read_with(cx, |root, _| root.preview_ui.playback.hover.is_some()));
         cx.simulate_mouse_move(point(px(-10.0), px(-10.0)), None, Modifiers::default());
-        assert!(root.read_with(cx, |root, _| root.preview_ui.preview_axis_time.is_none()));
+        assert!(root.read_with(cx, |root, _| root.preview_ui.playback.hover.is_none()));
     }
 
     #[test]
@@ -2860,7 +2852,7 @@ mod tests {
                 for offset in [0, 10_000, 20_000, 30_000] {
                     assert!(root.add_library_clip_on_track("source", offset, 0));
                 }
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 40.0, None, None);
                 root.preview_ui.project_timeline_view = Some(TimelineView::fit(40.0));
                 root
@@ -2943,7 +2935,7 @@ mod tests {
                 for (offset, track) in [(0, 0), (0, 2), (20_000, 0)] {
                     assert!(root.add_library_clip_on_track("source", offset, track));
                 }
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 30.0, None, None);
                 root.preview_ui.project_timeline_view = Some(TimelineView::fit(30.0));
                 root
@@ -2968,7 +2960,7 @@ mod tests {
             assert!(ids.contains(&root.project.clips[0].id));
             assert!(ids.contains(&root.project.clips[1].id));
             assert!(root.preview_ui.timeline_marquee.is_none());
-            assert!(root.preview_ui.playback.current_time().abs() < f64::EPSILON);
+            assert!(root.displayed_project_time().abs() < f64::EPSILON);
         });
 
         root.update(cx, |root, _| {
@@ -2988,14 +2980,14 @@ mod tests {
                 root.selected_project_clip_ids(),
                 [root.project.clips[1].id.clone()].into()
             );
-            assert!(root.preview_ui.playback.current_time().abs() < f64::EPSILON);
+            assert!(root.displayed_project_time().abs() < f64::EPSILON);
         });
 
         drag(cx, start, end);
         cx.simulate_click(start, Modifiers::default());
         root.read_with(cx, |root, _| {
             assert!(root.selected_project_clip_ids().is_empty());
-            assert!((root.preview_ui.playback.current_time() - 15.0).abs() < 0.01);
+            assert!((root.displayed_project_time() - 15.0).abs() < 0.01);
         });
     }
 
@@ -3008,7 +3000,7 @@ mod tests {
                 let mut root = crate::app::project::tests::project();
                 root.active_view = ActiveView::Workspace;
                 root.add_library_clip("source");
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 10.0, None, None);
                 root
             });
@@ -3043,7 +3035,7 @@ mod tests {
                 let mut root = crate::app::project::tests::project();
                 root.active_view = ActiveView::Workspace;
                 root.add_library_clip("source");
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 10.0, None, None);
                 root
             });
@@ -3118,10 +3110,14 @@ mod tests {
     fn revealing_playhead_pans_only_when_outside_the_visible_range() {
         let mut root = crate::app::project::tests::project();
         assert!(root.add_library_clip("source"));
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
-        let _ = root.preview_ui.playback.seek_to_percent(0.5);
-        let time = root.preview_ui.playback.current_time();
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_to_percent(0.5);
+        let time = root.displayed_project_time();
         assert!(time > 0.0);
         for start in [0.0, time + 2.0, time - 1.0] {
             let view = TimelineView { start, span: 1.0 };
@@ -3147,15 +3143,19 @@ mod tests {
             root.preview_ui.timeline_snap = true;
             assert!(root.add_library_clip("source"));
             assert!(root.add_library_clip("source"));
-            root.preview_ui.playback =
+            *root.preview_ui.playback.test_clock_mut() =
                 preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
-            let _ = root.preview_ui.playback.seek_once_to_percent(0.6);
+            let _ = root
+                .preview_ui
+                .playback
+                .test_clock_mut()
+                .seek_once_to_percent(0.6);
             let view = TimelineView { start, span: 1.0 };
             root.preview_ui.project_timeline_view = Some(view);
 
             assert!(root.cut_project_track_at_playhead(leading));
 
-            let time = root.preview_ui.playback.current_time();
+            let time = root.displayed_project_time();
             assert!((time - expected_time).abs() < 0.001);
             let revealed = root.project_timeline_view();
             assert!((revealed.span - view.span).abs() < f64::EPSILON);
@@ -3696,7 +3696,7 @@ mod tests {
             let root = cx.new(|_| {
                 let mut root = ScissorsRoot::new();
                 root.apply_visual_fixture(Some(VisualFixture::ProjectTimeline));
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 6.0, None, None);
                 root
             });
@@ -3728,7 +3728,7 @@ mod tests {
                 point(bounds.left() + bounds.size.width * fraction, y),
                 Modifiers::default(),
             );
-            let time = root.read_with(cx, |root, _| root.preview_ui.playback.current_time());
+            let time = root.read_with(cx, |root, _| root.displayed_project_time());
             assert!(
                 f64::from(fraction)
                     .mul_add(-root.read_with(cx, |root, _| root.project_duration()), time)
@@ -3768,7 +3768,7 @@ mod tests {
                 assert!(root.add_project_track(TrackKind::Video));
                 let lower = root.project.clips[0].id.clone();
                 assert!(root.select_project_clip(&lower));
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 30.0, None, None);
                 root.preview_ui.project_timeline_view = Some(TimelineView::fit(30.0));
                 root
@@ -3810,7 +3810,7 @@ mod tests {
                     selected.map(|index| root.project.clips[index].id.as_str()),
                     "selection at {time}s"
                 );
-                assert!((root.preview_ui.playback.current_time() - f64::from(time)).abs() < 0.01);
+                assert!((root.displayed_project_time() - f64::from(time)).abs() < 0.01);
             });
         }
     }
@@ -4211,7 +4211,7 @@ mod tests {
             let root = cx.new(|_| {
                 let mut root = ScissorsRoot::new();
                 root.apply_visual_fixture(Some(VisualFixture::ProjectTimeline));
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 8.0, None, None);
                 root
             });
@@ -4238,7 +4238,11 @@ mod tests {
         };
         root.update(cx, |root, _| {
             root.preview_ui.project_timeline_view = Some(initial_view);
-            let _ = root.preview_ui.playback.seek_once_to_percent(0.5);
+            let _ = root
+                .preview_ui
+                .playback
+                .test_clock_mut()
+                .seek_once_to_percent(0.5);
         });
         let position = bounds.center();
         cx.simulate_event(ScrollWheelEvent {
@@ -4256,7 +4260,7 @@ mod tests {
         let axis_time = wheel_view.time(0.75);
         root.update(cx, |root, _| {
             root.preview_ui.preview_axis_enabled = true;
-            root.preview_ui.preview_axis_time = Some(axis_time);
+            root.preview_ui.playback.hover = Some(axis_time);
         });
         cx.simulate_event(PinchEvent {
             position,
@@ -4269,9 +4273,9 @@ mod tests {
         cx.simulate_click(position, Modifiers::default());
         root.read_with(cx, |root, _| {
             assert!(
-                (root.preview_ui.playback.current_time() - pinch_view.time(0.5)).abs() < 0.01,
+                (root.displayed_project_time() - pinch_view.time(0.5)).abs() < 0.01,
                 "actual {}, expected {}, bounds {:?}",
-                root.preview_ui.playback.current_time(),
+                root.displayed_project_time(),
                 pinch_view.time(0.5),
                 root.preview_ui.timeline_track_bounds
             );

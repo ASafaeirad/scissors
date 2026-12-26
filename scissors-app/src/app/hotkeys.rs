@@ -257,14 +257,17 @@ mod tests {
             let root = cx.new(|_| {
                 let mut root = ScissorsRoot::new();
                 root.apply_preview_ready_fixture();
-                root.preview_ui.playback = crate::app::preview_playback_state(
+                *root.preview_ui.playback.test_clock_mut() = crate::app::preview_playback_state(
                     crate::app::PreviewMediaKind::Video,
                     90.4,
                     None,
                     None,
                 );
                 let cuts = root.selected_config().unwrap().cut_segments.clone();
-                root.preview_ui.playback.sync_cut_segments(&cuts);
+                root.preview_ui
+                    .playback
+                    .test_clock_mut()
+                    .sync_cut_segments(&cuts);
                 root
             });
             let subscription = cx.observe(&root, |_, _, cx| cx.notify());
@@ -445,10 +448,77 @@ mod tests {
     }
 
     #[test]
+    fn source_edit_shortcuts_cut_at_the_shown_project_time() {
+        for (key, overlay, speed, seek) in [
+            ("x", false, 1.0, None),
+            ("q", false, 1.0, None),
+            ("e", false, 1.0, None),
+            ("x", true, 1.0, None),
+            ("x", false, 2.0, Some(6.0)),
+        ] {
+            let mut app = TestAppContext::single();
+            let (root, cx) = preview_window(&mut app);
+            root.update(cx, |root, cx| {
+                *root = crate::app::project::tests::project();
+                root.active_view = crate::app::ActiveView::Workspace;
+                assert!(root.add_library_clip_at("source", 2_000));
+                let id = root.project.clips[0].id.clone();
+                if seek.is_some() {
+                    assert!(root.set_project_clip_speed(&id, speed));
+                }
+                root.init_project_playback(if seek.is_some() { 3.0 } else { 7.0 });
+                if overlay {
+                    root.preview_ui
+                        .overlay
+                        .set_overlay_from_path("/tmp/logo.png", false);
+                    root.preview_ui.overlay.apply_overlay_edit();
+                    assert!(root.trigger_selected_overlay());
+                    assert!(root.preview_ui.overlay.overlay_mode());
+                } else {
+                    assert!(root.toggle_selected_crop_mode());
+                }
+                root.sync_preview_playback_for_selection(
+                    Some(&id),
+                    root.selected_source_metadata().as_ref(),
+                    &root.selected_config().unwrap().clone(),
+                    cx,
+                );
+                if let Some(time) = seek {
+                    let _ = root
+                        .preview_ui
+                        .playback
+                        .test_clock_mut()
+                        .seek_once_to_time(time);
+                }
+                cx.notify();
+            });
+            draw(cx);
+            focus(&root, PREVIEW_SEEK_FOCUS_ID, cx);
+            let shown = root.read_with(cx, |root, _| root.displayed_project_time());
+            let expected = if seek.is_some() { 5_000 } else { 7_000 };
+            assert_eq!(
+                std::time::Duration::from_secs_f64(shown).as_millis(),
+                u128::from(expected)
+            );
+            cx.simulate_keystrokes(key);
+            root.read_with(cx, |root, _| match key {
+                "x" => assert_eq!(root.project.clips[1].offset_millis, expected),
+                "q" => {
+                    assert_eq!(root.project.clips[0].offset_millis, expected);
+                    assert!((root.displayed_project_time() - shown).abs() < 0.001);
+                    assert!((root.preview_ui.playback.source_seconds() - 5.0).abs() < 0.001);
+                }
+                "e" => assert!((root.project_duration() - shown).abs() < 0.001),
+                _ => unreachable!(),
+            });
+        }
+    }
+
+    #[test]
     fn focused_timeline_arrow_keys_seek() {
         let mut app = TestAppContext::single();
         let (root, cx) = preview_window(&mut app);
-        let before = root.read_with(cx, |root, _| root.preview_ui.playback.current_time());
+        let before = root.read_with(cx, |root, _| root.preview_ui.playback.source_seconds());
         focus(&root, PREVIEW_SEEK_FOCUS_ID, cx);
         cx.update(|window, cx| {
             root.update(cx, |root, cx| {
@@ -462,7 +532,7 @@ mod tests {
         });
         draw(cx);
         cx.simulate_keystrokes("right");
-        assert!(root.read_with(cx, |root, _| root.preview_ui.playback.current_time()) > before);
+        assert!(root.read_with(cx, |root, _| root.preview_ui.playback.source_seconds()) > before);
     }
 
     #[test]
@@ -589,7 +659,7 @@ mod tests {
 
         root.update(cx, |root, _| {
             root.settings_ui.is_present = false;
-            root.preview_ui.playback = crate::app::preview_playback_state(
+            *root.preview_ui.playback.test_clock_mut() = crate::app::preview_playback_state(
                 crate::app::PreviewMediaKind::Video,
                 0.0,
                 None,

@@ -398,12 +398,7 @@ impl ScissorsRoot {
             }
             _ => {}
         }
-        self.preview_ui.project_playhead_seconds = time;
-        self.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: time,
-            duration: self.project_duration(),
-            paused: true,
-        });
+        self.init_project_playback(time);
     }
 
     /// The Persian talk: its transcript, or back on the editor's timeline, zoomed in on a filler
@@ -445,11 +440,7 @@ impl ScissorsRoot {
             review.session.move_edge(index, false, end + 0.1, &rules);
             self.preview_ui.project_timeline_view =
                 project_timeline::TimelineView::from_saved_span(40.0);
-            self.preview_ui.playback.sync_media(MediaSnapshot {
-                current_time: start,
-                duration: self.project_duration(),
-                paused: true,
-            });
+            self.init_project_playback(start);
         }
         self.project.cleanup.stage = Stage::Reviewing(Box::new(review));
     }

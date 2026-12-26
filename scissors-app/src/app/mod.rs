@@ -36,6 +36,7 @@ mod project_timeline;
 mod project_tracks;
 mod render;
 mod review_job;
+mod review_playback;
 mod review_ui;
 mod runtime;
 mod settings_actions;
@@ -331,8 +332,6 @@ struct PreviewUiState {
     overlay_image_dimensions: Option<PreviewOverlayImageDimensions>,
     /// The overlay controls are open although no image is chosen yet.
     overlay_picker: bool,
-    /// Where the clip's own file opens for a crop or overlay edit, in its seconds.
-    source_edit_position: Option<f64>,
     timeline_marquee: Option<timeline_marquee::Marquee>,
     timeline_track_bounds: Option<Bounds<Pixels>>,
     project_timeline_view: Option<project_timeline::TimelineView>,
@@ -350,11 +349,8 @@ struct PreviewUiState {
     /// before it open until the pointer is released, so the trim stays visible.
     timeline_open_gap: Option<(String, timeline_edit::EditGesture)>,
     preview_axis_enabled: bool,
-    preview_axis_time: Option<f64>,
-    playback_file_id: Option<String>,
-    /// Project time retained while the preview shows an individual source.
-    project_playhead_seconds: f64,
-    playback: PreviewPlaybackState,
+    playback: project_playhead::Playhead,
+    review: review_playback::Queue,
     /// How fast the editor watches the preview. It never changes the edit.
     playback_rate: f64,
     active_preview_dimensions: Option<PreviewRuntimeDimensions>,
@@ -390,7 +386,6 @@ impl Default for PreviewUiState {
             pending_overlay_dimensions_key: None,
             overlay_image_dimensions: None,
             overlay_picker: false,
-            source_edit_position: None,
             timeline_marquee: None,
             timeline_track_bounds: None,
             project_timeline_view: None,
@@ -401,10 +396,8 @@ impl Default for PreviewUiState {
             timeline_guides: Vec::new(),
             timeline_open_gap: None,
             preview_axis_enabled: false,
-            preview_axis_time: None,
-            playback_file_id: None,
-            project_playhead_seconds: 0.0,
-            playback: PreviewPlaybackState::new(false),
+            playback: project_playhead::Playhead::default(),
+            review: review_playback::Queue::default(),
             playback_rate: 1.0,
             active_preview_dimensions: None,
             preview_dimensions_debounce_until: None,
