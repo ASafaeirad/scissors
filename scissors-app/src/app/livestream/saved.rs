@@ -6,7 +6,7 @@ use super::{
     model::{Cut, Fix, Id, Section, Term},
     scan::Notes,
 };
-use crate::app::{cleanup::model::Word, project::ClipPlacement};
+use crate::app::{footage::Word, project::ClipPlacement};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 
@@ -91,23 +91,8 @@ impl Livestream {
             term,
             join,
         } = self.place;
-        let mut descendants: Vec<_> = job
-            .layout
-            .descendants
-            .iter()
-            .filter_map(|(child, parent)| {
-                Some((
-                    *indices.get(child.as_str())?,
-                    job.layout
-                        .clips
-                        .iter()
-                        .position(|clip| &clip.id == parent)?,
-                ))
-            })
-            .collect();
-        descendants.sort_unstable();
         Some(SavedLivestream {
-            descendants,
+            descendants: job.layout.saved_descendants(&indices),
             applied_speed: self.applied_speed,
             clips: job
                 .layout
@@ -205,11 +190,7 @@ impl SavedLivestream {
                 })
                 .collect(),
         );
-        for (child, source) in self.descendants {
-            let child = &clips.get(child)?.placement.id;
-            let source = &layout.clips.get(source)?.id;
-            layout.descendants.insert(child.clone(), source.clone());
-        }
+        layout.restore_descendants(self.descendants, clips)?;
         let mut edit = Edit {
             words: self.words,
             fixes: self.fixes,

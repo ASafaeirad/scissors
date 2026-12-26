@@ -10,6 +10,9 @@ use scissors_core::types::TimelineSource;
 use std::{cell::Cell, rc::Rc};
 
 mod audio_link;
+mod reviewed_cuts;
+
+pub(super) use reviewed_cuts::{CutRefusal, Review};
 
 pub(super) use audio_link::{AudioLink, UnlinkedAudio, audio_link};
 
@@ -158,9 +161,9 @@ pub(super) enum TimelineEdit<'a> {
 )]
 pub(super) struct TimelineEditor<'a> {
     clips: &'a mut ProjectClips,
-    livestream: &'a mut super::livestream::Livestream,
-    cleanup_selection: &'a mut Option<std::collections::HashSet<String>>,
+    lineage: footage::Lineage<'a>,
     tracks: &'a mut Tracks,
+    review_layout: &'a mut Option<footage::refresh::V1>,
     history: &'a mut TimelineHistory,
     file_queue: &'a mut FileQueue,
     source_metadata: &'a mut SourceMetadataStore,
@@ -186,9 +189,12 @@ impl ScissorsRoot {
         let playhead = self.edit_project_time();
         TimelineEditor {
             clips: &mut self.project.clips,
-            livestream: &mut self.project.livestream,
-            cleanup_selection: &mut self.project.cleanup.selection,
+            lineage: footage::Lineage {
+                cleanup: &mut self.project.cleanup,
+                livestream: &mut self.project.livestream,
+            },
             tracks: &mut self.project.tracks,
+            review_layout: &mut self.project.review_layout,
             history: &mut self.project.history,
             file_queue: &mut self.file_queue,
             source_metadata: &mut self.source_metadata,
@@ -209,6 +215,16 @@ impl ScissorsRoot {
 }
 
 impl TimelineEditor<'_> {
+    fn refit_reviews(&mut self) {
+        self.lineage.refit(
+            self.review_layout,
+            self.clips,
+            self.tracks,
+            self.file_queue,
+            self.source_metadata,
+        );
+    }
+
     pub(super) fn apply(&mut self, edit: TimelineEdit<'_>) -> bool {
         self.apply_grouped(edit, None)
     }
@@ -343,284 +359,9 @@ impl TimelineEditor<'_> {
             if let Some(gesture) = gesture {
                 gesture.0.set(Some(self.history.revision));
             }
+            self.refit_reviews();
         }
         true
-    }
-
-    /// Apply reviewed cuts as one edit. Use the scanned layout for gap lengths and
-    /// source ids, even after a split gives the remaining footage a new id.
-    pub(super) fn remove_suggestions(&mut self, items: &[cleanup::model::Suggestion]) -> usize {
-        if items.is_empty() || !self.main_track_ready() {
-            return 0;
-        }
-        let before = self.snapshot();
-        let applied = self.cut_main_track(items, false);
-        if applied > 0 {
-            self.history.push(before);
-        }
-        applied
-    }
-
-    /// Whether every clip on the main track is loaded and may change.
-    fn main_track_ready(&self) -> bool {
-        let primary = self.tracks.primary();
-        !self.is_processing
-            && !self.export_open
-            && !self.tracks[primary].locked
-            && self
-                .clips
-                .iter()
-                .filter(|clip| clip.track == primary)
-                .all(|clip| self.source_metadata.metadata_for(&clip.id).is_some())
-    }
-
-    /// Applies a livestream draft to the main track as one undoable edit: retimes the reviewed
-    /// clips, cuts `items`, and fades where sections meet. `starts` holds each section's clip and
-    /// source second, before any cut. Returns how many of `items` were cut.
-    pub(super) fn apply_draft(
-        &mut self,
-        items: &[cleanup::model::Suggestion],
-        speed: f64,
-        reviewed: &std::collections::HashSet<String>,
-        starts: &[(String, f64)],
-    ) -> usize {
-        use cleanup::model::main_track;
-
-        if items.is_empty() || !self.main_track_ready() {
-            return 0;
-        }
-        let before = self.snapshot();
-        if self.clips.iter().any(|clip| {
-            reviewed.contains(&clip.id) && !(0.5..=20.0).contains(&(clip.speed * speed))
-        }) {
-            return 0;
-        }
-        let selection = self.cleanup_selection.clone();
-        if (speed - 1.0).abs() > f64::EPSILON {
-            self.retime_main_track(speed, reviewed);
-        }
-        let primary = self.tracks.primary();
-        let sources = self.project_timeline_clips();
-        let track = main_track(&sources, primary);
-        let cuts: Vec<_> = items
-            .iter()
-            .filter_map(|item| item.position(&track))
-            .collect();
-        let joins: Vec<f64> = starts
-            .iter()
-            .filter_map(|(id, time)| {
-                let (_, source) = sources.iter().find(|(clip, _)| clip.id == *id)?;
-                let at = scissors_core::clip_time::project_time(source, *time);
-                let removed: f64 = cuts
-                    .iter()
-                    .map(|&(from, to)| (at.min(to) - from).max(0.0))
-                    .sum();
-                Some(at - removed)
-            })
-            .collect();
-        let applied = self.cut_main_track(items, true);
-        if applied != items.len() {
-            *self.cleanup_selection = selection;
-            self.restore_snapshot(before);
-            return 0;
-        }
-        for time in joins {
-            self.fade_main_track(time);
-        }
-        self.history.push(before);
-        applied
-    }
-
-    /// Plays the reviewed clips faster and closes up what that frees, keeping existing gaps.
-    fn retime_main_track(&mut self, speed: f64, reviewed: &std::collections::HashSet<String>) {
-        use cleanup::model::{gap_start, main_track};
-
-        let primary = self.tracks.primary();
-        let track = main_track(&self.project_timeline_clips(), primary);
-        let mut end = 0;
-        for (index, clip) in track.iter().enumerate() {
-            let gap = clip.offset.saturating_sub(gap_start(&track, index));
-            let position = self.clips.iter().position(|p| p.id == clip.id).unwrap();
-            let placement = self.clips.placement_mut(position);
-            if reviewed.contains(&clip.id) {
-                placement.speed *= speed;
-            }
-            placement.offset_millis = end + gap;
-            let sources = self.project_timeline_clips();
-            let (_, source) = sources.iter().find(|(p, _)| p.id == clip.id).unwrap();
-            end += gap + scissors_core::clip_time::duration_millis(source);
-        }
-    }
-
-    /// Fades the main track down to `time` and up from it, splitting the clip there if needed.
-    fn fade_main_track(&mut self, time: f64) {
-        /// How close a cut has to be to a section's start to carry its fade.
-        const SEAM: f64 = 0.1;
-        /// Milliseconds on either side of the seam.
-        const FADE: u64 = 250;
-
-        let primary = self.tracks.primary();
-        let seconds = |millis| std::time::Duration::from_millis(millis).as_secs_f64();
-        let mut clips: Vec<_> = self
-            .project_timeline_clips()
-            .into_iter()
-            .filter(|(clip, _)| clip.track == primary)
-            .collect();
-        clips.sort_by_key(|(clip, _)| clip.offset_millis);
-        let Some(at) = clips.iter().rposition(|(clip, source)| {
-            let start = seconds(clip.offset_millis);
-            let end = start + scissors_core::clip_time::duration_seconds(source);
-            start <= time + SEAM && time + SEAM < end
-        }) else {
-            return;
-        };
-        let (clip, source) = &clips[at];
-        let index = self.clips.iter().position(|p| p.id == clip.id).unwrap();
-        if (seconds(clip.offset_millis) - time).abs() <= SEAM {
-            if at > 0 {
-                let previous = &clips[at - 1].0.id;
-                let left = self.clips.iter().position(|p| p.id == *previous).unwrap();
-                self.clips.placement_mut(left).fades.1 = FADE;
-                self.clips.placement_mut(index).fades.0 = FADE;
-            }
-            return;
-        }
-        let split = format_time(scissors_core::clip_time::source_time(source, time));
-        let offset = crate::numeric::rounded_f64_to_u64(time * 1000.0);
-        let ending = clip.fades.1;
-        if self.split_clip(index, offset, split.clone(), split) {
-            self.clips.placement_mut(index).fades.1 = FADE;
-            self.clips.placement_mut(index + 1).fades = (FADE, ending);
-        }
-    }
-
-    /// Cuts `items` from the main track without recording an undo step.
-    fn cut_main_track(&mut self, items: &[cleanup::model::Suggestion], draft: bool) -> usize {
-        use cleanup::model::{Finding, gap_start, main_track};
-
-        let primary = self.tracks.primary();
-        let sources = self.project_timeline_clips();
-        let track = main_track(&sources, primary);
-        let mut applied = 0;
-        let mut shift = 0;
-        for (i, clip) in track.iter().enumerate() {
-            let index = self.clips.iter().position(|p| p.id == clip.id).unwrap();
-            let suggestions = items.iter().filter(|item| item.clip == clip.id);
-            let gap = clip.offset.saturating_sub(gap_start(&track, i));
-            if gap > 0 && suggestions.clone().any(|item| item.finding == Finding::Gap) {
-                shift += gap;
-                applied += 1;
-            }
-            // Reconcile would also close gaps the reviewer explicitly kept.
-            self.clips.placement_mut(index).offset_millis = clip.offset.saturating_sub(shift);
-            if !draft && clip.stream.is_none() {
-                continue;
-            }
-            let ranges = suggestions.filter_map(|item| match item.finding {
-                Finding::Audio { start, end, .. } if item.position(&track).is_some() => {
-                    Some((start, end))
-                }
-                _ => None,
-            });
-            let (_, source) = sources.iter().find(|(p, _)| p.id == clip.id).unwrap();
-            let ranges: Vec<_> = ranges.collect();
-            if draft
-                && !ranges.is_empty()
-                && clip.ranges.iter().all(|&(left, right)| {
-                    let mut cursor = left;
-                    for &(start, end) in &ranges {
-                        if start <= cursor + 1e-6 {
-                            cursor = cursor.max(end);
-                        }
-                    }
-                    cursor >= right - 1e-6
-                })
-                && self.remove_instance(&clip.id)
-            {
-                applied += ranges.len();
-                shift += clip.length;
-                if let Some(selection) = self.cleanup_selection.as_mut() {
-                    selection.remove(&clip.id);
-                }
-                continue;
-            }
-            let (count, removed) = self.cut_speech_ranges(index, source, ranges.into_iter());
-            applied += count;
-            shift += removed;
-        }
-        applied
-    }
-
-    /// Keep the two sides of each interior cut as adjoining, independently trimmable
-    /// clips. Measure the actual trimmed pieces so speed and existing cuts are honored.
-    fn cut_speech_ranges(
-        &mut self,
-        mut index: usize,
-        source: &TimelineSource,
-        ranges: impl Iterator<Item = (f64, f64)>,
-    ) -> (usize, u64) {
-        use scissors_core::clip_time::duration_millis;
-
-        let mut ranges = ranges.peekable();
-        if ranges.peek().is_none()
-            || scissors_core::cuts::validate_cut_segments(&source.config).is_err()
-        {
-            return (0, 0);
-        }
-        let mut tail = source.clone();
-        let original = duration_millis(source);
-        let mut remaining = original;
-        let mut kept = 0;
-        let mut applied = 0;
-        let mut cursor = 0.0;
-        while let Some((start, mut end)) = ranges.next() {
-            if start < cursor {
-                continue;
-            }
-            // Adjacent removals share a single seam, including at the end of a clip.
-            let mut count = 1;
-            while let Some((_, next_end)) = ranges.next_if(|&(next, _)| (next - end).abs() < 1e-9) {
-                end = next_end;
-                count += 1;
-            }
-            let left_end = format_time(start);
-            let right_start = format_time(end);
-            tail.config.end_time = Some(left_end.clone());
-            let left = duration_millis(&tail);
-            tail.config.end_time.clone_from(&source.config.end_time);
-            let old_start = tail.config.start_time.replace(right_start.clone());
-            let right = duration_millis(&tail);
-            if left + right >= remaining || kept + left + right < 50 || left + right == 0 {
-                tail.config.start_time = old_start;
-                continue;
-            }
-
-            let clip = &self.clips[index];
-            if left == 0 {
-                self.file_queue
-                    .file_by_id_mut(&clip.id)
-                    .unwrap()
-                    .config
-                    .start_time = Some(right_start);
-            } else if right == 0 {
-                self.file_queue
-                    .file_by_id_mut(&clip.id)
-                    .unwrap()
-                    .config
-                    .end_time = Some(left_end);
-            } else {
-                let offset = clip.offset_millis.saturating_add(left);
-                if !self.split_clip(index, offset, left_end, right_start) {
-                    break;
-                }
-                index += 1;
-            }
-            applied += count;
-            kept += left;
-            remaining = right;
-            cursor = end;
-        }
-        (applied, original - (kept + remaining))
     }
 
     fn next_file_id(&mut self) -> String {
@@ -773,6 +514,7 @@ impl TimelineEditor<'_> {
         } else {
             self.history.revision = self.history.revision.wrapping_add(1);
         }
+        self.refit_reviews();
         true
     }
 
@@ -911,12 +653,7 @@ impl TimelineEditor<'_> {
         };
         let left_id = right.id.clone();
         file.id = self.next_file_id();
-        if let Some(selection) = &mut self.cleanup_selection
-            && selection.contains(&left_id)
-        {
-            selection.insert(file.id.clone());
-        }
-        self.livestream.record_split(&left_id, &file.id);
+        self.lineage.record_split(&left_id, &file.id);
         file.config.start_time = Some(right_start);
         right.offset_millis = offset;
         // The fades stay at the outer edges.
@@ -1245,7 +982,10 @@ impl TimelineEditor<'_> {
 
     fn snapshot(&self) -> TimelineSnapshot {
         TimelineSnapshot {
-            draft_speed: (self.livestream.generation, self.livestream.applied_speed),
+            draft_speed: (
+                self.lineage.livestream.generation,
+                self.lineage.livestream.applied_speed,
+            ),
             workspace: self.clips.capture(self.file_queue, self.source_metadata),
             tracks: self.tracks.clone(),
             selected: self.file_queue.selected_file_id().map(str::to_string),
@@ -1263,6 +1003,7 @@ impl TimelineEditor<'_> {
         self.history.redo.push(current);
         self.history.revision = self.history.revision.wrapping_add(1);
         self.restore_snapshot(snapshot);
+        self.refit_reviews();
         true
     }
 
@@ -1277,12 +1018,13 @@ impl TimelineEditor<'_> {
         self.history.undo.push(current);
         self.history.revision = self.history.revision.wrapping_add(1);
         self.restore_snapshot(snapshot);
+        self.refit_reviews();
         true
     }
 
     fn restore_snapshot(&mut self, snapshot: TimelineSnapshot) {
-        if snapshot.draft_speed.0 == self.livestream.generation {
-            self.livestream.applied_speed = snapshot.draft_speed.1;
+        if snapshot.draft_speed.0 == self.lineage.livestream.generation {
+            self.lineage.livestream.applied_speed = snapshot.draft_speed.1;
         }
         self.clips
             .restore(snapshot.workspace, self.file_queue, self.source_metadata);

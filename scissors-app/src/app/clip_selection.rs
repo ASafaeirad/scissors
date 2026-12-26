@@ -275,6 +275,11 @@ impl ScissorsRoot {
                 queued = true;
             }
         }
+        // With a saved review, a shortcut may act on any selected clip before
+        // the next frame. Finish the batch before returning control to it.
+        if queued && (self.project.cleanup.follows_v1() || self.project.livestream.follows_v1()) {
+            self.flush_clip_settings();
+        }
         changed || queued
     }
 

@@ -1174,6 +1174,7 @@ impl ScissorsRoot {
         self.project.history.clear();
         self.project.cleanup = restored.cleanup;
         self.project.livestream = restored.livestream;
+        self.review_installed();
         self.project.output = restored.output;
         self.project.output_name = restored.output_name;
         self.project.enabled = true;

@@ -2624,7 +2624,6 @@ mod tests {
     impl Render for TimelineTestView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.root.update(cx, |root, cx| {
-                root.sync_cleanup_layout();
                 let state = root.project_render_state(cx).unwrap();
                 let seek = root.ensure_focus(
                     super::super::ScissorsFocusKey::Control(
@@ -2748,9 +2747,7 @@ mod tests {
         root.update(cx, |root, cx| {
             let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
             root.replace_project(path, saved).unwrap();
-            for clip in root.project.clips.iter() {
-                root.source_metadata.mark_ready(&clip.id, metadata.clone());
-            }
+            root.complete_clip_probes(&metadata);
             cx.notify();
         });
         // The review waits on the timeline: a band selects its suggestion, the bar steps.

@@ -3,7 +3,6 @@
 //! it stays off the timeline until Apply writes the draft as one undoable edit.
 mod analysis;
 mod fixture;
-pub(super) mod layout;
 pub(super) mod machine;
 mod menu;
 pub(super) mod model;
@@ -13,12 +12,11 @@ mod scan;
 mod screen;
 
 use super::{
-    cleanup::model::{MainClip, Suggestion, main_track},
+    footage::{Layout, MainClip, Suggestion, Timeline, main_track},
     project_playhead::PlayheadChange,
     *,
 };
 use input::LivestreamField;
-use layout::{Layout, Timeline};
 use model::{Answer, Cut, Decision, Edit, Id, Section, SectionView};
 use scan::Job;
 use std::collections::HashSet;
@@ -198,6 +196,7 @@ struct Applied {
 pub(super) struct Livestream {
     /// Shown full screen instead of the editor. A scan continues while it's hidden.
     pub(super) open: bool,
+    cut_error: Option<String>,
     /// Choosing recordings for a new scan. The saved review stays until that scan starts.
     setup: bool,
     place: Place,
@@ -225,7 +224,6 @@ pub(super) struct Livestream {
     /// Recording ranges that no longer play.
     removed: Vec<(f64, f64)>,
     needs_rescan: bool,
-    synced: Option<u64>,
     // Review
     filter: Filter,
     list: Filter,
@@ -251,6 +249,22 @@ pub(super) struct Livestream {
 }
 
 impl Livestream {
+    pub(super) const fn follows_v1(&self) -> bool {
+        self.job.is_some()
+    }
+
+    pub(super) fn refit(&mut self, track: &[MainClip]) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let timeline = Timeline {
+            scanned: &job.layout,
+            track,
+        };
+        self.needs_rescan = timeline.needs_rescan();
+        self.removed = timeline.removed();
+    }
+
     fn previews_edited_section(&self, view: &model::SectionView) -> bool {
         match self.screen() {
             Screen::Review => self.finished,
@@ -259,21 +273,8 @@ impl Livestream {
         }
     }
 
-    pub(super) fn record_split(&mut self, left: &str, right: &str) {
-        let Some(job) = self.job.as_mut() else { return };
-        let layout = &job.layout;
-        let origin = layout.descendants.get(left).cloned().or_else(|| {
-            layout
-                .clips
-                .iter()
-                .any(|clip| clip.id == left)
-                .then(|| left.to_owned())
-        });
-        if let Some(origin) = origin {
-            Arc::make_mut(&mut job.layout)
-                .descendants
-                .insert(right.to_owned(), origin);
-        }
+    pub(super) fn scanned_layout(&mut self) -> Option<&mut Arc<Layout>> {
+        Some(&mut self.job.as_mut()?.layout)
     }
 
     fn multiplier(&self) -> f64 {
@@ -372,7 +373,7 @@ impl Livestream {
             .and_then(|edit| edit.cut(id))
             .is_some_and(|cut| {
                 let (start, end) = cut.range();
-                end - start - model::covered(&self.removed, start, end) <= 0.1
+                end - start - footage::covered(&self.removed, start, end) <= 0.1
             })
     }
 
@@ -459,35 +460,16 @@ impl Livestream {
 impl ScissorsRoot {
     // ---- The main track
 
-    fn livestream_track(&self) -> Vec<MainClip> {
-        main_track(
+    fn livestream_track(&self) -> std::borrow::Cow<'_, [MainClip]> {
+        // A new scan can be configured before either review exists. Once one
+        // does, playback, the scrub lane and the draft all read the same V1.
+        if let Some(layout) = &self.project.review_layout {
+            return std::borrow::Cow::Borrowed(&layout.track);
+        }
+        std::borrow::Cow::Owned(main_track(
             &self.project_timeline_clips(),
             self.project.tracks.primary(),
-        )
-    }
-
-    /// Notices edits made on the timeline since the scan. Cheap unless something changed.
-    fn sync_livestream(&mut self) {
-        let revision = self.project.history.revision;
-        if self.project.livestream.job.is_none()
-            || self.project.livestream.synced == Some(revision)
-            || self.cleanup_loading()
-        {
-            return;
-        }
-        self.flush_clip_settings();
-        let track = self.livestream_track();
-        let livestream = &mut self.project.livestream;
-        let Some(job) = &livestream.job else {
-            return;
-        };
-        let timeline = Timeline {
-            scanned: &job.layout,
-            track: &track,
-        };
-        livestream.needs_rescan = timeline.needs_rescan();
-        livestream.removed = timeline.removed();
-        livestream.synced = Some(revision);
+        ))
     }
 
     /// The project second that plays a recording time.
@@ -529,7 +511,6 @@ impl ScissorsRoot {
 
     /// Goes back to where the user stopped.
     pub(super) fn resume_livestream(&mut self, cx: &Context<Self>) {
-        self.sync_livestream();
         let livestream = &mut self.project.livestream;
         livestream.open = true;
         livestream.setup = false;
@@ -557,7 +538,6 @@ impl ScissorsRoot {
 
     /// Opens the list of sections, or the scan when there are none yet.
     pub(super) fn open_livestream_sections(&mut self, cx: &Context<Self>) {
-        self.sync_livestream();
         self.project.livestream.open = true;
         let ready = self.project.livestream.edit();
         if ready.is_some_and(|edit| !edit.sections.is_empty()) {
@@ -575,6 +555,7 @@ impl ScissorsRoot {
         }
         let livestream = &mut self.project.livestream;
         livestream.open = false;
+        livestream.cut_error = None;
         livestream.said = None;
         livestream.confirming = false;
         livestream.welcome = false;
@@ -780,7 +761,7 @@ impl ScissorsRoot {
 
     fn livestream_recordings(&self) -> Vec<MainClip> {
         let skipped = &self.project.livestream.skipped_clips;
-        let mut track = self.livestream_track();
+        let mut track = self.livestream_track().into_owned();
         track.retain(|clip| clip.stream.is_some() && !skipped.contains(&clip.id));
         track
     }
@@ -859,7 +840,6 @@ impl ScissorsRoot {
         livestream.job = Some(job);
         livestream.needs_rescan = false;
         livestream.scanning = None;
-        livestream.synced = None;
         livestream.removed = Vec::new();
         livestream.speed = None;
         livestream.applied_speed = None;
@@ -868,6 +848,7 @@ impl ScissorsRoot {
         livestream.fade = false;
         livestream.filter = Filter::All;
         livestream.list = Filter::All;
+        self.review_installed();
         self.start_livestream_scan(cx);
     }
 
@@ -931,12 +912,11 @@ impl ScissorsRoot {
 
     /// Looks for cuts again where the timeline was edited since the scan.
     fn recheck_livestream(&mut self, cx: &Context<Self>) {
-        self.sync_livestream();
         self.stop_livestream_playback(cx);
         let changed = self.project.livestream.changed();
-        let track = self.livestream_track();
+        let track = self.livestream_track().into_owned();
         let livestream = &mut self.project.livestream;
-        let removed = model::union(livestream.removed.clone());
+        let removed = footage::union(livestream.removed.clone());
         if livestream.needs_rescan || livestream.scanning.is_some() || changed.is_empty() {
             return;
         }
@@ -956,8 +936,8 @@ impl ScissorsRoot {
         job.notes.refined = job.edit.lines.len();
         job.notes.outlined = job.edit.lines.len();
         livestream.removed = Vec::new();
-        livestream.synced = None;
         livestream.rechecking = true;
+        self.review_installed();
         self.start_livestream_scan(cx);
         self.show_livestream(cx);
     }
@@ -1420,7 +1400,7 @@ impl ScissorsRoot {
             .filter(|cut| edit.approved(cut))
             .filter(|cut| {
                 let (start, end) = cut.range();
-                end - start - model::covered(&livestream.removed, start, end) > 0.1
+                end - start - footage::covered(&livestream.removed, start, end) > 0.1
             })
             .map(|cut| cut.id)
             .collect()
@@ -1429,8 +1409,12 @@ impl ScissorsRoot {
     /// Writes the draft to the timeline as one undoable edit and returns to the editor.
     fn apply_livestream(&mut self, cx: &Context<Self>) {
         self.stop_livestream_playback(cx);
-        self.sync_livestream();
         self.project.livestream.confirming = false;
+        if self.cleanup_loading() {
+            self.project.livestream.cut_error =
+                Some(timeline_edit::CutRefusal::Loading.to_string());
+            return;
+        }
         let cuts = self.livestream_cuts_left().len();
         let track = self.livestream_track();
         let Some(job) = &self.project.livestream.job else {
@@ -1461,11 +1445,13 @@ impl ScissorsRoot {
             Vec::new()
         };
         let before = job.layout.duration;
-        if timeline.needs_rescan()
-            || items.is_empty()
-            || !livestream.changed().is_empty()
-            || cuts == 0
-        {
+        if timeline.needs_rescan() || !livestream.changed().is_empty() {
+            self.project.livestream.cut_error =
+                Some(timeline_edit::CutRefusal::Changed.to_string());
+            return;
+        }
+        if items.is_empty() || cuts == 0 {
+            self.project.livestream.cut_error = Some(timeline_edit::CutRefusal::Empty.to_string());
             return;
         }
         let after = timeline
@@ -1474,11 +1460,13 @@ impl ScissorsRoot {
             .map(|(a, b)| b - a)
             .sum::<f64>()
             / speed;
-        let applied = self
-            .timeline_editor()
-            .apply_draft(&items, speed, &reviewed, &starts);
-        if applied != items.len() {
-            self.project.error=Some("The draft could not be applied. Check the clips, speed and V1 lock. Nothing changed.".into());
+        let draft = timeline_edit::Review::Livestream {
+            speed,
+            reviewed: &reviewed,
+            starts: &starts,
+        };
+        if let Err(reason) = self.timeline_editor().apply_reviewed_cuts(&items, draft) {
+            self.project.livestream.cut_error = Some(reason.to_string());
             return;
         }
         self.project.livestream.applied_speed = Some(self.project.livestream.speed());
@@ -1492,7 +1480,6 @@ impl ScissorsRoot {
             cx,
         );
         self.close_livestream(cx);
-        self.sync_livestream();
         // What was in view is mostly gone, so the shorter video shows from its start.
         self.preview_ui.project_timeline_view = None;
         self.preview_ui.timeline_zoom_set = false;

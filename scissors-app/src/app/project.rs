@@ -14,6 +14,7 @@ pub(super) struct Project {
     pub(super) tracks: super::project_tracks::Tracks,
     pub(super) clip_selection: super::clip_selection::ClipSelection,
     pub(super) clip_settings: super::clip_selection::ClipSettingsQueue,
+    pub(super) review_layout: Option<super::footage::refresh::V1>,
     pub(super) cleanup: super::cleanup::Cleanup,
     pub(super) cleanup_gpu: bool,
     pub(super) livestream: super::livestream::Livestream,
@@ -230,7 +231,7 @@ impl ScissorsRoot {
                 .collect(),
             timeline: super::project_timeline::ProjectTimelineState {
                 scheme: super::m3::scheme(self.appearance.color_theme, cx),
-                cleanup: self.cleanup_view(&clips),
+                cleanup: self.cleanup_view(),
                 assistant: self.assistant(),
                 clips,
                 tracks: self.project.tracks.clone(),

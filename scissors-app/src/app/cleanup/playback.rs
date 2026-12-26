@@ -1,6 +1,6 @@
 //! Playing suggestions, groups and the draft. Everything here is in project seconds.
 use super::*;
-use crate::app::livestream::model::{covered, kept, union};
+use crate::app::footage::{kept, union};
 
 /// How much plays before and after a cut.
 const CONTEXT: f64 = 1.2;
@@ -18,23 +18,6 @@ pub(in crate::app) enum Play {
     Here,
     Draft,
     Joins,
-}
-
-/// Where a project time falls once `removed` is gone.
-pub(super) fn drafted(removed: &[(f64, f64)], time: f64) -> f64 {
-    time - covered(removed, 0.0, time)
-}
-
-/// The project time at a place in the draft.
-pub(super) fn undrafted(removed: &[(f64, f64)], place: f64) -> f64 {
-    let mut time = place;
-    for &(start, end) in removed {
-        if start > time {
-            break;
-        }
-        time += end - start;
-    }
-    time
 }
 
 impl ScissorsRoot {
@@ -61,7 +44,6 @@ impl ScissorsRoot {
     /// Selects the current suggestion's clip and moves the playhead to it: right before it in
     /// the full screen, at its start on the editor's timeline.
     pub(super) fn show_entry(&mut self, cx: &Context<Self>) {
-        self.sync_cleanup_layout();
         if self.is_processing || self.export_ui.open || self.cleanup_stale() {
             return;
         }
@@ -85,7 +67,6 @@ impl ScissorsRoot {
 
     /// Plays the current suggestion with a moment around it, as if it were cut or as it is.
     pub(super) fn play_entry(&mut self, cut: bool, cx: &Context<Self>) {
-        self.sync_cleanup_layout();
         let end = self.project_duration();
         let rules = self.project.cleanup.rules.clone();
         let Some(review) = self.review_mut() else {
@@ -199,21 +180,5 @@ impl ScissorsRoot {
         let from = (join.start - CONTEXT).max(0.0);
         let to = (join.end + CONTEXT).min(end);
         self.play_cleanup(Play::Joins, kept(&removed, from, to), cx);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn places_in_the_draft_and_on_v1_convert_both_ways() {
-        let removed = [(10.0, 20.0), (50.0, 70.0)];
-        for (time, place) in [(5.0, 5.0), (30.0, 20.0), (80.0, 50.0)] {
-            assert!((drafted(&removed, time) - place).abs() < 1e-9);
-            assert!((undrafted(&removed, place) - time).abs() < 1e-9);
-        }
-        // Inside a cut the draft waits at its join.
-        assert!((drafted(&removed, 15.0) - 10.0).abs() < 1e-9);
     }
 }

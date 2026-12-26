@@ -1,6 +1,6 @@
 //! V1 as it would be cut: its length, its joins and the way onto the timeline.
 use super::*;
-use crate::app::livestream::model::kept;
+use crate::app::footage::{drafted, kept, undrafted};
 
 const RIGHT: f32 = 420.0;
 /// The space after each clip on the draft's lane.

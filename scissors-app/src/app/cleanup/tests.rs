@@ -95,7 +95,11 @@ fn cuts_respect_trims_retiming_existing_cuts_and_other_tracks() {
     assert_eq!(items[2].position(&track), Some((2.5, 2.75)));
     assert_eq!(items[3].position(&track), Some((4.0, 6.0)));
     let before = root.project_snapshot();
-    assert_eq!(root.timeline_editor().remove_suggestions(&items[1..3]), 2);
+    assert_eq!(
+        root.timeline_editor()
+            .apply_reviewed_cuts(&items[1..3], timeline_edit::Review::Speech),
+        Ok(())
+    );
     let after = main(&root);
     assert_eq!(after.len(), 4);
     assert_eq!(after[0].ranges, [(2.0, 3.0)]);
@@ -110,9 +114,11 @@ fn cuts_respect_trims_retiming_existing_cuts_and_other_tracks() {
         source.config.cut_segments.len() == 1 && (source.speed - 2.0).abs() < f64::EPSILON
     }));
     assert_eq!(
-        root.timeline_editor()
-            .remove_suggestions(std::slice::from_ref(&items[1])),
-        0
+        root.timeline_editor().apply_reviewed_cuts(
+            std::slice::from_ref(&items[1]),
+            timeline_edit::Review::Speech
+        ),
+        Err(timeline_edit::CutRefusal::Changed)
     );
     assert!(root.undo_timeline_edit());
     assert_eq!(root.project_snapshot(), before);
@@ -159,44 +165,34 @@ fn decisions_stay_staged_until_apply_and_locked_or_stale_tracks_are_safe() {
         root.decide_entry(Fate::Keep, cx);
         root.decide_entry(Fate::Remove, cx);
         assert_eq!(before, root.project.history.revision);
-        assert!(matches!(
-            root.cleanup_view(&root.project_timeline_clips()),
-            View::Closed
-        ));
+        assert!(matches!(root.cleanup_view(), View::Closed));
         root.project.tracks[0].locked = true;
+        let decisions = root.review().unwrap().session.decisions();
         root.apply_cleanup(cx);
         assert_eq!(before, root.project.history.revision);
-        assert!(
-            root.project
-                .error
-                .as_deref()
-                .unwrap()
-                .starts_with("Applied 0 of 1")
+        assert_eq!(
+            root.project.cleanup.cut_error.as_deref(),
+            Some("V1 is locked. Unlock V1 to apply cuts.")
         );
-        assert!(!root.project.cleanup.open);
+        assert!(root.project.cleanup.open);
+        assert_eq!(root.review().unwrap().session.decisions(), decisions);
 
         root.project.tracks[0].locked = false;
-        root.project.error = None;
+        root.project.cleanup.cut_error = None;
         let session = self::session(root, vec![Audio::default(), Audio::default()], "");
         reviewing(root, session);
         root.project.cleanup.open = false;
         // Moving a clip only moves its suggestions.
         let id = root.project.clips[1].id.clone();
         assert!(root.move_project_clip(&id, 15_000));
-        root.sync_cleanup_layout();
         let gap = root.review().unwrap().session.entries[1].range;
         assert_eq!(gap, (12.0, 15.0));
         // Material the scan never heard makes it stale.
         root.set_project_clip_speed(&id, 2.0);
-        root.sync_cleanup_layout();
         assert_eq!(root.review().unwrap().session.changed.len(), 1);
         let first = root.project.clips[0].id.clone();
         root.set_project_clip_speed(&first, 2.0);
-        root.sync_cleanup_layout();
-        assert!(matches!(
-            root.cleanup_view(&root.project_timeline_clips()),
-            View::Changed
-        ));
+        assert!(matches!(root.cleanup_view(), View::Changed));
         root.open_cleanup(cx);
         assert!(matches!(root.project.cleanup.stage, Stage::Setup));
         assert_eq!(root.project.cleanup.notice, Some(CHANGED));
@@ -256,9 +252,7 @@ fn apply_cuts_every_staged_removal_as_one_undo_step() {
             serde_json::from_slice(&saved).unwrap(),
         )
         .unwrap();
-        for clip in root.project.clips.iter() {
-            root.source_metadata.mark_ready(&clip.id, metadata.clone());
-        }
+        root.complete_clip_probes(&metadata);
         let reopened = main(root);
         assert_eq!(reopened.len(), 4);
         assert!(root.trim_project_clip(&reopened[2].id, true, 3.0, 3.4, 3_200));
@@ -393,18 +387,15 @@ fn removing_on_the_timeline_cuts_now_and_the_review_refits_through_undo() {
 
         // Undo brings each suggestion back where it was; redo cuts it again.
         assert!(root.undo_timeline_edit());
-        root.sync_cleanup_layout();
         assert_eq!(main(root), after);
         assert_eq!(entries(root), refit);
         assert!(root.undo_timeline_edit());
-        root.sync_cleanup_layout();
         assert_eq!(main(root), before);
         let restored = entries(root);
         assert_eq!(restored.len(), 4);
         assert_eq!(restored[2].0, Kind::Filler);
         assert_range(restored[2].1, (4.0, 4.4));
         assert!(root.redo_timeline_edit());
-        root.sync_cleanup_layout();
         assert_eq!(entries(root), refit);
 
         // A locked V1 refuses the cut and says why.
@@ -429,11 +420,10 @@ fn the_timeline_shows_bands_for_shown_suggestions_and_hides_them_on_request() {
         let session = session(root, vec![audio], "مثلا");
         reviewing(root, session);
         root.close_cleanup(false, cx);
-        let suggestions =
-            |root: &ScissorsRoot| match root.cleanup_view(&root.project_timeline_clips()) {
-                View::Ready(suggestions) => suggestions,
-                _ => panic!("The review should be ready"),
-            };
+        let suggestions = |root: &ScissorsRoot| match root.cleanup_view() {
+            View::Ready(suggestions) => suggestions,
+            _ => panic!("The review should be ready"),
+        };
         let ready = suggestions(root);
         assert!(ready.visible);
         assert_eq!((ready.bands.len(), ready.shown, ready.cuts), (3, 3, 3));
@@ -485,7 +475,11 @@ fn touching_removals_and_clip_edges_leave_no_empty_clips() {
     let items = suggestions(&main(&root), &[audio, Audio::default()], &phrases("خب"));
     // Close the leading gap and keep the two seconds between the original clips.
     assert_eq!(items.len(), 7);
-    assert_eq!(root.timeline_editor().remove_suggestions(&items[..6]), 6);
+    assert_eq!(
+        root.timeline_editor()
+            .apply_reviewed_cuts(&items[..6], timeline_edit::Review::Speech),
+        Ok(())
+    );
     let clips = main(&root);
     assert_eq!(clips.len(), 3);
     assert_eq!(clips[0].offset, 0);
@@ -916,8 +910,8 @@ fn clip_picker_uses_timeline_order_and_scans_only_checked_instances() {
     assert!(cx.debug_bounds("cleanup-clip-1").is_none());
     root.update(cx, |root, cx| {
         let session = &root.review().unwrap().session;
-        assert_eq!(session.scanned.len(), 2);
-        assert_eq!(session.scanned[0].offset, 12_000);
+        assert_eq!(session.scanned.clips.len(), 2);
+        assert_eq!(session.scanned.clips[0].offset, 12_000);
         assert_eq!(session.entries.len(), 1);
         assert_eq!(session.entries[0].range, (22.0, 25.0));
         assert_eq!(root.review().unwrap().screen, Screen::Found);
@@ -962,20 +956,15 @@ fn partial_cleanup_keeps_splits_and_skips_repeated_sources_after_reload() {
         assert_eq!(main(root).len(), 3);
         assert_eq!(root.review().unwrap().session.entries.len(), 1);
         assert!(root.undo_timeline_edit());
-        root.sync_cleanup_layout();
         assert_eq!(root.review().unwrap().session.entries.len(), 2);
         assert!(root.redo_timeline_edit());
-        root.sync_cleanup_layout();
 
         let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
         let snapshot = root.project_snapshot();
         let saved = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
         root.replace_project("speech.scissors".into(), saved)
             .unwrap();
-        for clip in root.project.clips.iter() {
-            root.source_metadata.mark_ready(&clip.id, metadata.clone());
-        }
-        root.sync_cleanup_layout();
+        root.complete_clip_probes(&metadata);
         assert_eq!(root.project_snapshot(), snapshot);
         let session = &root.review().unwrap().session;
         assert_eq!(session.entries.len(), 1);
@@ -1052,12 +1041,7 @@ fn a_paused_scan_waits_until_v1_or_the_next_scan_replaces_it() {
         root.pause_cleanup_scan();
         assert!(!root.project.cleanup.interrupted);
         root.close_cleanup(false, cx);
-        let paused = |root: &ScissorsRoot| {
-            matches!(
-                root.cleanup_view(&root.project_timeline_clips()),
-                View::Paused
-            )
-        };
+        let paused = |root: &ScissorsRoot| matches!(root.cleanup_view(), View::Paused);
         assert!(paused(root));
         assert_eq!(root.saved_cleanup().unwrap().actions[0].1, "Resume scan");
 
@@ -1155,18 +1139,12 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
         assert_ne!(root.project.clips[0].id, old_id);
         assert_eq!(root.project_snapshot(), before);
         assert!(!root.project_has_unsaved_changes());
-        assert!(matches!(
-            root.cleanup_view(&root.project_timeline_clips()),
-            View::Loading
-        ));
+        assert!(matches!(root.cleanup_view(), View::Loading));
         root.open_cleanup(cx);
         assert!(!root.project.cleanup.open);
-        for clip in root.project.clips.iter() {
-            root.source_metadata.mark_ready(&clip.id, metadata.clone());
-        }
-        root.sync_cleanup_layout();
+        root.complete_clip_probes(&metadata);
         assert!(matches!(
-            root.cleanup_view(&root.project_timeline_clips()),
+            root.cleanup_view(),
             View::Ready(suggestions) if (suggestions.step, suggestions.cuts) == (Step::Words, 0)
         ));
         root.open_cleanup(cx);
@@ -1277,17 +1255,15 @@ fn changed_layout_cannot_apply_a_saved_review() {
     let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
     let mut file = serde_json::to_value(root.project_snapshot()).unwrap();
     file["clips"][0]["offsetMillis"] = 2_000.into();
+    // Moving is safe. Retiming the only clip requires a fresh scan.
+    file["clips"][0]["speed"] = 2.0.into();
     root.replace_project(
         "lesson.scissors".into(),
         serde_json::from_value(file.clone()).unwrap(),
     )
     .unwrap();
-    root.source_metadata
-        .mark_ready(&root.project.clips[0].id, metadata);
-    assert!(matches!(
-        root.cleanup_view(&root.project_timeline_clips()),
-        View::Changed
-    ));
+    root.complete_clip_probes(&metadata);
+    assert!(matches!(root.cleanup_view(), View::Changed));
 
     // An invalid optional review must not prevent opening the timeline or panic on render.
     file["cleanup"]["rules"]["threshold"] = 100.into();
@@ -1337,13 +1313,8 @@ fn interrupted_scan_restores_whole_chunks_and_skips_finished_clips() {
     root.replace_project("speech.scissors".into(), file)
         .unwrap();
     assert_eq!(root.project_snapshot(), snapshot);
-    for clip in root.project.clips.iter() {
-        root.source_metadata.mark_ready(&clip.id, metadata.clone());
-    }
-    assert!(matches!(
-        root.cleanup_view(&root.project_timeline_clips()),
-        View::Paused
-    ));
+    root.complete_clip_probes(&metadata);
+    assert!(matches!(root.cleanup_view(), View::Paused));
     let Stage::Paused(scan) = &root.project.cleanup.stage else {
         panic!("expected a paused scan")
     };
@@ -1633,6 +1604,20 @@ fn removing_all_on_the_timeline_takes_one_type_and_goes_on() {
     root.update(&mut app, |root, cx| {
         root.close_cleanup(false, cx);
         let before = main(root);
+        let current = root.review().unwrap().current;
+        root.project.tracks[0].locked = true;
+        root.remove_all_suggestions(cx);
+        assert!(
+            root.project
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("V1 is locked")
+        );
+        assert_eq!(main(root), before);
+        assert_eq!(root.review().unwrap().current, current);
+        assert_eq!(root.review().unwrap().step(), Step::Pauses);
+        root.project.tracks[0].locked = false;
         root.remove_all_suggestions(cx);
         assert_eq!(root.project.error, None);
         let cut = main(root);
@@ -1641,11 +1626,9 @@ fn removing_all_on_the_timeline_takes_one_type_and_goes_on() {
         assert_eq!(root.review().unwrap().step(), Step::Sounds);
         assert_eq!(group(root, "So").open, 2);
         assert!(root.undo_timeline_edit());
-        root.sync_cleanup_layout();
         assert_eq!(main(root), before);
         assert_eq!(group(root, "Pauses").remove, 3);
         assert!(root.redo_timeline_edit());
-        root.sync_cleanup_layout();
 
         // Once nothing else is left, the review ends with the cuts.
         root.decide_entry(Fate::Keep, cx);
@@ -1720,7 +1703,7 @@ fn a_new_scan_keeps_what_was_kept_and_an_edited_clip_waits_to_be_checked() {
         let kept = review.session.kept();
         assert_eq!(kept.len(), 2);
         let mut again = Session::new(
-            review.session.scanned.to_vec(),
+            review.session.scanned.clips.clone(),
             review.session.scanned_audio.clone(),
             true,
             &review.session.vocabulary,
@@ -1731,7 +1714,6 @@ fn a_new_scan_keeps_what_was_kept_and_an_edited_clip_waits_to_be_checked() {
         // Playing Open water slower hides what was found in it, and nothing else.
         let id = root.project.clips[3].id.clone();
         root.set_project_clip_speed(&id, 0.5);
-        root.sync_cleanup_layout();
         let session = &root.review().unwrap().session;
         assert_eq!(session.changed.len(), 1);
         assert_eq!(session.changed[0].id, id);
@@ -1757,7 +1739,6 @@ fn a_new_scan_keeps_what_was_kept_and_an_edited_clip_waits_to_be_checked() {
         assert!(checked.changed.is_empty());
 
         root.set_project_clip_speed(&id, 1.0);
-        root.sync_cleanup_layout();
         let session = &root.review().unwrap().session;
         assert!(session.changed.is_empty());
         assert_eq!(session.count(&rules, Fate::Keep), 2);
@@ -1837,6 +1818,13 @@ fn projects_from_before_groups_open_with_their_decisions() {
     reviewing(&mut root, session);
     let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
     let mut file = serde_json::to_value(root.project_snapshot()).unwrap();
+    assert!(
+        file["cleanup"]
+            .as_object_mut()
+            .unwrap()
+            .remove("origins")
+            .is_some()
+    );
     let rules = file["cleanup"]["rules"].as_object_mut().unwrap();
     rules.insert("offWords".into(), serde_json::json!(["مثلا"]));
     let review = file["cleanup"]["stage"]["review"].as_object_mut().unwrap();
@@ -1848,13 +1836,13 @@ fn projects_from_before_groups_open_with_their_decisions() {
         serde_json::from_value(file).unwrap(),
     )
     .unwrap();
-    root.source_metadata
-        .mark_ready(&root.project.clips[0].id, metadata);
-    root.sync_cleanup_layout();
+    root.complete_clip_probes(&metadata);
     let review = root.review().unwrap();
     let rules = &root.project.cleanup.rules;
     assert_eq!((review.screen, review.show), (Screen::Groups, Show::All));
     assert_eq!(review.session.fate(1, rules), Fate::Keep);
+    let migrated = serde_json::to_value(root.project_snapshot()).unwrap();
+    assert_eq!(migrated["cleanup"]["origins"], serde_json::json!([[0, 0]]));
     // What the old version removed by default now waits for a decision.
     assert_eq!(review.session.fate(2, rules), Fate::Open);
 }
@@ -1915,4 +1903,255 @@ fn the_screens_lead_from_the_scan_to_the_cuts_and_back() {
         assert_eq!(root.project.clips.len(), clips + 1);
         assert_eq!(root.project.cleanup.applied.as_ref().unwrap().cuts, 1);
     });
+}
+
+#[test]
+fn a_new_copy_of_a_recording_does_not_inherit_the_original_decision() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let audio = Audio {
+        pauses: vec![(1.0, 2.0)],
+        words: vec![],
+    };
+    let scan = session(&root, vec![audio.clone()], "");
+    reviewing(&mut root, scan);
+    root.add_library_clip("source");
+    mark(&mut root.review_mut().unwrap().session, 0, Fate::Keep);
+    let review = &root.review().unwrap().session;
+    assert_eq!(review.count(&Rules::default(), Fate::Keep), 1);
+    assert_eq!(review.changed, [main(&root)[1].clone()]);
+    let mut checked = session(&root, vec![audio.clone(), audio], "");
+    review.carry_into(&mut checked);
+    assert_eq!(checked.fate(0, &Rules::default()), Fate::Keep);
+    assert_eq!(checked.fate(1, &Rules::default()), Fate::Open);
+
+    let metadata = root.source_metadata.metadata_for("source").unwrap().clone();
+    let snapshot = root.project_snapshot();
+    root.replace_project("copies.scissors".into(), snapshot.clone())
+        .unwrap();
+    root.complete_clip_probes(&metadata);
+    assert_eq!(root.project_snapshot(), snapshot);
+    let review = &root.review().unwrap().session;
+    let track = main(&root);
+    assert_eq!(review.changed, [track[1].clone()]);
+    assert_eq!(review.count(&Rules::default(), Fate::Keep), 1);
+
+    // Replacing the scanned clip with its identical copy cannot transfer the decision.
+    let kept = review.kept();
+    assert!(root.remove_project_clip(&track[0].id));
+    assert!(root.cleanup_stale());
+    let mut replacement = session(
+        &root,
+        vec![Audio {
+            pauses: vec![(1.0, 2.0)],
+            words: vec![],
+        }],
+        "",
+    );
+    replacement.keep_again(&kept);
+    assert_eq!(replacement.count(&Rules::default(), Fate::Keep), 0);
+    assert!(root.undo_timeline_edit());
+    assert_eq!(root.review().unwrap().session.changed, [track[1].clone()]);
+}
+
+#[test]
+fn overlapping_and_adjoining_cuts_remove_the_union_once_in_any_order() {
+    let mut root = project();
+    root.add_library_clip("source");
+    let before = root.project_snapshot();
+    let cuts =
+        [(3.0, 5.0), (1.0, 4.0), (2.0, 3.0), (5.0, 6.0)].map(|(start, end)| model::Suggestion {
+            clip: root.project.clips[0].id.clone(),
+            finding: Finding::Audio {
+                start,
+                end,
+                kind: AudioKind::Pause,
+            },
+        });
+    root.timeline_editor()
+        .apply_reviewed_cuts(&cuts, timeline_edit::Review::Speech)
+        .unwrap();
+    let clips = main(&root);
+    assert_eq!(clips.len(), 2);
+    assert_eq!(clips[0].ranges, [(0.0, 1.0)]);
+    assert_eq!(clips[1].ranges, [(6.0, 10.0)]);
+    assert_eq!(clips[1].offset, 1_000);
+    assert!(root.undo_timeline_edit());
+    assert_eq!(root.project_snapshot(), before);
+}
+
+#[test]
+fn a_refused_second_suggestion_leaves_the_review_and_timeline_intact() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip("source");
+        root.project.cleanup.selection = Some([root.project.clips[0].id.clone()].into());
+        let audio = Audio {
+            words: vec![word(1.0, 2.0, "خب"), word(9.0, 9.99, "خب")],
+            ..Audio::default()
+        };
+        let mut session = session(root, vec![audio], "خب");
+        mark(&mut session, 0, Fate::Remove);
+        mark(&mut session, 1, Fate::Remove);
+        let decisions = session.decisions();
+        reviewing(root, session);
+        root.review_mut().unwrap().confirming = true;
+        let current = root.review().unwrap().current;
+        let before = root.project_snapshot();
+        let selection = root.project.cleanup.selection.clone();
+        let selected = root.file_queue.selected_file_id().map(str::to_owned);
+        let history = root.project.history.clone();
+        let sequence = root.next_file_sequence;
+        root.apply_cleanup(cx);
+        assert_eq!(
+            root.project.cleanup.cut_error.as_deref(),
+            Some("The cut at 00:00:09.000 would leave less than 50 ms of footage.")
+        );
+        assert!(root.project.cleanup.open);
+        assert!(!root.review().unwrap().confirming);
+        assert_eq!(root.review().unwrap().current, current);
+        assert_eq!(root.review().unwrap().session.decisions(), decisions);
+        assert_eq!(root.project_snapshot(), before);
+        assert_eq!(root.project.cleanup.selection, selection);
+        assert_eq!(root.file_queue.selected_file_id(), selected.as_deref());
+        assert_eq!(root.next_file_sequence, sequence);
+        assert_eq!(root.project.history.revision, history.revision);
+        assert!(root.project.history.undo == history.undo);
+        assert!(root.project.history.redo == history.redo);
+    });
+}
+
+#[test]
+fn applying_speech_cuts_explains_why_the_editor_is_busy() {
+    let mut app = gpui::TestAppContext::single();
+    let root = app.new(|_| project());
+    root.update(&mut app, |root, cx| {
+        root.add_library_clip_at("source", 1_000);
+        let mut session = session(root, vec![Audio::default()], "");
+        mark(&mut session, 0, Fate::Remove);
+        reviewing(root, session);
+        let revision = root.project.history.revision;
+        root.is_processing = true;
+        root.apply_cleanup(cx);
+        assert_eq!(
+            root.project.cleanup.cut_error.as_deref(),
+            Some("Wait for processing to finish before applying cuts.")
+        );
+        root.is_processing = false;
+        root.export_ui.open = true;
+        root.apply_cleanup(cx);
+        assert_eq!(
+            root.project.cleanup.cut_error.as_deref(),
+            Some("Close the export dialog to apply cuts.")
+        );
+        root.export_ui.open = false;
+        root.source_metadata.remove(&root.project.clips[0].id);
+        root.apply_cleanup(cx);
+        assert_eq!(
+            root.project.cleanup.cut_error.as_deref(),
+            Some("Media on V1 is still loading.")
+        );
+        assert!(root.project.cleanup.open);
+        assert_eq!(root.project.history.revision, revision);
+        assert_eq!(root.project.clips[0].offset_millis, 1_000);
+    });
+}
+
+#[test]
+fn the_selected_suggestion_follows_every_update_of_one_drag() {
+    use crate::app::timeline_edit::{EditGesture, TimelineEdit};
+    let mut root = project();
+    root.add_library_clip_at("source", 0);
+    let id = root.project.clips[0].id.clone();
+    let audio = Audio {
+        pauses: vec![(2.0, 3.0)],
+        ..Audio::default()
+    };
+    let mut scan = session(&root, vec![audio], "");
+    mark(&mut scan, 0, Fate::Keep);
+    reviewing(&mut root, scan);
+    let key = root.review().unwrap().current_key();
+    let (from, to) = root.review().unwrap().session.entries[0].range;
+    let check = |root: &ScissorsRoot, offset: f64| {
+        let review = root.review().unwrap();
+        assert_eq!(review.current_key(), key);
+        let index = review.current.unwrap();
+        assert_range(
+            review.session.entries[index].range,
+            (from + offset, to + offset),
+        );
+        assert_eq!(
+            review.session.fate(index, &root.project.cleanup.rules),
+            Fate::Keep
+        );
+    };
+    let drag = EditGesture::default();
+    let move_to = |root: &mut ScissorsRoot, offset| {
+        assert!(
+            root.timeline_editor()
+                .gesture(&drag, TimelineEdit::Move { id: &id, offset })
+        );
+    };
+    move_to(&mut root, 1_000);
+    check(&root, 1.0);
+    let revision = root.project.history.revision;
+    move_to(&mut root, 2_000);
+    assert_eq!(root.project.history.revision, revision);
+    check(&root, 2.0);
+    assert!(root.undo_timeline_edit());
+    check(&root, 0.0);
+    assert!(root.redo_timeline_edit());
+    check(&root, 2.0);
+}
+
+#[test]
+fn a_review_includes_queued_settings_and_ignores_unrelated_edits() {
+    let mut root = project();
+    root.add_library_clip_at("source", 0);
+    root.add_library_clip_at("source", 12_000);
+    let scan = session(&root, vec![Audio::default(), Audio::default()], "");
+    reviewing(&mut root, scan);
+    root.project.cleanup.open = false;
+    assert!(root.select_all_project_clips());
+    assert!(root.update_clip_selection_settings(|config| {
+        config.end_time = Some(format_time(8.0));
+        true
+    }));
+    // A shortcut can run before the next frame processes secondary clips.
+    let layout = &root.review().unwrap().session.layout;
+    assert_eq!(layout.len(), 2);
+    assert!(layout.iter().all(|clip| clip.length == 8_000));
+    let before = root.review().unwrap().session.audio.clone();
+    assert!(root.add_project_track(project_tracks::TrackKind::Video));
+    assert!(root.add_library_clip_on_track("source", 4_000, 2));
+    assert!(matches!(root.cleanup_view(), View::Ready(_)));
+    assert!(Arc::ptr_eq(&before, &root.review().unwrap().session.audio));
+}
+
+#[test]
+fn removals_touching_across_an_existing_cut_share_one_seam() {
+    let mut root = project();
+    root.add_library_clip("source");
+    root.update_selected_config(|config| {
+        config.cut_segments.push(crate::settings::CutSegment {
+            start_time: format_time(4.0),
+            end_time: format_time(6.0),
+        });
+        true
+    });
+    let items = [(1.0, 4.0), (6.0, 10.0)].map(|(start, end)| model::Suggestion {
+        clip: root.project.clips[0].id.clone(),
+        finding: Finding::Audio {
+            start,
+            end,
+            kind: AudioKind::Pause,
+        },
+    });
+    root.timeline_editor()
+        .apply_reviewed_cuts(&items, timeline_edit::Review::Speech)
+        .unwrap();
+    let clips = main(&root);
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0].ranges, [(0.0, 1.0)]);
 }

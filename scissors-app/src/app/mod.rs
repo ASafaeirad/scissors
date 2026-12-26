@@ -11,6 +11,7 @@ mod export_dialog;
 mod files;
 mod filmstrip;
 mod fixtures;
+mod footage;
 mod fps_meter;
 mod hotkeys;
 mod input;

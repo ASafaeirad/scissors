@@ -9,7 +9,10 @@ use super::{
     model::{Audio, AudioKind, Finding, MainClip, Suggestion, Word, suggestions},
 };
 pub(super) use crate::app::livestream::model::State;
-use crate::app::{livestream::model::union, review_ui::is_rtl};
+use crate::app::{
+    footage::{Layout, Span, Timeline, union},
+    review_ui::is_rtl,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -207,7 +210,9 @@ pub(super) struct Session {
     /// Each current clip's audio, from its first retained source time.
     pub audio: Arc<[Audio]>,
     /// The V1 layout the scan saw and its audio. Decision keys index these clips.
-    pub scanned: Arc<[MainClip]>,
+    pub scanned: Layout,
+    /// Only until the first complete V1 after loading a pre-lineage project.
+    pub legacy: bool,
     pub scanned_audio: Arc<[Audio]>,
     /// The scanned clip each current clip was cut from.
     origins: Vec<usize>,
@@ -228,26 +233,6 @@ pub(super) struct Session {
     edges: HashMap<DecisionKey, (f64, f64)>,
 }
 
-/// The retained source range an audio suggestion sits in, and where that range starts in the
-/// project. Converts between the two times.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Span {
-    from: f64,
-    to: f64,
-    project: f64,
-    speed: f64,
-}
-
-impl Span {
-    fn project(self, source: f64) -> f64 {
-        self.project + (source - self.from) / self.speed
-    }
-
-    fn source(self, project: f64) -> f64 {
-        ((project - self.project).mul_add(self.speed, self.from) * 1000.0).round() / 1000.0
-    }
-}
-
 /// A scanned clip and a millisecond-aligned source range survive vocabulary changes, project
 /// reloads and cuts. A missing range identifies the gap before the clip; an empty range the gap
 /// before a later piece of it.
@@ -255,6 +240,20 @@ impl Span {
 pub(super) struct DecisionKey {
     pub clip: usize,
     range: Option<(u64, u64)>,
+}
+
+/// Pauses depend on playback speed. Even a known placement needs a fresh speech
+/// check if its speed or audio changed, or it now exposes unscanned material.
+pub(super) fn fits(clip: &MainClip, scanned: &MainClip) -> bool {
+    scanned.path == clip.path
+        && scanned.stream == clip.stream
+        && (scanned.speed - clip.speed).abs() < 1e-9
+        && clip.ranges.iter().all(|&(from, to)| {
+            scanned
+                .ranges
+                .iter()
+                .any(|&(start, end)| start - 1e-6 <= from && to <= end + 1e-6)
+        })
 }
 
 impl Session {
@@ -267,7 +266,8 @@ impl Session {
         let audio: Arc<[Audio]> = audio.into();
         let mut session = Self {
             origins: (0..track.len()).collect(),
-            scanned: track.clone().into(),
+            scanned: Layout::new(track.clone()),
+            legacy: false,
             scanned_audio: audio.clone(),
             layout: track.clone(),
             changed: Vec::new(),
@@ -327,8 +327,7 @@ impl Session {
             .collect()
     }
 
-    /// Keeps suggestions that mostly cover what the user kept before. A clip that is gone from
-    /// V1 passes its decisions on to clips of the same recording.
+    /// A new scan can shift a suggestion, but a new copy never inherits a decision.
     pub(super) fn keep_again(&mut self, kept: &[Kept]) {
         let mut keep = Vec::new();
         for entry in &self.entries {
@@ -336,8 +335,7 @@ impl Session {
                 continue;
             };
             let matches = kept.iter().any(|old| {
-                let same = old.clip == clip.id
-                    || old.path == clip.path && self.track.iter().all(|it| it.id != old.clip);
+                let same = old.clip == entry.item.clip && old.path == clip.path;
                 same && match (&entry.item.finding, old.range) {
                     (Finding::Gap, None) => true,
                     (Finding::Audio { start, end, .. }, Some((from, to))) => {
@@ -360,7 +358,7 @@ impl Session {
     /// session is fitted to.
     pub(super) fn carry_into(&self, next: &mut Self) {
         for (index, clip) in self.track.iter().enumerate() {
-            let Some(to) = next.scanned.iter().position(|it| it.id == clip.id) else {
+            let Some(to) = next.scanned.clips.iter().position(|it| it.id == clip.id) else {
                 continue;
             };
             let origin = self.origins[index];
@@ -414,43 +412,16 @@ impl Session {
     /// others wait until they are checked again. Returns whether anything fit; otherwise the
     /// session stays on its previous layout.
     pub(super) fn rebase(&mut self, layout: Vec<MainClip>) -> bool {
-        let within = |inner: &[(f64, f64)], outer: &[(f64, f64)]| {
-            inner.iter().all(|&(from, to)| {
-                outer
-                    .iter()
-                    .any(|&(start, end)| start - 1e-6 <= from && to <= end + 1e-6)
-            })
-        };
-        // A split gives the right piece a new id. Keep adjoining, forward-moving pieces
-        // together before assigning an unused copy of the same recording.
-        let mut found: Vec<Option<usize>> = Vec::with_capacity(layout.len());
-        for (position, clip) in layout.iter().enumerate() {
-            let continuation = position.checked_sub(1).and_then(|previous| {
-                let left = &layout[previous];
-                (left.offset.saturating_add(left.length) == clip.offset
-                    && left.ranges.last()?.1 <= clip.ranges.first()?.0)
-                    .then_some(found[previous])
-                    .flatten()
-            });
-            let origin = (0..self.scanned.len())
-                .filter(|&index| {
-                    let scanned = &self.scanned[index];
-                    scanned.path == clip.path
-                        && scanned.stream == clip.stream
-                        && (scanned.speed - clip.speed).abs() < 1e-9
-                        && within(&clip.ranges, &scanned.ranges)
-                })
-                .min_by_key(|&index| {
-                    let scanned = &self.scanned[index];
-                    (
-                        scanned.id != clip.id,
-                        scanned.ranges != clip.ranges,
-                        continuation != Some(index),
-                        found.contains(&Some(index)),
-                        scanned.offset.abs_diff(clip.offset),
-                    )
-                });
-            found.push(origin);
+        if std::mem::take(&mut self.legacy) {
+            super::saved::recover_origins(&mut self.scanned, &layout);
+        }
+        let mut found = Timeline {
+            scanned: &self.scanned,
+            track: &layout,
+        }
+        .origins();
+        for (clip, origin) in layout.iter().zip(&mut found) {
+            *origin = origin.filter(|&index| fits(clip, &self.scanned.clips[index]));
         }
         if found.iter().all(Option::is_none) {
             return false;
@@ -477,7 +448,7 @@ impl Session {
             .zip(&origins)
             .map(|(clip, &origin)| {
                 let base = |clip: &MainClip| clip.ranges.first().map_or(0.0, |range| range.0);
-                let shift = base(&self.scanned[origin]) - base(clip);
+                let shift = base(&self.scanned.clips[origin]) - base(clip);
                 let audio = &self.scanned_audio[origin];
                 Audio {
                     pauses: audio
@@ -676,20 +647,7 @@ impl Session {
             return None;
         };
         let clip = self.track.iter().find(|clip| clip.id == entry.item.clip)?;
-        let offset = Duration::from_millis(clip.offset).as_secs_f64();
-        let mut elapsed = 0.0;
-        for &(from, to) in &clip.ranges {
-            if start >= from && end <= to {
-                return Some(Span {
-                    from,
-                    to,
-                    project: offset + elapsed / clip.speed,
-                    speed: clip.speed,
-                });
-            }
-            elapsed += to - from;
-        }
-        None
+        clip.span(start, end)
     }
 
     /// Whether the user can drag this suggestion's edges. Gaps between clips have none.
@@ -859,7 +817,7 @@ fn spoken(track: &[MainClip], audio: &[Audio]) -> Vec<Spoken> {
             let base = clip.ranges.first().map_or(0.0, |range| range.0);
             audio.words.iter().filter_map(move |word| {
                 let text = word.text.trim();
-                let (start, end) = project_range(clip, base + word.start, base + word.end)?;
+                let (start, end) = clip.project_range(base + word.start, base + word.end)?;
                 (!text.is_empty()).then(|| Spoken {
                     clip: index,
                     start,
@@ -911,24 +869,6 @@ fn entry(item: Suggestion, track: &[MainClip], origins: &[usize]) -> Option<Entr
         key,
     })
 }
-
-/// Project seconds for a source range wholly inside one retained range of a clip.
-pub(super) fn project_range(clip: &MainClip, start: f64, end: f64) -> Option<(f64, f64)> {
-    let offset = Duration::from_millis(clip.offset).as_secs_f64();
-    let mut elapsed = 0.0;
-    for &(from, to) in &clip.ranges {
-        if start >= from && end <= to {
-            return Some((
-                offset + (elapsed + start - from) / clip.speed,
-                offset + (elapsed + end - from) / clip.speed,
-            ));
-        }
-        elapsed += to - from;
-    }
-    None
-}
-
-use std::time::Duration;
 
 fn ends_sentence(text: &str) -> bool {
     text.ends_with(['.', '?', '!', '؟', '…'])
@@ -1012,7 +952,7 @@ fn paragraphs(
         let mut last_end: Option<f64> = None;
         let words = audio.words.iter().filter_map(|word: &Word| {
             let text = word.text.trim();
-            let (start, end) = project_range(clip, base + word.start, base + word.end)?;
+            let (start, end) = clip.project_range(base + word.start, base + word.end)?;
             (!text.is_empty()).then(|| (text.to_owned(), start, end))
         });
         for (text, start, end) in words {

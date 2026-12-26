@@ -12,7 +12,6 @@ impl Render for Shown {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.focus.clone();
         self.root.update(cx, |root, cx| {
-            root.sync_cleanup_layout();
             let content = if root.project.livestream.open {
                 root.render_livestream(window, cx).into_any_element()
             } else {
@@ -299,13 +298,11 @@ fn applying_the_draft_is_one_undoable_edit() {
             .count();
         assert!(faded >= 6, "{faded}");
         // The applied cuts don't count as changes, and nothing is left to apply.
-        root.sync_livestream();
         assert!(root.project.livestream.changed().is_empty());
         assert!(root.livestream_cuts_left().is_empty());
         assert!(root.undo_timeline_edit());
         assert_eq!(length(root.project_duration()), "3:00:00");
         assert!(!root.undo_timeline_edit());
-        root.sync_livestream();
         assert_eq!(root.livestream_cuts_left().len(), 24);
     });
 }
@@ -422,7 +419,6 @@ fn review_probe_reopening_applied_footage() {
     let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
     click(cx, "livestream-apply-now");
     root.update(cx, |root, cx| {
-        root.sync_livestream();
         root.open_livestream_sections(cx);
         root.open_livestream_cut(9, false, cx);
         root.decide_livestream_cut(Decision::Keep, cx);
@@ -448,7 +444,6 @@ fn review_probe_manual_speed() {
         edit.cuts[0].start = 6000.0;
         edit.cuts[0].end = 6030.0;
         root.project.livestream.speed = None;
-        root.sync_livestream();
         assert!(root.project.livestream.changed().is_empty());
         root.apply_livestream(cx);
         let speed = |id: &str| {
@@ -510,7 +505,7 @@ fn review_probe_no_unselected_playback() {
     let (root, cx) = show(&mut app, LivestreamFixture::Draft);
     root.update(cx, |root, cx| {
         assert!(root.add_library_clip("library-live-0"));
-        let mut clips = root.livestream_track();
+        let mut clips = root.livestream_track().into_owned();
         let skipped = clips.remove(1);
         let mut job = Job::new(Layout::new(clips), vec![]);
         job.edit.pending.clear();
@@ -542,7 +537,6 @@ fn review_probe_non_uniform_retime_export() {
         edit.cuts[0].start = 6000.0;
         edit.cuts[0].end = 6030.0;
         root.project.livestream.speed = None;
-        root.sync_livestream();
         root.apply_livestream(cx);
         let speed = root
             .project
@@ -575,7 +569,6 @@ fn review_probe_wrong_copy_apply() {
         job.edit.cuts.truncate(1);
         job.edit.sections.truncate(1);
         assert!(root.remove_project_clip(&first));
-        root.sync_livestream();
         assert!(!root.project.livestream.changed().is_empty());
         let before = root.project_duration();
         root.apply_livestream(cx);
@@ -648,9 +641,7 @@ fn kept_source_time_survives_splits_and_a_new_scan() {
     let mut cut = model::tests::cut(1, 20.0, 80.0);
     cut.decision = Some(Decision::Keep);
     original.edit.cuts.push(cut);
-    Arc::make_mut(&mut original.layout)
-        .descendants
-        .insert("b".into(), "a".into());
+    Arc::make_mut(&mut original.layout).record_split("a", "b");
     let mut next = Job::new(
         Layout::new(vec![
             example_clip("duplicate", 0.0, 100.0, 0),
@@ -682,9 +673,15 @@ fn an_invalid_second_cut_rolls_back_the_whole_draft() {
     items.push(invalid);
     let selected = timeline.clips();
     assert_eq!(
-        root.timeline_editor()
-            .apply_draft(&items, 1.10, &selected, &[]),
-        0
+        root.timeline_editor().apply_reviewed_cuts(
+            &items,
+            timeline_edit::Review::Livestream {
+                speed: 1.10,
+                reviewed: &selected,
+                starts: &[],
+            }
+        ),
+        Err(timeline_edit::CutRefusal::Changed)
     );
     assert_eq!(root.project_snapshot(), before);
     assert!(!root.undo_timeline_edit());
@@ -742,4 +739,66 @@ fn the_keyboard_can_reach_saved_actions_and_the_last_menu_item() {
             }
         });
     }
+}
+
+#[test]
+fn a_refused_speed_change_keeps_the_draft_selection_and_history() {
+    let mut app = TestAppContext::single();
+    let (root, cx) = show(&mut app, LivestreamFixture::Confirm);
+    root.update(cx, |root, cx| {
+        root.project.livestream.speed = Some(21.0);
+        let before = root.project_snapshot();
+        let selected = root.file_queue.selected_file_id().map(str::to_owned);
+        let place = root.project.livestream.place.cut;
+        let history = root.project.history.clone();
+        root.apply_livestream(cx);
+        cx.notify();
+        assert_eq!(
+            root.project.livestream.cut_error.as_deref(),
+            Some("The clip at 00:00:00.000 would play outside the 0.5× to 20× speed range.")
+        );
+        assert!(root.project.livestream.open);
+        assert!(!root.project.livestream.confirming);
+        assert_eq!(root.project.livestream.place.cut, place);
+        assert_eq!(root.file_queue.selected_file_id(), selected.as_deref());
+        assert_eq!(root.project_snapshot(), before);
+        assert_eq!(root.project.history.revision, history.revision);
+        assert!(root.project.history.undo == history.undo);
+        assert!(root.project.history.redo == history.redo);
+    });
+    click(cx, "review-dismiss-error");
+    assert!(read(&root, cx, |live| live.cut_error.is_none() && live.open));
+}
+
+#[test]
+fn the_draft_refits_when_the_last_probe_finishes_and_after_undo_and_redo() {
+    let mut root = ScissorsRoot::new();
+    root.add_scanned_livestream();
+    let first = root.project.clips[0].id.clone();
+    assert!(root.trim_project_clip(&first, true, 5.0, 0.0, 0));
+    let removed = root.project.livestream.removed.clone();
+    assert_eq!(removed, [(0.0, 5.0)]);
+    assert!(root.undo_timeline_edit());
+    assert!(root.project.livestream.removed.is_empty());
+    assert!(root.redo_timeline_edit());
+    assert_eq!(root.project.livestream.removed, removed);
+
+    let media: Vec<_> = root
+        .project
+        .clips
+        .iter()
+        .map(|clip| root.source_metadata.metadata_for(&clip.id).unwrap().clone())
+        .collect();
+    let saved = root.project_snapshot();
+    root.replace_project("review.scissors".into(), saved)
+        .unwrap();
+    for (index, metadata) in media.into_iter().enumerate() {
+        let id = root.project.clips[index].id.clone();
+        root.clip_metadata_ready(&id, metadata);
+        if index == 0 {
+            assert!(root.cleanup_loading());
+            assert!(root.project.livestream.removed.is_empty());
+        }
+    }
+    assert_eq!(root.project.livestream.removed, removed);
 }

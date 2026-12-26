@@ -213,10 +213,6 @@ impl ScissorsRoot {
     /// Cuts the selected suggestion from V1 now, as one undoable edit, then selects the next.
     pub(super) fn remove_suggestion_now(&mut self, cx: &Context<Self>) {
         self.stop_cleanup_preview(cx);
-        self.sync_cleanup_layout();
-        if self.cleanup_stale() {
-            return;
-        }
         let rules = self.project.cleanup.rules.clone();
         let Some(review) = self.review() else {
             return;
@@ -228,20 +224,13 @@ impl ScissorsRoot {
         let key = review.session.entries[index].key;
         let at = review.session.cut_range(index, &rules).0;
         let step = review.step();
-        if self
-            .timeline_editor()
-            .remove_suggestions(std::slice::from_ref(&cut))
-            == 0
-        {
-            self.project.error =
-                Some("Could not cut this suggestion. Unlock V1 or check its clip.".to_owned());
+        if !self.apply_speech_cuts(&[cut]) {
             return;
         }
         if let Some(review) = self.review_mut() {
             // Undoing the cut brings the suggestion back, still marked for removal.
             review.session.decide(key, Some(Fate::Remove));
         }
-        self.sync_cleanup_layout();
         let next = self.review().and_then(|review| {
             // The rest of this type comes before the next one.
             let session = &review.session;
