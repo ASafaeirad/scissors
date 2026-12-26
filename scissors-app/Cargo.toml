@@ -12,7 +12,7 @@ name = "scissors"
 path = "src/main.rs"
 
 [dependencies]
-cpal = "0.18.1"
+cpal = "0.18.2"
 directories = "6.0.0"
 futures-util = "0.3"
 scissors-core = { path = "../scissors-core" }
@@ -21,14 +21,14 @@ gpui_platform = { git = "https://github.com/gpui-ce/gpui-ce", features = ["font-
 # Formats match the image extensions Scissors accepts that `image` can decode (`file_filters.rs`).
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "rayon", "tiff", "webp"] }
 material-colors = "0.5.0"
-notify-rust = "4.19.0"
+notify-rust = "4.19.1"
 rfd = "0.18.0"
-serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
-smallvec = "1.15.1"
+smallvec = "1.16.7"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 tempfile = "3.27.0"
-thiserror = "2.0.18"
+thiserror = "2.0.24"
 unicode-bidi = "0.3.18"
 
 [target.'cfg(unix)'.dependencies]
@@ -49,7 +49,7 @@ raw-window-handle = "0.6"
 gpui = { package = "gpui", git = "https://github.com/gpui-ce/gpui-ce", features = ["test-support"] }
 
 [build-dependencies]
-embed-resource = "3.0.9"
+embed-resource = "3.0.12"
 # build.rs only resizes the PNG app icon.
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 
