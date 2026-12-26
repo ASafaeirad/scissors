@@ -138,11 +138,15 @@ impl ScissorsRoot {
                     state: session.state(index, rules),
                     refined: session.refined(index),
                     limits: session.edge_limits(index, rules),
-                    playing: review.playing.as_ref().and_then(|it| match it.play {
-                        Play::Cut => Some(true),
-                        Play::Original => Some(false),
-                        _ => None,
-                    }),
+                    playing: self
+                        .preview_ui
+                        .review
+                        .cleanup()
+                        .and_then(|play| match play {
+                            Play::Cut => Some(true),
+                            Play::Original => Some(false),
+                            _ => None,
+                        }),
                     shortened: entry.kind == Kind::Pause
                         && rules.shorten
                         && session.refinable(index),

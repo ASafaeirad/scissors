@@ -122,10 +122,11 @@ fn paragraph(root: &ScissorsRoot, index: usize, ui: &Ui) -> AnyElement {
         tokens: &paragraph.tokens,
         id: index,
         rtl: paragraph.rtl,
-        heard: review
-            .playing
-            .as_ref()
-            .map(|_| root.preview_ui.playback.current_time()),
+        heard: root
+            .preview_ui
+            .review
+            .cleanup()
+            .map(|_| root.displayed_project_time()),
         joined: false,
     }
     .draw(width, SETTING, ui);
@@ -176,11 +177,10 @@ fn width_probe(width: &Rc<Cell<Pixels>>, list: &gpui::ListState) -> impl gpui::I
 fn side(root: &ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
     let scheme = ui.scheme;
     let picture = shown.picture(root, ui);
-    let playing = |play| root.review().is_some_and(|review| review.is_playing(play));
     let play = ui.play(
         "cleanup-play-here",
         "Play from here",
-        playing(Play::Here),
+        shown.is_playing(Play::Here),
         ButtonVariant::Tonal,
         |root, _, cx| root.play_cleanup_here(cx),
     );
@@ -197,7 +197,7 @@ fn side(root: &ScissorsRoot, shown: &Shown, ui: &mut Ui) -> gpui::Div {
         let cut = ui.play(
             "cleanup-preview-cut",
             "Preview cut",
-            playing(Play::Cut),
+            shown.is_playing(Play::Cut),
             ButtonVariant::Tonal,
             |root, _, cx| root.play_entry(true, cx),
         );

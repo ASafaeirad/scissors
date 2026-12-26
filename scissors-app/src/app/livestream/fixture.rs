@@ -312,12 +312,7 @@ impl ScissorsRoot {
             self.project.livestream.synced = Some(self.project.history.revision);
         }
         if let Some(current_time) = self.livestream_project_time(time) {
-            self.preview_ui.project_playhead_seconds = current_time;
-            self.preview_ui.playback.sync_media(MediaSnapshot {
-                current_time,
-                duration: self.project_duration(),
-                paused: true,
-            });
+            self.init_project_playback(current_time);
         }
     }
 }

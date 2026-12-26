@@ -195,14 +195,23 @@ fn review_plays_from_the_scrubbed_time_inside_a_cut() {
     assert!((3131.0..3267.0).contains(&time));
     click(cx, "livestream-play-from-here");
     root.read_with(cx, |root, _| {
-        assert!(root.project.livestream.is_playing(Play::FromPlayhead));
+        assert_eq!(
+            root.preview_ui.review.livestream(),
+            Some(Play::FromPlayhead)
+        );
         assert!((root.livestream_time() - time).abs() < 0.001);
     });
     click(cx, "livestream-play-from-here");
-    assert!(!read(&root, cx, |it| it.is_playing(Play::FromPlayhead)));
+    assert!(
+        !root.read_with(cx, |root, _| root.preview_ui.review.livestream()
+            == Some(Play::FromPlayhead))
+    );
     click(cx, "livestream-ruler");
     cx.simulate_keystrokes("space");
-    assert!(read(&root, cx, |it| it.is_playing(Play::FromPlayhead)));
+    assert!(
+        root.read_with(cx, |root, _| root.preview_ui.review.livestream()
+            == Some(Play::FromPlayhead))
+    );
 }
 
 #[test]
@@ -213,41 +222,39 @@ fn a_reviewed_section_plays_from_its_start_with_removals_skipped() {
     root.update(cx, |root, cx| {
         assert!((root.livestream_time() - 2840.0).abs() < 0.001);
         let advance = |root: &mut ScissorsRoot, cx: &Context<ScissorsRoot>| {
-            let playing = root.project.livestream.playing.as_ref().unwrap();
-            root.preview_ui.playback.sync_media(MediaSnapshot {
+            let playing = root.preview_ui.review.active().unwrap();
+            root.sync_project_playback_media(MediaSnapshot {
                 current_time: playing.stop,
                 duration: root.project_duration(),
                 paused: false,
             });
-            root.check_livestream_preview(cx);
+            root.check_review_preview(cx);
         };
         // The suggestion saved for later stays in the opening span.
-        let playing = root.project.livestream.playing.as_ref().unwrap();
-        assert_eq!(playing.play, Play::EditedSection);
+        let playing = root.preview_ui.review.active().unwrap();
+        assert_eq!(
+            root.preview_ui.review.livestream(),
+            Some(Play::EditedSection)
+        );
         assert!((playing.stop - 3131.0).abs() < 0.001);
         advance(root, cx);
         assert!((root.livestream_time() - 3267.0).abs() < 0.001);
-        let last_spans = root
-            .project
-            .livestream
-            .playing
-            .as_ref()
-            .unwrap()
-            .remaining
-            .len()
-            + 1;
+        let last_spans = root.preview_ui.review.active().unwrap().remaining.len() + 1;
         for _ in 0..last_spans {
-            let playing = root.project.livestream.playing.as_ref().unwrap();
+            let playing = root.preview_ui.review.active().unwrap();
             assert!(playing.stop <= 4760.001);
             advance(root, cx);
         }
-        assert!(root.project.livestream.playing.is_none());
+        assert!(root.preview_ui.review.livestream().is_none());
         assert!((root.livestream_time() - 4760.0).abs() < 0.001);
         assert!(!root.preview_ui.playback.is_playing());
     });
     click(cx, "livestream-all-sections");
     click(cx, "livestream-play-section");
-    assert!(read(&root, cx, |it| it.is_playing(Play::EditedSection)));
+    assert!(
+        root.read_with(cx, |root, _| root.preview_ui.review.livestream()
+            == Some(Play::EditedSection))
+    );
 }
 
 #[test]
@@ -508,8 +515,8 @@ fn review_probe_no_unselected_playback() {
         let mut job = Job::new(Layout::new(clips), vec![]);
         job.edit.pending.clear();
         root.project.livestream.job = Some(job);
-        root.start_livestream_playback(Play::Draft, (0.0, 11060.0), &[], cx);
-        let playing = root.project.livestream.playing.as_ref().unwrap();
+        root.play_livestream(Play::Draft, (0.0, 11060.0), &[], cx);
+        let playing = root.preview_ui.review.active().unwrap();
         let start = Duration::from_millis(skipped.offset).as_secs_f64();
         let end = Duration::from_millis(skipped.offset + skipped.length).as_secs_f64();
         assert!(

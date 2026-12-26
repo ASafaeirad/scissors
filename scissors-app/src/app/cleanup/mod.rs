@@ -7,6 +7,7 @@ mod fixture;
 mod groups;
 pub(super) mod model;
 mod playback;
+pub(super) use playback::Play;
 mod resume;
 mod review;
 mod run;
@@ -177,7 +178,6 @@ pub(super) struct Review {
     join: usize,
     /// The last question before the cuts go to V1.
     confirming: bool,
-    playing: Option<playback::Playing>,
     /// A scan of clips that changed after the first one.
     checking: Option<Arc<scan::Progress>>,
     list: gpui::ListState,
@@ -205,7 +205,6 @@ impl Review {
             welcome: false,
             join: 0,
             confirming: false,
-            playing: None,
             checking: None,
             list,
             width: Rc::default(),

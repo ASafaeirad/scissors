@@ -183,6 +183,7 @@ impl ScissorsRoot {
     }
 
     pub(super) fn timeline_editor_for_settings(&mut self) -> TimelineEditor<'_> {
+        let playhead = self.edit_project_time();
         TimelineEditor {
             clips: &mut self.project.clips,
             livestream: &mut self.project.livestream,
@@ -201,10 +202,7 @@ impl ScissorsRoot {
                 .as_ref()
                 .map(|(id, _)| id.as_str()),
             smart_guides: self.preview_ui.timeline_smart_guides,
-            playhead: match self.preview_ui.preview_axis_time {
-                Some(time) => time,
-                None => self.preview_ui.playback.current_time(),
-            },
+            playhead,
             export_open: self.export_ui.open,
         }
     }
@@ -1623,7 +1621,7 @@ mod tests {
         insert(&mut root, 10_000);
         root.preview_ui.timeline_snap = true;
         root.preview_ui.timeline_smart_guides = true;
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
         let before = root.timeline_editor().snapshot();
         let gesture = EditGesture::default();
@@ -1632,6 +1630,7 @@ mod tests {
             let _ = root
                 .preview_ui
                 .playback
+                .test_clock_mut()
                 .seek_once_to_percent(playhead_percent);
             assert!(root.timeline_editor().trim_gesture(
                 &gesture,
@@ -1871,10 +1870,14 @@ mod tests {
                 root.timeline_editor()
                     .apply(TimelineEdit::Speed { id: &id, speed });
                 let time = 3.125 + elapsed / speed;
-                root.preview_ui.playback =
+                *root.preview_ui.playback.test_clock_mut() =
                     preview_playback_state(PreviewMediaKind::Video, 30.0, None, None);
-                let _ = root.preview_ui.playback.seek_once_to_percent(time / 30.0);
-                let actual_time = root.preview_ui.playback.current_time();
+                let _ = root
+                    .preview_ui
+                    .playback
+                    .test_clock_mut()
+                    .seek_once_to_percent(time / 30.0);
+                let actual_time = root.displayed_project_time();
                 let source = root.project_sources().remove(0);
                 let expected = scissors_core::clip_time::source_time(&source, actual_time);
                 let mut args = Vec::new();
@@ -1929,9 +1932,13 @@ mod tests {
             insert(&mut root, 10_000);
             root.file_queue.select_existing_file(&first);
             root.preview_ui.timeline_snap = true;
-            root.preview_ui.playback =
+            *root.preview_ui.playback.test_clock_mut() =
                 preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
-            let _ = root.preview_ui.playback.seek_once_to_percent(0.2);
+            let _ = root
+                .preview_ui
+                .playback
+                .test_clock_mut()
+                .seek_once_to_percent(0.2);
             let before = root.timeline_editor().snapshot();
             assert!(root.timeline_editor().apply(TimelineEdit::Cut { leading }));
             assert_eq!(

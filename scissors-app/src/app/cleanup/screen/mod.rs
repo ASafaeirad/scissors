@@ -54,6 +54,7 @@ struct Clip {
 
 /// Everything a screen reads, worked out once per frame.
 struct Shown {
+    playing: Option<Play>,
     clips: Vec<Clip>,
     /// Every clip of V1 where it lies, so its times are project seconds.
     layout: Layout,
@@ -70,6 +71,10 @@ struct Shown {
 }
 
 impl Shown {
+    fn is_playing(&self, play: Play) -> bool {
+        self.playing == Some(play)
+    }
+
     fn new(root: &ScissorsRoot) -> Self {
         let primary = root.project.tracks.primary();
         let selection = root.project.cleanup.selection.as_ref();
@@ -98,8 +103,9 @@ impl Shown {
         let session = root.review().map(|review| &review.session);
         Self {
             clips,
+            playing: root.preview_ui.review.cleanup(),
             layout: Layout::placed(track),
-            time: root.preview_ui.playback.current_time(),
+            time: root.displayed_project_time(),
             frame_rate: root.project_frame_rate(),
             whole,
             now: root.cleanup_draft_length(),
@@ -182,7 +188,7 @@ impl Shown {
         let Some((words, now)) = review.session.line_at(self.time, skips) else {
             return row.child("No sound here");
         };
-        let now = now.filter(|_| review.playing.is_some());
+        let now = now.filter(|_| self.playing.is_some());
         let pieces: Vec<_> = words
             .into_iter()
             .enumerate()

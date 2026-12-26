@@ -382,7 +382,7 @@ fn removing_on_the_timeline_cuts_now_and_the_review_refits_through_undo() {
         assert_range(refit[2].1, (5.7, 6.5));
         // No filler word is left, so the review goes on with the first pause.
         assert_eq!(root.review().unwrap().current, Some(0));
-        assert!(root.preview_ui.playback.current_time().abs() < 1e-6);
+        assert!(root.displayed_project_time().abs() < 1e-6);
         assert!(!root.project.cleanup.open);
 
         // The leading gap closes too, moving everything after it.
@@ -457,7 +457,7 @@ fn the_timeline_shows_bands_for_shown_suggestions_and_hides_them_on_request() {
         // What goes from the other steps still shows.
         assert_eq!(ready.bands.len(), 3);
         assert_eq!(ready.current.unwrap().kind, Kind::Filler);
-        assert!((root.preview_ui.playback.current_time() - 4.0).abs() < 1e-6);
+        assert!((root.displayed_project_time() - 4.0).abs() < 1e-6);
 
         root.toggle_timeline_suggestions(cx);
         assert!(!suggestions(root).visible);
@@ -1177,7 +1177,7 @@ fn saved_review_rebinds_repeated_clips_and_resumes_after_probing() {
         assert_eq!(review.current, Some(4));
         assert_eq!(review.screen, Screen::Review);
         assert_eq!((review.show, review.zoom), (Show::Later, Zoom::Clip));
-        assert_eq!(review.playing, None);
+        assert_eq!(root.preview_ui.review.cleanup(), None);
         assert_eq!(review.list.logical_scroll_top().item_ix, 1);
         let fates: Vec<_> = (0..5)
             .map(|index| review.session.fate(index, &rules))

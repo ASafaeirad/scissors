@@ -75,9 +75,13 @@ mod tests {
         assert!(!root.undo_timeline_edit());
         assert!(root.add_library_clip("source"));
         let id = root.project.clips[0].id.clone();
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 10.0, None, None);
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.4);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.4);
         assert!(root.split_project_clip_at_playhead());
         assert_eq!(root.project.clips.len(), 2);
 
@@ -112,9 +116,13 @@ mod tests {
         root.default_output_directory = Some(std::env::temp_dir());
         assert_eq!(root.prepare_project_export().len(), 1);
         assert!(root.select_project_clip(&first));
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.2);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.2);
         assert!(root.split_project_clip_at_playhead());
 
         let workspace = root.file_queue.clone();

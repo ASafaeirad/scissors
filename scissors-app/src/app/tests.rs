@@ -649,9 +649,10 @@ mod scissors_root_conversion {
         root.project.enabled = false;
         root.file_queue
             .add_file(FileItem::from_path("first", "/tmp/one.mp4", 1));
-        root.preview_ui.playback_file_id = Some("first".to_string());
-        root.preview_ui.playback =
-            preview_playback_state(PreviewMediaKind::Video, duration, None, None);
+        root.preview_ui.playback.install_source(
+            "first",
+            preview_playback_state(PreviewMediaKind::Video, duration, None, None),
+        );
         root
     }
 
@@ -703,7 +704,7 @@ mod scissors_root_conversion {
                 .and_then(|file| file.config.start_time.as_deref()),
             None
         );
-        assert_eq!(root.preview_ui.playback.start_value(), 0.0);
+        assert_eq!(root.preview_ui.playback.trim_start(), 0.0);
     }
 
     #[test]
@@ -1198,7 +1199,7 @@ mod scissors_root_config {
     fn keyboard_pause_blocks_stale_playing_snapshot_until_transport_completes() {
         let session = test_video_preview_session("pause");
         let mut root = ScissorsRoot::new();
-        root.preview_ui.playback.handle_play();
+        root.preview_ui.playback.test_clock_mut().handle_play();
         let request = root
             .preview_ui
             .transport
@@ -1377,15 +1378,15 @@ mod scissors_root_config {
                 ..SourceMetadata::default()
             },
         );
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
         root.preview_ui.session = Some(test_video_preview_session("video"));
 
         let changed = root.apply_preview_timeline_drag(TimelineDragTarget::Start, 0.25);
 
         assert!(changed);
-        assert!((root.preview_ui.playback.start_value() - 22.5).abs() < 0.000_001);
-        assert!((root.preview_ui.playback.current_time() - 0.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.trim_start() - 22.5).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.source_seconds() - 0.0).abs() < 0.000_001);
         assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), Some(0.0));
         assert_eq!(
             root.preview_ui.transport.scrub.pending_seconds(),
@@ -1427,20 +1428,23 @@ mod scissors_root_config {
                 ..SourceMetadata::default()
             },
         );
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
         root.preview_ui.session = Some(test_video_preview_session("video"));
-        root.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: 30.0,
-            duration: 90.0,
-            paused: false,
-        });
+        root.preview_ui
+            .playback
+            .test_clock_mut()
+            .sync_media(MediaSnapshot {
+                current_time: 30.0,
+                duration: 90.0,
+                paused: false,
+            });
 
         assert!(root.apply_preview_timeline_drag(TimelineDragTarget::End, 0.75));
 
         assert!(!root.preview_ui.playback.is_playing());
-        assert!((root.preview_ui.playback.end_value() - 67.5).abs() < 0.000_001);
-        assert!((root.preview_ui.playback.current_time() - 30.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.trim_end() - 67.5).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.source_seconds() - 30.0).abs() < 0.000_001);
         assert_eq!(
             root.preview_ui.transport.scrub.restore_seconds(),
             Some(30.0)
@@ -1475,7 +1479,7 @@ mod scissors_root_config {
     fn apply_preview_timeline_scrub_queues_preview_seek_for_paused_video() {
         let mut root = ScissorsRoot::new();
         seed_ready_video(&mut root, "video", "/tmp/one.mp4");
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
         root.preview_ui.session = Some(test_video_preview_session("video"));
 
@@ -1486,7 +1490,7 @@ mod scissors_root_config {
             root.preview_ui.playback.dragging(),
             Some(TimelineDragTarget::Scrub)
         );
-        assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.source_seconds() - 45.0).abs() < 0.000_001);
         assert_eq!(
             root.preview_ui.transport.scrub.pending_seconds(),
             Some(45.0)
@@ -1499,19 +1503,22 @@ mod scissors_root_config {
     fn apply_preview_timeline_scrub_pauses_and_marks_first_preview_seek_when_playing() {
         let mut root = ScissorsRoot::new();
         seed_ready_video(&mut root, "video", "/tmp/one.mp4");
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
         root.preview_ui.session = Some(test_video_preview_session("video"));
-        root.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: 30.0,
-            duration: 90.0,
-            paused: false,
-        });
+        root.preview_ui
+            .playback
+            .test_clock_mut()
+            .sync_media(MediaSnapshot {
+                current_time: 30.0,
+                duration: 90.0,
+                paused: false,
+            });
 
         assert!(root.apply_preview_timeline_drag(TimelineDragTarget::Scrub, 0.5));
 
         assert!(!root.preview_ui.playback.is_playing());
-        assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.source_seconds() - 45.0).abs() < 0.000_001);
         assert_eq!(
             root.preview_ui.transport.scrub.pending_seconds(),
             Some(45.0)
@@ -1522,7 +1529,7 @@ mod scissors_root_config {
         assert!(root.end_preview_timeline_drag());
         assert!(!root.preview_ui.playback.is_playing());
         assert_eq!(root.preview_ui.transport.scrub.pending_seconds(), None);
-        assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.source_seconds() - 45.0).abs() < 0.000_001);
         assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), None);
         assert!(!root.preview_ui.transport.scrub.finishing());
     }
@@ -1531,14 +1538,17 @@ mod scissors_root_config {
     fn commit_preview_timeline_seek_cancels_pending_trim_restore() {
         let mut root = ScissorsRoot::new();
         seed_ready_video(&mut root, "video", "/tmp/one.mp4");
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
         root.preview_ui.session = Some(test_video_preview_session("video"));
-        root.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: 30.0,
-            duration: 90.0,
-            paused: false,
-        });
+        root.preview_ui
+            .playback
+            .test_clock_mut()
+            .sync_media(MediaSnapshot {
+                current_time: 30.0,
+                duration: 90.0,
+                paused: false,
+            });
         root.set_preview_timeline_track_bounds(Bounds {
             origin: point(px(0.0), px(0.0)),
             size: size(px(100.0), px(30.0)),
@@ -1552,11 +1562,11 @@ mod scissors_root_config {
         );
         assert!(root.preview_ui.transport.scrub.finishing());
 
-        root.preview_ui.playback.handle_play();
+        root.preview_ui.playback.test_clock_mut().handle_play();
         assert!(root.commit_preview_timeline_seek_at_position(point(px(50.0), px(0.0))));
 
         assert!(!root.preview_ui.playback.is_playing());
-        assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.source_seconds() - 45.0).abs() < 0.000_001);
         assert_eq!(root.preview_ui.transport.scrub.pending_seconds(), None);
         assert_eq!(root.preview_ui.transport.scrub.restore_seconds(), None);
         assert!(!root.preview_ui.transport.scrub.finishing());
@@ -1566,14 +1576,17 @@ mod scissors_root_config {
     fn apply_preview_timeline_scrub_cancels_pending_trim_restore() {
         let mut root = ScissorsRoot::new();
         seed_ready_video(&mut root, "video", "/tmp/one.mp4");
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
         root.preview_ui.session = Some(test_video_preview_session("video"));
-        root.preview_ui.playback.sync_media(MediaSnapshot {
-            current_time: 30.0,
-            duration: 90.0,
-            paused: false,
-        });
+        root.preview_ui
+            .playback
+            .test_clock_mut()
+            .sync_media(MediaSnapshot {
+                current_time: 30.0,
+                duration: 90.0,
+                paused: false,
+            });
 
         assert!(root.apply_preview_timeline_drag(TimelineDragTarget::End, 0.75));
         assert!(root.end_preview_timeline_drag());
@@ -1585,7 +1598,7 @@ mod scissors_root_config {
 
         assert!(root.apply_preview_timeline_drag(TimelineDragTarget::Scrub, 0.5));
 
-        assert!((root.preview_ui.playback.current_time() - 45.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.source_seconds() - 45.0).abs() < 0.000_001);
         assert_eq!(
             root.preview_ui.transport.scrub.pending_seconds(),
             Some(45.0)
@@ -1612,13 +1625,13 @@ mod scissors_root_config {
             config.start_time = Some("00:00:20.000".to_string());
             true
         });
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, Some("00:00:20.000"), None);
 
         let changed = root.apply_preview_timeline_drag(TimelineDragTarget::End, 0.10);
 
         assert!(changed);
-        assert!((root.preview_ui.playback.end_value() - 21.0).abs() < 0.000_001);
+        assert!((root.preview_ui.playback.trim_end() - 21.0).abs() < 0.000_001);
         assert_eq!(
             root.file_queue
                 .file_by_id("video")
@@ -1674,7 +1687,7 @@ mod scissors_root_config {
                 ..SourceMetadata::default()
             },
         );
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
         root.set_preview_timeline_track_bounds(Bounds {
             origin: point(px(10.0), px(0.0)),
@@ -1684,7 +1697,7 @@ mod scissors_root_config {
         let changed = root.commit_preview_timeline_seek_at_position(point(px(60.0), px(0.0)));
 
         assert!(changed);
-        assert_eq!(root.preview_ui.playback.current_time(), 45.0);
+        assert_eq!(root.preview_ui.playback.source_seconds(), 45.0);
     }
 
     #[test]
@@ -2193,11 +2206,15 @@ mod scissors_root_config {
         root.preview_ui.timeline_snap = true;
         root.add_library_clip("source");
         root.add_library_clip("source");
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
         let metadata = root.source_metadata.entry_for(&root.project.clips[0].id);
         let before = root.selected_preview_runtime_request(&metadata).unwrap();
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.6);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.6);
 
         assert!(root.cut_project_track_at_playhead(true));
 
@@ -2238,10 +2255,11 @@ mod scissors_root_config {
         seed_ready_video(&mut root, "video", "/tmp/one.mp4");
         root.preview_ui.canvas_bounds = Some(preview_test_bounds(900.0, 500.0));
         root.preview_ui.canvas.target_zoom = 1.0;
-        root.preview_ui.playback_file_id = Some("video".to_string());
-        root.preview_ui.playback =
-            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
-        root.preview_ui.playback.handle_play();
+        root.preview_ui.playback.install_source(
+            "video",
+            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None),
+        );
+        root.preview_ui.playback.test_clock_mut().handle_play();
         let metadata_entry = root.source_metadata.entry_for("video");
         let initial_request = root
             .selected_preview_runtime_request(&metadata_entry)
@@ -2274,9 +2292,10 @@ mod scissors_root_config {
         seed_ready_video(&mut root, "video", "/tmp/one.mp4");
         root.preview_ui.canvas_bounds = Some(preview_test_bounds(900.0, 500.0));
         root.preview_ui.canvas.target_zoom = 1.0;
-        root.preview_ui.playback_file_id = Some("video".to_string());
-        root.preview_ui.playback =
-            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
+        root.preview_ui.playback.install_source(
+            "video",
+            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None),
+        );
         let metadata_entry = root.source_metadata.entry_for("video");
         let initial_request = root
             .selected_preview_runtime_request(&metadata_entry)
@@ -2308,10 +2327,11 @@ mod scissors_root_config {
         seed_ready_video(&mut root, "video", "/tmp/one.mp4");
         root.preview_ui.canvas_bounds = Some(preview_test_bounds(900.0, 500.0));
         root.preview_ui.canvas.target_zoom = 1.0;
-        root.preview_ui.playback_file_id = Some("video".to_string());
-        root.preview_ui.playback =
-            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
-        root.preview_ui.playback.handle_play();
+        root.preview_ui.playback.install_source(
+            "video",
+            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None),
+        );
+        root.preview_ui.playback.test_clock_mut().handle_play();
         let metadata_entry = root.source_metadata.entry_for("video");
         let initial_request = root
             .selected_preview_runtime_request(&metadata_entry)
@@ -2348,9 +2368,10 @@ mod scissors_root_config {
         root.preview_ui.canvas_bounds = Some(preview_test_bounds(900.0, 500.0));
         root.preview_ui.canvas.current_zoom = 1.0;
         root.preview_ui.canvas.target_zoom = 1.0;
-        root.preview_ui.playback_file_id = Some("video".to_string());
-        root.preview_ui.playback =
-            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
+        root.preview_ui.playback.install_source(
+            "video",
+            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None),
+        );
         let metadata_entry = root.source_metadata.entry_for("video");
         let initial_request = root
             .selected_preview_runtime_request(&metadata_entry)
@@ -2385,9 +2406,10 @@ mod scissors_root_config {
         root.preview_ui.canvas_bounds = Some(preview_test_bounds(900.0, 500.0));
         root.preview_ui.canvas.current_zoom = 1.0;
         root.preview_ui.canvas.target_zoom = 1.0;
-        root.preview_ui.playback_file_id = Some("video".to_string());
-        root.preview_ui.playback =
-            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
+        root.preview_ui.playback.install_source(
+            "video",
+            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None),
+        );
         let metadata_entry = root.source_metadata.entry_for("video");
         let initial_request = root
             .selected_preview_runtime_request(&metadata_entry)
@@ -2446,10 +2468,11 @@ mod scissors_root_config {
         root.file_queue.select_existing_file("second");
         root.preview_ui.canvas_bounds = Some(preview_test_bounds(900.0, 500.0));
         root.preview_ui.canvas.target_zoom = 1.0;
-        root.preview_ui.playback_file_id = Some("first".to_string());
-        root.preview_ui.playback =
-            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None);
-        root.preview_ui.playback.handle_play();
+        root.preview_ui.playback.install_source(
+            "first",
+            preview_playback_state(PreviewMediaKind::Video, 90.0, None, None),
+        );
+        root.preview_ui.playback.test_clock_mut().handle_play();
         root.preview_ui.active_preview_dimensions = Some(PreviewRuntimeDimensions {
             max_width: 640,
             max_height: 360,

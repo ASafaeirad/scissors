@@ -251,7 +251,7 @@ impl ScissorsRoot {
                     Vec::new()
                 },
                 preview_axis_enabled: self.preview_ui.preview_axis_enabled,
-                preview_axis_time: self.preview_ui.preview_axis_time,
+                preview_axis_time: self.preview_ui.playback.hover,
                 menu: self.popup_menu.open.clone(),
                 tooltip_visible_id: self.tooltip_ui.visible_id.clone(),
                 frame_rate: self.project_frame_rate(),
@@ -457,15 +457,10 @@ impl ScissorsRoot {
                 .find(|clip| Some(clip.id.as_str()) == self.file_queue.selected_file_id())
         {
             let start = std::time::Duration::from_millis(clip.offset_millis).as_secs_f64();
-            if (self.preview_ui.playback.current_time() - start).abs() > 0.001 {
-                let command = self
-                    .preview_ui
-                    .playback
-                    .seek_once_to_percent(start / self.preview_ui.playback.duration());
-                self.apply_preview_media_command(command, true, None);
-            }
+            self.follow_leading_cut(start);
+        } else {
+            self.reveal_project_playhead();
         }
-        self.reveal_project_playhead();
         true
     }
 
@@ -566,14 +561,18 @@ pub(in crate::app) mod tests {
     fn hover_axis_split_preserves_edit_playhead() {
         let mut root = project();
         root.add_library_clip("source");
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 10.0, None, None);
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.2);
-        root.preview_ui.preview_axis_time = Some(6.0);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.2);
+        root.preview_ui.playback.hover = Some(6.0);
         assert!(root.split_project_clip_at_playhead());
         assert_eq!(root.project.clips.len(), 2);
         assert_eq!(root.project_sources()[1].offset_millis, 6_000);
-        assert!((root.preview_ui.playback.current_time() - 2.0).abs() < f64::EPSILON);
+        assert!((root.displayed_project_time() - 2.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -592,8 +591,13 @@ pub(in crate::app) mod tests {
             }];
             true
         });
-        root.preview_ui.playback = preview_playback_state(PreviewMediaKind::Video, 6.0, None, None);
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.75);
+        *root.preview_ui.playback.test_clock_mut() =
+            preview_playback_state(PreviewMediaKind::Video, 6.0, None, None);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.75);
         let duration = root.project_duration();
         assert!(root.split_project_clip_at_playhead());
         assert_eq!(root.project.clips.len(), 2);
@@ -615,13 +619,21 @@ pub(in crate::app) mod tests {
     fn splitting_ignores_boundaries_gaps_and_processing() {
         let mut root = project();
         root.add_library_clip_at("source", 2_000);
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 12.0, None, None);
         for time in [0.0, 1.0, 2.0, 12.0] {
-            let _ = root.preview_ui.playback.seek_once_to_percent(time / 12.0);
+            let _ = root
+                .preview_ui
+                .playback
+                .test_clock_mut()
+                .seek_once_to_percent(time / 12.0);
             assert!(!root.split_project_clip_at_playhead());
         }
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.5);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.5);
         root.is_processing = true;
         assert!(!root.split_project_clip_at_playhead());
         assert_eq!(root.project.clips.len(), 1);
@@ -638,16 +650,24 @@ pub(in crate::app) mod tests {
         // Select the first clip: the cut still applies to whichever clip on its track is
         // under the playhead.
         root.select_project_clip(&first);
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.6);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.6);
         assert!(root.cut_project_track_at_playhead(true));
         assert_eq!(root.file_queue.selected_file_id(), Some(second.as_str()));
         assert_eq!(root.project.clips[1].offset_millis, 12_000);
         let config = &root.file_queue.file_by_id(&second).unwrap().config;
         assert_eq!(config.start_time.as_deref(), Some("00:00:04.000"));
 
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.25);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.25);
         assert!(root.cut_project_track_at_playhead(false));
         assert_eq!(root.file_queue.selected_file_id(), Some(first.as_str()));
         assert_eq!(root.project.clips[0].offset_millis, 0);
@@ -666,9 +686,13 @@ pub(in crate::app) mod tests {
             root.preview_ui.timeline_snap = snap;
             root.add_library_clip("source");
             root.add_library_clip("source");
-            root.preview_ui.playback =
+            *root.preview_ui.playback.test_clock_mut() =
                 preview_playback_state(PreviewMediaKind::Video, 20.0, None, None);
-            let _ = root.preview_ui.playback.seek_once_to_percent(0.6);
+            let _ = root
+                .preview_ui
+                .playback
+                .test_clock_mut()
+                .seek_once_to_percent(0.6);
 
             assert!(root.cut_project_track_at_playhead(true));
 
@@ -677,7 +701,7 @@ pub(in crate::app) mod tests {
                 root.project.clips[1].offset_millis,
                 if snap { 10_000 } else { 12_000 }
             );
-            assert!((root.preview_ui.playback.current_time() - expected).abs() < 0.001);
+            assert!((root.displayed_project_time() - expected).abs() < 0.001);
         }
     }
 
@@ -685,14 +709,22 @@ pub(in crate::app) mod tests {
     fn cutting_a_track_ignores_boundaries_locked_tracks_and_processing() {
         let mut root = project();
         root.add_library_clip_at("source", 2_000);
-        root.preview_ui.playback =
+        *root.preview_ui.playback.test_clock_mut() =
             preview_playback_state(PreviewMediaKind::Video, 12.0, None, None);
         for time in [0.0, 1.0, 2.0, 12.0] {
-            let _ = root.preview_ui.playback.seek_once_to_percent(time / 12.0);
+            let _ = root
+                .preview_ui
+                .playback
+                .test_clock_mut()
+                .seek_once_to_percent(time / 12.0);
             assert!(!root.cut_project_track_at_playhead(true));
             assert!(!root.cut_project_track_at_playhead(false));
         }
-        let _ = root.preview_ui.playback.seek_once_to_percent(0.5);
+        let _ = root
+            .preview_ui
+            .playback
+            .test_clock_mut()
+            .seek_once_to_percent(0.5);
         root.project.tracks[0].locked = true;
         assert!(!root.cut_project_track_at_playhead(true));
         root.project.tracks[0].locked = false;
