@@ -2681,15 +2681,12 @@ mod tests {
             cx.run_until_parked();
         };
         click(cx, "timeline-cleanup");
-        root.read_with(cx, |root, _| assert!(!root.project.cleanup.open));
-        click(cx, "timeline-assistant-cleanup");
         root.read_with(cx, |root, _| {
-            assert!(root.project.cleanup.open);
+            assert!(!root.project.cleanup.open);
             assert!(root.project.cleanup_gpu);
         });
-        click(cx, "cleanup-details");
-        click(cx, "cleanup-device-segment-0");
-        root.read_with(cx, |root, _| assert!(!root.project.cleanup_gpu));
+        click(cx, "timeline-assistant-cleanup");
+        root.read_with(cx, |root, _| assert!(root.project.cleanup.open));
         click(cx, "cleanup-words-input");
         cx.simulate_keystrokes("d space right");
         root.read_with(cx, |root, _| {
@@ -2714,6 +2711,12 @@ mod tests {
         });
         // Without filler words the scan only measures silence and gaps.
         click(cx, "cleanup-fillers");
+        // Details is now available even without a model. Start from GPU even
+        // if the hardware check selected the processor on this machine.
+        root.update(cx, |root, _| root.project.cleanup_gpu = true);
+        click(cx, "cleanup-details");
+        click(cx, "cleanup-device-segment-0");
+        root.read_with(cx, |root, _| assert!(!root.project.cleanup_gpu));
         click(cx, "cleanup-start");
         let history = root.read_with(cx, |root, _| root.project.history.revision);
         // Both gaps are pauses. The review opens on the first one left to decide.
