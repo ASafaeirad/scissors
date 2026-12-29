@@ -1877,6 +1877,15 @@ fn clip_picture(
         .top(theme::ui_rem(inset))
         .h(theme::ui_rem(2.0f32.mul_add(-inset, look.picture_height)))
         .overflow_hidden()
+        .when(frames.is_none(), |picture| {
+            // Without a selection frame, the placeholder must stand out from the dark lane.
+            let fill = scheme.media_scrim.with_alpha(1.0);
+            picture.bg(if look.selected {
+                color(fill)
+            } else {
+                mix_color(fill, scheme.on_media_scrim, 0.2)
+            })
+        })
         .child(
             div()
                 .absolute()
